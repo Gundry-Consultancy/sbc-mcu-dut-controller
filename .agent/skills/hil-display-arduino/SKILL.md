@@ -51,7 +51,7 @@ means writing a spec, not editing the driver.
   "sequence": [
     { "step": "display_add", "interface": "i8080", "name": "tft", "driver": "ST7789",
       "data_pins": ["D39","D40","D41","D42","D45","D46","D47","D48"],
-      "cs": "D6", "dc": "D7", "rst": "D5",
+      "cs": "D6", "dc": "D7", "rst": "D5", "wr": "D8", "rd": "D9",
       "width": 320, "height": 170, "rotation": 1, "text_size": 2, "status_bar": true },
     { "step": "display_write", "name": "tft", "message": "line1\nline2" },
     { "step": "capture", "exposure_us": 32000, "gain": 3.0,
@@ -63,9 +63,15 @@ means writing a spec, not editing the driver.
 Step kinds (each takes optional `settle_s`):
 - **`display_add`** — `interface: i8080` uses the controller's
   `display_add_i8080` builder; for SPI or others pass an explicit controller
-  `kind` or a raw `payload_hex`.
-- **`display_write`** — `{name, message}`; the driver encodes the
-  `ws.signal` → `ws.display.Write` protobuf locally.
+  `kind` or a raw `payload_hex`. i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
+  `rst`, optional `wr`/`rd` (`pin_write`/`pin_read`). `backlight`/`power` are
+  accepted but not sent: the v2 `Add` has no such fields, they are board
+  defines in the firmware.
+- **`display_write`** — `{name, message}`; `name` only picks the earlier
+  `display_add` step. The driver encodes
+  `ws.display.Write{descriptor=1, content.message=2}` locally, identifying the
+  display by its `InterfaceDescriptor` (i8080: `{i8080=4 {pin_cs=9}}`, as the
+  firmware matches i8080 displays on cs only). Write carries no `name`.
 - **`component_add`** / **`inject`** — any `ws.signal.BrokerToDevice`. Give a
   controller builder `kind` + `params` (e.g. add an I2C sensor between display
   writes for a fuller test, once a builder exists) **or** raw `payload_hex`.

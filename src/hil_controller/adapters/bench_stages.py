@@ -1723,6 +1723,12 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
             rotation=int(p.get("rotation", 1)),
             text_size=int(p.get("text_size", 2)),
             status_bar=bool(p.get("status_bar", True)),
+            wr=p.get("wr"),
+            rd=p.get("rd"),
+            # backlight / power are accepted for spec compatibility but are not
+            # in the v2 display Add (board defines in the firmware).
+            backlight=p.get("backlight"),
+            power=p.get("power"),
         )
     else:
         raise StageError("inject_protobuf needs payload_hex or a known kind")
