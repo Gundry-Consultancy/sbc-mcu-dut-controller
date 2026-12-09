@@ -52,6 +52,13 @@ from typing import Any
 
 import httpx
 
+from hil_controller.adapters.ws_checkin_identity import (
+    STATE_CLIENTS_TOPIC,
+    CheckinExpectation,
+    RejectFn,
+    uids_from_state_clients,
+)
+
 log = logging.getLogger(__name__)
 
 try:
@@ -429,11 +436,16 @@ class WsI2cProbeInjector:
         mqtt_port: int = 1884,
         api_url: str | None = None,
         io_username: str = "hil",
+        expect: CheckinExpectation | None = None,
+        on_reject: RejectFn | None = None,
     ) -> None:
         self.broker_host = broker_host
         self.mqtt_port = mqtt_port
         self.api_url = (api_url or f"http://{broker_host}:5173").rstrip("/")
         self.io_username = io_username
+        #: The DUT under test: a check-in from any other board/uid is ignored.
+        self.expect = expect or CheckinExpectation()
+        self.on_reject = on_reject
 
     def b2d_topic(self, uid: str) -> str:
         return f"{self.io_username}/ws-b2d/{uid}"
@@ -450,21 +462,51 @@ class WsI2cProbeInjector:
                 return uid or None
         return None
 
+    def _checkin_uid(self, topic: str) -> str | None:
+        """The uid of a check-in on this job's own ``<user>/ws-d2b/<uid>``, else None."""
+        prefix = f"{self.io_username}/ws-d2b/"
+        if not topic.startswith(prefix):
+            return None
+        uid = topic[len(prefix):].split("/", 1)[0]
+        return uid if uid and uid != "info" else None
+
+    def _accept(self, uid: str, rejected: set[str], how: str) -> bool:
+        """True if *uid* is the DUT; otherwise report it once and keep waiting."""
+        why = self.expect.mismatch(uid)
+        if why is None:
+            return True
+        if uid not in rejected:
+            rejected.add(uid)
+            msg = f"{how} {uid}: {why}"
+            log.info("wait_for_checkin: ignoring %s", msg)
+            if self.on_reject is not None:
+                self.on_reject(uid, f"{how}: {why}")
+        return False
+
     async def wait_for_checkin(
         self, *, timeout: float = 120.0, settle_s: float = 2.0
     ) -> str | None:
-        """Subscribe to ``#`` and return the device_uid once the DUT is on the bus.
+        """Return the DUT's device_uid once it has checked in on this job's user.
 
-        v2 has no per-component "pinConfigComplete"; the device publishing on its
-        ``ws-d2b`` topic (its checkin, or the broker's ``ws-b2d`` response) is the
-        signal it's connected. After learning the uid we wait ``settle_s`` for the
-        checkin handshake to finish before the caller injects."""
+        Listens on ``<io_username>/ws-d2b/#`` only (the device's own check-in;
+        never ``#``, where any board on the shared broker would match, and never
+        ``ws-b2d``, where the job's own injects echo). A device that connected
+        before this watcher is picked up from protoMQ's ``state/clients`` list
+        (its ``<user>/ws-b2d/<uid>`` subscription). Each candidate uid must also
+        match :attr:`expect` (board id / MAC / uid); a mismatch is reported
+        through ``on_reject`` and ignored. Returns ``None`` on timeout, even if
+        other devices checked in. After a match waits ``settle_s`` so the
+        check-in handshake finishes before the caller injects."""
         if not _AIOMQTT_AVAILABLE:
             raise WsI2cInjectError("aiomqtt not installed; cannot observe checkin")
         deadline = asyncio.get_event_loop().time() + timeout
+        d2b_sub = f"{self.io_username}/ws-d2b/#"
+        b2d_prefix = f"{self.io_username}/ws-b2d/"
+        rejected: set[str] = set()
         try:
             async with aiomqtt.Client(hostname=self.broker_host, port=self.mqtt_port) as client:
-                await client.subscribe("#")
+                await client.subscribe(STATE_CLIENTS_TOPIC)
+                await client.subscribe(d2b_sub)
                 messages = aiter(client.messages)
                 while asyncio.get_event_loop().time() < deadline:
                     remaining = deadline - asyncio.get_event_loop().time()
@@ -472,11 +514,19 @@ class WsI2cProbeInjector:
                         message = await asyncio.wait_for(anext(messages), timeout=remaining)
                     except (TimeoutError, StopAsyncIteration):
                         break
-                    uid = self._uid_from_topic(str(message.topic))
-                    if uid and uid != "info":
-                        if settle_s > 0:
-                            await asyncio.sleep(settle_s)
-                        return uid
+                    topic = str(message.topic)
+                    if topic == STATE_CLIENTS_TOPIC:
+                        candidates = uids_from_state_clients(message.payload, b2d_prefix)
+                        how = "already-connected device"
+                    else:
+                        uid = self._checkin_uid(topic)
+                        candidates = [uid] if uid else []
+                        how = "check-in from"
+                    for uid in candidates:
+                        if self._accept(uid, rejected, how):
+                            if settle_s > 0:
+                                await asyncio.sleep(settle_s)
+                            return uid
         except WsI2cInjectError:
             raise
         except Exception as exc:  # noqa: BLE001
