@@ -2243,6 +2243,11 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         f"CHECKIN_VERDICT ok={'true' if ok else 'false'} uid={uid or ''} proto={matched or proto}"
     )
     ctx.checkin_ok = ok  # type: ignore[attr-defined]
+    if ok and matched == "v2":
+        # Reuse this check-in's uid: a later inject_protobuf publishes to
+        # <user>/ws-b2d/<uid> straight away instead of waiting for a *new*
+        # check-in that never comes (issue #27).
+        ctx.protomq_uid = uid
     # ``soft``: log the verdict but DON'T fail the job on a no-checkin. This lets a
     # caller (e.g. the version-bisection runner) distinguish a *broken firmware*
     # that flashed+booted but never connected (job finishes, CHECKIN_VERDICT

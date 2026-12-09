@@ -933,3 +933,41 @@ async def test_generic_injection_rejects_ambiguous_payload():
         await run_stages(
             [{"type": "inject_protobuf", "payload_hex": "aa", "payload_json": {}}], ctx
         )
+
+
+@pytest.mark.asyncio
+async def test_inject_after_verify_checkin_reuses_uid(monkeypatch):
+    """#27: verify_checkin's v2 uid is reused, so inject_protobuf doesn't wait again."""
+    import hil_controller.adapters.ws_i2c_inject as module
+
+    injector = AsyncMock()
+    injector.wait_for_checkin.return_value = "dut-uid-1"
+    injector.b2d_topic = MagicMock(side_effect=lambda uid: f"hil/ws-b2d/{uid}")
+    monkeypatch.setattr(module, "WsI2cProbeInjector", lambda **kw: injector)
+    lines: list[str] = []
+    ctx = _ctx(_transport(), protomq_host="127.0.0.1", protomq_port=1884, emit=lines.append)
+    await run_stages(
+        [
+            {"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 1},
+            {"type": "inject_protobuf", "payload_hex": "aabb"},
+        ],
+        ctx,
+    )
+    assert any("CHECKIN_VERDICT ok=true uid=dut-uid-1 proto=v2" in ln for ln in lines)
+    # One wait (verify_checkin's); the inject published straight to the seen uid.
+    assert injector.wait_for_checkin.await_count == 1
+    injector._echo.assert_awaited_once_with("hil/ws-b2d/dut-uid-1", bytes.fromhex("aabb"))
+
+
+@pytest.mark.asyncio
+async def test_failed_verify_checkin_leaves_uid_unset(monkeypatch):
+    import hil_controller.adapters.ws_i2c_inject as module
+
+    injector = AsyncMock()
+    injector.wait_for_checkin.return_value = None
+    monkeypatch.setattr(module, "WsI2cProbeInjector", lambda **kw: injector)
+    ctx = _ctx(_transport(), protomq_host="127.0.0.1", protomq_port=1884)
+    await run_stages(
+        [{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 1, "soft": True}], ctx
+    )
+    assert not ctx.protomq_uid
