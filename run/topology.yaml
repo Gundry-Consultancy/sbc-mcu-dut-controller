@@ -338,6 +338,8 @@ devices:
   # Solenoid probe 2026-11-27 (turn_off + sysfs diff): ch0 1-1.1.1 Feather S3 RevTFT 8123 | ch1 1-1.1.2
   # QT Py S3 N4R2 8143 | ch2 1-1.1.3 Metro S2 80df | ch3 1-1.1.4 Feather S2 80eb | ch4 1-1.2 QT Py S3
   # NoPSRAM 8119 | ch5 1-1.3 Huzzah32 CP2104 022AF71E | ch6 1-1.4 Pico W E6614104030F7A24 | ch7 none.
+  # 2026-12-09: ch0 now powers a 10-port CH334 hub at 1-1.1.1; the RevTFT is at 1-1.1.1.2 and the
+  # Feather S2 TFT at 1-1.1.1.6 behind it (neither has its own solenoid_channel). The ch0 entry above is history.
   # Camera probe 2026-11-27: ch4 QT Py drives eink-29-rbw (available); ch1 QT Py = qtpy-oled-091-stemma by USB only (held unavailable); esp32s3-tft not on USB.
   # Each device is an MCU board running WipperSnapper Arduino firmware.
   # Product QR identifier refers to the display peripheral product page.
@@ -534,7 +536,7 @@ devices:
     host_id: rpi-hil003
     hub_port_path: "1-1.1.1.2"
     kind: microcontroller
-    model: "Feather ESP32-S3 Reverse TFT"  # confirmed ch0 @ 1-1.1.1 on rpi-hil003 (solenoid probe 2026-11-27; was 1-1.1.1.4 behind a sub-hub on rpi-displays). integrated MCU+TFT; reverse-tft-s3-demo
+    model: "Feather ESP32-S3 Reverse TFT"  # 2026-12-09: behind the 10-port CH334 hub at 1-1.1.1 on rpi-hil003; ch0 powers that whole hub, so no solenoid_channel of its own (was ch0 @ 1-1.1.1 directly, solenoid probe 2026-11-27; earlier 1-1.1.1.4 on rpi-displays). integrated MCU+TFT; reverse-tft-s3-demo
     usb: { vid: "239a", pid: "8123" }
     pool: public
     capabilities: [arduino, wippersnapper, wifi, native-cdc, spi, i2c, tft-display]
