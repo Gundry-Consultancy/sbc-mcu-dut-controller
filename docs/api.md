@@ -159,11 +159,16 @@ or its solenoid channel). There is no bulk switch.
   `hub` is `{fw, uptime_s, reset_reason, s3_usb_connected}`. A solenoid
   channel has no read-back (`readable: false`).
 - `POST /v1/devices/{id}/power` `{"action": "on" | "off" | "cycle", "off_s":
-  2.0, "force": false}` switches and returns the read-back. `409` when a
-  running job holds the device (send `force: true` to override) or the device
-  has no power control; `422` for an invalid hub config; `502` when the
-  backend failed (for `um-hub`: HTTP error, timeout, or a read-back that
-  disagrees; no state change is claimed). Every call is audited
+  2.0, "force": false}` switches and returns the read-back. The token must
+  allow the device's pool and carry `trusted-firmware` (as a firmware-bench
+  job does), else `403`; `force` also needs `admin` (or the static token).
+  `409` when a running job holds the device (send `force: true` to override),
+  the device has no power control, or its solenoid channel feeds a whole hub
+  (host `hub_feed_channels`: never switched); `422` for an invalid hub config;
+  `502` when the backend failed (for `um-hub`: HTTP error, timeout, a
+  read-back that disagrees, or an ON with the hub's `main5v` / `upstream5v`
+  absent; no state change is claimed). `powered` in the read-back needs the
+  port enabled **and** both hub rails present. Every call is audited
   (`power.manual`, plus `power.um_hub.switch` per hub switch).
 - `GET /v1/hosts/{id}/power-hubs` is read-only: every Smart USB Hub the host's
   `um-hub` devices use, with each port's state, owning device and

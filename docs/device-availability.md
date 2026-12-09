@@ -320,6 +320,14 @@ port). Device record:
   records what it really reads (a reply lost over Wi-Fi can follow an applied
   switch); a power-cycle whose OFF failed switches the port back on if it now
   reads off, so a failed cycle never leaves a DUT dark.
+- **Configuration** (seed, PATCH, web form): the hub must be declared on the
+  DUT's USB host as `power_up.after_channels: [{type: um-hub, url, usb_path}]`,
+  `hub_port_path` must be exactly `<usb_path>.<port + 1>`, and no two devices
+  may hold the same `{url, port}`. A refused seed leaves the device without
+  `power_hub` (its switch refuses to run); PATCH answers `422`.
+- **Power, not just `enabled`**: an ON counts only with the hub's `main5v`
+  and `upstream5v` present (an enabled port with main 5 V absent is dead,
+  LED pink); otherwise it is an infra error.
 - **Moving a DUT** (new `hub_port_path` + `power_hub` by PATCH): save the
   topology (`POST /v1/topology/save`). Until then a restart keeps the live
   `power_hub` when the YAML one no longer fits the live `hub_port_path`.

@@ -283,9 +283,12 @@ DUT's bridge** on `/ui/tools`, or a bare job with `bridge_rescue` stages
     `missing_hubs`.
   - `after_channels: [{type: <name>, ...}]` runs registered handlers
     (`host_recovery.register_power_up_hook`) after the channel presses of every
-    pass. This is where a smart-hub power backend (the Maker hub's web API,
-    `POST /api/port?n=N&on=1`) plugs in; an unregistered type is logged and
-    reported as skipped.
+    pass. The Smart USB Hub step is built in: `{type: um-hub, url:
+    http://<hub>, usb_path: <the hub's USB path>}` switches ON (only) every
+    `um-hub` DUT port of that hub that reads off, and declares the hub so
+    each such device must sit at `<usb_path>.<port + 1>`. A step that fails
+    (or has no registered handler) on the last pass fails the power-up
+    (`ok: false`, "after_channels step(s) FAILED").
   Example: `power_up: {mode: cascade, order: [4, 5, 6, 1, 2, 3], expect_hubs:
   ["1-1", "1-1.1", "1-1.1.1"]}`.
 - **Host reboot sequence** (`host_recovery.reboot_host`; automatic only with
