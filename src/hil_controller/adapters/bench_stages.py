@@ -82,7 +82,6 @@ from hil_controller.adapters.littlefs_secrets import (
     build_littlefs_image,
     mask_secrets_doc,
     resolve_fs_partition,
-    splice_image,
 )
 from hil_controller.adapters.msc_secrets import (
     MscError,
@@ -1541,37 +1540,47 @@ async def _delete_secret_files(ctx: BenchContext, only: str | None = None) -> No
             log.warning("could not remove %s on the DUT host", parent, exc_info=True)
 
 
-async def _merge_littlefs_secrets(
+async def _littlefs_flash_segments(
     stage: dict[str, Any], ctx: BenchContext, artifact: Artifact
-) -> Artifact:
-    """``flash`` with ``littlefs_secrets: true``: the firmware with secrets merged in.
+) -> tuple[list[tuple[int, str]], str]:
+    """``flash`` with ``littlefs_secrets: true``: firmware + secrets image segments.
 
-    The LittleFS image is written into a copy of the job's firmware at the
-    filesystem partition's offset (padding with 0xFF up to it), so ONE
-    ``write_flash`` writes firmware + secrets in one esptool session: required
-    on a native-USB ESP32-S2, harmless everywhere else.
+    Builds the LittleFS image for the board's filesystem partition, copies only
+    that image to the DUT host, and returns ``[(fw_offset, firmware),
+    (fs_offset, image)]`` for ONE ``write_flash`` (one esptool session: required
+    on a native-USB ESP32-S2, harmless everywhere else; nothing padded) plus the
+    remote image path to delete afterwards. A firmware image that already
+    reaches into the filesystem partition is refused (esptool rejects
+    overlapping segments): flash one that ends before it, or write the secrets
+    with a write_secrets_littlefs stage after the flash.
     """
-    if stage.get("path") or not ctx.local_firmware_path:
-        raise StageError(
-            "flash littlefs_secrets: needs the job's own firmware (params.firmware) on the "
-            "controller to merge the secrets into; use a write_secrets_littlefs stage to "
-            "write the filesystem separately"
-        )
+    label = "flash littlefs_secrets"
     offset = artifact.offset or 0
-    image, part = _littlefs_image(stage, ctx, "flash littlefs_secrets", firmware_offset=offset)
-    from pathlib import Path
-
-    try:
-        firmware = Path(ctx.local_firmware_path).read_bytes()
-        merged = splice_image(firmware, image, part.offset - offset)
-    except (OSError, LittlefsSecretsError) as exc:
-        raise StageError(f"flash littlefs_secrets: {exc}") from exc
-    remote = await _upload_secret_file(ctx, merged, "firmware-with-secrets.bin")
+    image, part = _littlefs_image(stage, ctx, label, firmware_offset=offset)
+    rel = part.offset - offset
+    if rel < 0:
+        raise StageError(
+            f"{label}: the filesystem partition (0x{part.offset:X}) starts before the "
+            f"firmware's flash offset 0x{offset:X}"
+        )
+    fw_size: int | None = None
+    if not stage.get("path") and ctx.local_firmware_path:
+        try:
+            fw_size = os.path.getsize(ctx.local_firmware_path)
+        except OSError:
+            fw_size = None
+    if fw_size is not None and fw_size > rel:
+        raise StageError(
+            f"{label}: the firmware image ({fw_size} bytes at 0x{offset:X}) reaches into the "
+            f"filesystem partition at 0x{part.offset:X}; flash an image that ends before it "
+            "(not filled to flash size) or add a write_secrets_littlefs stage after the flash"
+        )
+    remote = await _upload_secret_file(ctx, image, "littlefs-secrets.bin")
     ctx.log_line(
-        f"flash littlefs_secrets: firmware + secrets merged ({len(merged)} bytes, LittleFS at "
-        f"0x{part.offset:X})"
+        f"{label}: one write_flash of the firmware at 0x{offset:X} + secrets.json in "
+        f"LittleFS at 0x{part.offset:X}"
     )
-    return Artifact(path=remote, kind=artifact.kind, offset=offset, label=artifact.label)
+    return [(offset, artifact.path), (part.offset, remote)], remote
 
 
 async def _stage_write_secrets_littlefs(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -1594,21 +1603,28 @@ async def _stage_write_secrets_littlefs(stage: dict[str, Any], ctx: BenchContext
             f"{label}: a native-USB ESP32-S2 loses ROM download mode between esptool "
             "sessions; set littlefs_secrets: true on its flash stage instead (one session)"
         )
-    await _ensure_board_identity(stage, ctx)
     fw_offset = (ctx.artifact.offset or 0) if ctx.artifact else 0
     image, part = _littlefs_image(stage, ctx, label, firmware_offset=fw_offset)
     remote = await _upload_secret_file(ctx, image, "littlefs-secrets.bin")
     artifact = Artifact(path=remote, kind="bin", offset=part.offset, label="littlefs-secrets")
     before, after = stage.get("before"), stage.get("after")
-    ctx.log_line(f"{label}: write_flash 0x{part.offset:X}" + _reset_flags(stage))
 
     async def _do() -> Any:
         return await ctx.make_flasher("esptool").flash(artifact, before=before, after=after)
 
+    # Usually after a power_cycle, with the serial capture holding the DUT's
+    # port: release it for the esptool sessions (identity read + write), then
+    # re-attach for the boot / check-in log (no-op when nothing is capturing).
+    if ctx.pause_serial is not None:
+        await ctx.pause_serial()
     try:
+        await _ensure_board_identity(stage, ctx)
+        ctx.log_line(f"{label}: write_flash 0x{part.offset:X}" + _reset_flags(stage))
         await _retry_step(ctx, stage, label=label, do=_do)
     finally:
         await _delete_secret_files(ctx, only=remote)
+        if ctx.resume_serial is not None:
+            await ctx.resume_serial()
     ctx.log_line(f"{label}: secrets.json written to LittleFS at 0x{part.offset:X}")
 
 
@@ -1637,12 +1653,14 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     before, after = stage.get("before"), stage.get("after")
     if _is_esptool(stage):
         await _ensure_board_identity(stage, ctx)
+    segments: list[tuple[int, str]] | None = None
+    secrets_remote = ""
     if stage.get("littlefs_secrets"):
         if not _is_esptool(stage):
             raise StageError("flash littlefs_secrets: only with the esptool flasher")
-        artifact = await _merge_littlefs_secrets(stage, ctx, artifact)
-        # A later verify (with no path of its own) checks what was really written.
-        ctx.artifact = artifact
+        # Firmware + LittleFS secrets as two segments of the same write_flash; a
+        # later verify (no path of its own) still checks the firmware itself.
+        segments, secrets_remote = await _littlefs_flash_segments(stage, ctx, artifact)
 
     erase_all = bool(stage.get("erase_all", False))
     if erase_all and which != "esptool":
@@ -1651,9 +1669,29 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     async def _do() -> Any:
         flasher = ctx.make_flasher(which)
         if isinstance(flasher, EsptoolFlasher):
+            if segments is not None:
+                return await flasher.write_segments(
+                    segments, before=before, after=after, erase_all=erase_all
+                )
             return await flasher.flash(artifact, before=before, after=after, erase_all=erase_all)
         return await flasher.flash(artifact)
 
+    try:
+        await _flash_with_recovery(stage, ctx, which, artifact, erase_all, _do)
+    finally:
+        if secrets_remote:
+            await _delete_secret_files(ctx, only=secrets_remote)
+
+
+async def _flash_with_recovery(
+    stage: dict[str, Any],
+    ctx: BenchContext,
+    which: str,
+    artifact: Artifact,
+    erase_all: bool,
+    _do: Callable[[], Awaitable[Any]],
+) -> None:
+    """The ``flash`` stage's write, with retries and hub-power recovery."""
     # Two layers of resilience: _retry_step re-tries transient glitches for the
     # ≥min_retry_s window; if the write is genuinely wedged ("Write timeout" on
     # the USB-Serial/JTAG — re-running on the same dead endpoint won't help),

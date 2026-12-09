@@ -51,6 +51,7 @@ from hil_controller.adapters.esp_native_usb import (
 )
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
+from hil_controller.adapters.littlefs_secrets import apply_secrets_storage
 from hil_controller.adapters.protomq_launcher import ProtomqLauncher
 from hil_controller.adapters.serial_capture import SerialCaptureAdapter
 
@@ -891,6 +892,23 @@ class FirmwareBenchAdapter:
             s.get("type") == "select_i2c_strand" for s in stages
         ):
             stages.insert(0, {"type": "select_i2c_strand", "strand_id": self._auto_strand_id})
+
+        # Boards whose WipperSnapper build has no USB drive (classic ESP32 /
+        # Huzzah32 / Feather V2, C3 / C5 / C6 ...) read secrets.json from
+        # LittleFS: params.secrets_storage auto (default) / msc / littlefs turns a
+        # caller's write_secrets_msc into the LittleFS form, so existing callers
+        # work unchanged. Before the protomq decision (the new form needs it too).
+        try:
+            stages, storage_notes = apply_secrets_storage(
+                stages,
+                self.device,
+                mode=self.params.get("secrets_storage", "auto"),
+                esptool_chip=self.params.get("esptool_chip"),
+            )
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        for note in storage_notes:
+            self._sink("bench", note)
 
         # Only launch the local protomq for a write_secrets_msc that relies on it
         # (no explicit io_url). A write_secrets_msc pointing at an EXTERNAL broker

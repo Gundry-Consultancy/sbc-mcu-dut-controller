@@ -72,12 +72,13 @@ class AgentJob(BaseModel):
     )
     requires: list[dict[str, Any]] = Field(default_factory=list)
     total_s: int = Field(default=1200, ge=30, le=86400)
-    secrets_storage: Literal["msc", "littlefs"] = Field(
-        default="msc",
+    secrets_storage: Literal["auto", "msc", "littlefs"] = Field(
+        default="auto",
         description=(
-            "WipperSnapper Arduino: where secrets.json goes. msc = the board's USB drive; "
-            "littlefs = merged into the flashed image (ESP32 / C3 / C5 / C6 boards with no "
-            "USB drive, e.g. Huzzah32, Feather ESP32 V2)."
+            "WipperSnapper Arduino: where secrets.json goes. auto = the bench decides per "
+            "board (LittleFS for ESP32 / C3 / C5 / C6 boards with no USB drive, e.g. "
+            "Huzzah32, Feather ESP32 V2; the USB drive otherwise); msc = always the USB "
+            "drive; littlefs = always LittleFS (merged into the flashed image)."
         ),
     )
 
@@ -243,9 +244,12 @@ def build_job(spec: AgentJob) -> dict[str, Any]:
                             ]
                         )
                 else:
+                    # auto: firmware-bench turns this into the LittleFS form for a
+                    # board with no USB drive (params.secrets_storage below).
                     if not stages:
                         stages.append({"type": "power_cycle"})
                     stages.extend([{"type": "write_secrets_msc"}, {"type": "power_cycle"}])
+                params["secrets_storage"] = spec.secrets_storage
                 if not external:
                     stages.append({"type": "verify_checkin"})
             else:

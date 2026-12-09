@@ -337,3 +337,12 @@ def test_littlefs_secrets_storage_merges_into_flash_or_writes_alone():
     )["params"]["stages"]
     flash = next(s for s in cloud if s["type"] == "flash")
     assert flash["io_url"] == "io.adafruit.com"
+
+
+def test_secrets_storage_defaults_to_auto_and_leaves_the_choice_to_the_bench():
+    fw = {"url": "https://example.org/fw.bin"}
+    job = build_job(spec(firmware=fw))
+    assert job["params"]["secrets_storage"] == "auto"
+    assert "write_secrets_msc" in [s["type"] for s in job["params"]["stages"]]
+    pinned = build_job(spec(firmware=fw, secrets_storage="msc"))
+    assert pinned["params"]["secrets_storage"] == "msc"

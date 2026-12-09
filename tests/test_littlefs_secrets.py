@@ -195,3 +195,4 @@ def test_splice_overwrites_existing_fs_region() -> None:
     assert len(out) == 0x40000
     assert out[0x20000:0x30000] == b"\x22" * 0x10000
     assert out[0x30000:] == b"\x11" * 0x10000
+

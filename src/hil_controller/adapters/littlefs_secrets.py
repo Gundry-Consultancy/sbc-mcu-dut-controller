@@ -110,7 +110,9 @@ def board_fs_partition(device: dict[str, Any] | None) -> FsPartition | None:
     """The WS boards-definition partition for *device*, by exact name match.
 
     Checks ``build_target``, then ``model``, then ``id``; names match whole
-    (``feather_esp32`` never matches ``feather_esp32s2``).
+    (``feather_esp32`` never matches ``feather_esp32s2``). The one exception is
+    ``huzzah32`` anywhere in the name (``Huzzah32 ESP32 Feather v1``): every
+    Huzzah32 is the 4 MB classic Feather ESP32.
     """
     for key in ("build_target", "model", "id"):
         raw = str((device or {}).get(key) or "")
@@ -118,10 +120,165 @@ def board_fs_partition(device: dict[str, Any] | None) -> FsPartition | None:
             continue
         name = _norm_board(raw)
         name = _BOARD_ALIASES.get(name, name)
+        if name not in WS_LITTLEFS_BOARDS and "huzzah32" in name:
+            name = "featheresp32"
         if name in WS_LITTLEFS_BOARDS:
             offset, size = WS_LITTLEFS_BOARDS[name]
             return FsPartition(offset, size, "spiffs", f"WS boards definition for {raw!r}")
     return None
+
+
+#: esptool chip families with no USB-OTG peripheral. A WipperSnapper Arduino
+#: build there cannot present a USB drive, so it reads secrets.json from
+#: LittleFS. (ESP32-S2 / S3 / P4 have OTG: TinyUSB + FAT drive.)
+NO_USB_DRIVE_FAMILIES = frozenset(
+    {"esp32", "esp32c2", "esp32c3", "esp32c5", "esp32c6", "esp32c61", "esp32h2"}
+)
+#: An ESP32 part named in model text: ``ESP32``, ``ESP32-C6``, ``ESP32-S3``,
+#: ``ESP32-PICO`` (classic). Not ``ESP32S3`` glued to other words.
+_MODEL_CHIP_RE = re.compile(r"(?<![0-9a-z])esp32(?:-?[a-z]\d{1,2})?(?![0-9a-z])", re.I)
+#: ``params.secrets_storage`` values.
+SECRETS_STORAGE_MODES = ("auto", "msc", "littlefs")
+
+
+def _device_chip_family(device: dict[str, Any], esptool_chip: str | None) -> tuple[str, str]:
+    """(family, where it came from) for *device*; ``("", "")`` when unknown."""
+    from hil_controller.adapters.board_identity import normalize_chip
+
+    family = normalize_chip(device.get("chip"))
+    if family:
+        return family, "the device record's chip"
+    family = normalize_chip(esptool_chip)
+    if family:
+        return family, "params.esptool_chip"
+    model = str(device.get("model") or "")
+    if "huzzah32" in re.sub(r"[^0-9a-z]", "", model.lower()):
+        return "esp32", f"model {model!r}"
+    m = _MODEL_CHIP_RE.search(model)
+    if m:
+        return normalize_chip(m.group(0)) or "", f"model {model!r}"
+    return "", ""
+
+
+def ws_secrets_storage(
+    device: dict[str, Any] | None, esptool_chip: str | None = None
+) -> tuple[str, str]:
+    """Where a WipperSnapper Arduino build on *device* reads secrets.json.
+
+    Returns ``("littlefs" | "msc", reason)``. The record's ``chip`` (read from
+    the board) decides when set; else the WS LittleFS boards table; else the
+    chip family from ``esptool_chip`` or the ESP32 part named in ``model``.
+    LittleFS for a family with no USB-OTG
+    (classic ESP32 incl. PICO / Huzzah32 / Feather V2, C2 / C3 / C5 / C6 / H2).
+    Anything else (S2 / S3 / P4 native USB, SAMD, RP2040, non-esptool
+    flashers, unknown) keeps the USB drive.
+    """
+    device = device or {}
+    flasher = str(device.get("flasher") or "").strip().lower()
+    if flasher not in ("", "esptool"):
+        return "msc", f"flasher {flasher} (not an esptool board)"
+    family, where = _device_chip_family(device, esptool_chip)
+    if not device.get("chip"):
+        # No chip read from the board itself: a WS board name in the record wins
+        # over esptool_chip / model text.
+        part = board_fs_partition(device)
+        if part is not None:
+            return "littlefs", part.source
+    if family in NO_USB_DRIVE_FAMILIES:
+        return "littlefs", f"{family} (from {where}) has no USB-OTG, so no USB drive"
+    return "msc", f"{family} (from {where})" if family else "chip family unknown"
+
+
+#: write_secrets_msc keys that only mean something for the USB drive.
+_MSC_ONLY_KEYS = ("msc_filter", "attempts", "settle_s", "filename")
+#: Keys a secrets stage carries over to its LittleFS form.
+_SECRETS_KEYS = ("io_url", "io_port", "secrets_extra")
+
+
+def apply_secrets_storage(
+    stages: list[dict[str, Any]],
+    device: dict[str, Any] | None,
+    *,
+    mode: Any = "auto",
+    esptool_chip: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Point a stage list's ``write_secrets_msc`` at LittleFS when the board needs it.
+
+    ``mode`` is the job's ``params.secrets_storage``: ``auto`` (default, see
+    :func:`ws_secrets_storage`), ``msc`` (leave the stages alone) or
+    ``littlefs`` (always convert). Each top-level ``write_secrets_msc``
+    becomes:
+
+    * ``littlefs_secrets: true`` on the last esptool ``flash`` of the job's own
+      firmware before it (firmware + secrets image in one ``write_flash``), the
+      secrets stage dropped, and a ``power_cycle`` left doubled by the drop
+      (identical to the one before it) dropped too; or
+    * with no such flash, a ``write_secrets_littlefs`` stage in its place.
+
+    ``io_url`` / ``io_port`` / ``secrets_extra`` go with it. Returns the new
+    list (copies) and notes to log. Raises ``ValueError`` for a bad mode.
+    """
+    if mode is None or mode == "":
+        mode = "auto"
+    mode = str(mode).strip().lower()
+    if mode not in SECRETS_STORAGE_MODES:
+        raise ValueError(
+            f"secrets_storage must be one of {', '.join(SECRETS_STORAGE_MODES)} (got {mode!r})"
+        )
+    if mode == "msc" or not any(s.get("type") == "write_secrets_msc" for s in stages):
+        return stages, []
+    if mode == "auto":
+        storage, why = ws_secrets_storage(device, esptool_chip)
+        if storage != "littlefs":
+            return stages, []
+    else:
+        why = "params.secrets_storage: littlefs"
+    out: list[dict[str, Any] | None] = [dict(s) for s in stages]
+    notes: list[str] = []
+    for i, stage in enumerate(out):
+        if stage is None or stage.get("type") != "write_secrets_msc":
+            continue
+        carry = {k: stage[k] for k in _SECRETS_KEYS if k in stage}
+        flash_at = next(
+            (
+                j
+                for j in range(i - 1, -1, -1)
+                if (s := out[j]) is not None
+                and s.get("type") == "flash"
+                and s.get("flasher") in (None, "", "esptool")
+                and not s.get("path")
+                and not s.get("littlefs_secrets")
+            ),
+            None,
+        )
+        if flash_at is not None:
+            target = out[flash_at]
+            assert target is not None
+            out[flash_at] = {**target, "littlefs_secrets": True, **carry}
+            out[i] = None
+            prev = next((s for s in reversed(out[:i]) if s is not None), None)
+            nxt_i = next((k for k in range(i + 1, len(out)) if out[k] is not None), None)
+            if (
+                nxt_i is not None
+                and prev is not None
+                and prev.get("type") == "power_cycle"
+                and out[nxt_i] == prev
+            ):
+                out[nxt_i] = None
+            notes.append(
+                f"secrets.json -> LittleFS ({why}): merged into flash stage {flash_at + 1} "
+                "(firmware + secrets image in one write_flash) instead of write_secrets_msc"
+            )
+        else:
+            rest = {
+                k: v for k, v in stage.items() if k != "type" and k not in _MSC_ONLY_KEYS
+            }
+            out[i] = {"type": "write_secrets_littlefs", **rest}
+            notes.append(
+                f"secrets.json -> LittleFS ({why}): write_secrets_msc runs as "
+                "write_secrets_littlefs (its own esptool session)"
+            )
+    return [s for s in out if s is not None], notes
 
 
 def parse_partition_table(data: bytes) -> list[dict[str, Any]]:
@@ -241,11 +398,12 @@ def resolve_fs_partition(
 def splice_image(firmware: bytes, fs_image: bytes, rel_offset: int) -> bytes:
     """*firmware* with *fs_image* written at *rel_offset* (bytes from its start).
 
-    The secrets are merged into the firmware so one ``write_flash`` writes
-    both, in one esptool session on every chip. A firmware shorter than the
-    filesystem offset is padded with 0xFF (erased flash); one that already
-    reaches into the filesystem region (a merged image filled to flash size)
-    has that region replaced.
+    Offline helper (tests, building a single provisioning image). The bench
+    writes firmware and secrets as two segments of one ``write_flash`` instead
+    (``bench_stages._littlefs_flash_segments``), so nothing is padded on the
+    wire. A firmware shorter than the filesystem offset is padded with 0xFF
+    (erased flash); one that already reaches into the filesystem region has
+    that region replaced.
     """
     if rel_offset < 0:
         raise LittlefsSecretsError(
@@ -285,12 +443,17 @@ def mask_secrets_doc(doc: Any) -> Any:
 
 
 def _import_littlefs() -> Any:
+    """``littlefs-python``, imported only when an image is built or read.
+
+    It is the optional ``littlefs`` extra (``pip install -e '.[littlefs]'``): a
+    controller without it runs every job except a LittleFS secrets write.
+    """
     try:
         import littlefs
-    except ImportError as exc:  # pragma: no cover - dependency is declared
+    except ImportError as exc:
         raise LittlefsSecretsError(
-            "the littlefs-python package is not installed on the controller "
-            "(pip install littlefs-python)"
+            "the littlefs-python package is not installed on the controller: "
+            "pip install -e '.[littlefs]' (or pip install littlefs-python)"
         ) from exc
     return littlefs
 

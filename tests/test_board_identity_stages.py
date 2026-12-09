@@ -306,17 +306,23 @@ async def test_flash_merges_littlefs_secrets_into_one_write(tmp_path):
     await run_stages(stages, ctx)
     writes = host.writes()
     assert len(writes) == 1  # firmware + secrets in ONE write_flash
-    remote = writes[0][-1]
-    assert writes[0][-2] == "0x0" and remote.endswith("firmware-with-secrets.bin")
-    merged = host.copied[remote]
-    assert merged[: fw.stat().st_size] == fw.read_bytes()
-    files = read_littlefs_image(merged[0x3D0000 : 0x3D0000 + 0x20000])
+    argv = writes[0]
+    tail = argv[argv.index("write_flash") + 1 :]
+    # M5: two segments, the job's own firmware untouched, no 0xFF padding
+    assert tail[:2] == ["0x0", "/tmp/hil/job/firmware.bin"]
+    assert tail[2] == "0x3D0000" and tail[3].endswith("littlefs-secrets.bin")
+    remote = tail[3]
+    image = host.copied[remote]
+    assert len(image) == 0x20000  # just the partition, nothing padded
+    assert list(host.copied) == [remote]  # only the secrets image was uploaded
+    files = read_littlefs_image(image)
     doc = json.loads(files["secrets.json"])
     assert doc["io_key"] == SECRETS["IO_KEY"] and doc["io_port"] == 1884
     assert doc["network_type_wifi"]["network_password"] == "changeme"
-    # verify checks what was written; the secrets file is removed afterwards
+    # verify checks the firmware itself; the secrets file is removed afterwards
     verify = [a for a in host.esptool() if "verify_flash" in a][0]
-    assert verify[-1] == remote
+    assert verify[-1] == "/tmp/hil/job/firmware.bin"
+    assert ctx.artifact is not None and ctx.artifact.path == "/tmp/hil/job/firmware.bin"
     rm = [a for a in host.argvs if a[:2] == ["rm", "-rf"]]
     assert rm and remote.startswith(rm[-1][2])
     assert ctx.secret_files == []
@@ -326,6 +332,32 @@ async def test_flash_merges_littlefs_secrets_into_one_write(tmp_path):
     asset = (tmp_path / "littlefs-secrets.json").read_text()
     assert not any(v in asset for v in _secret_values())
     assert json.loads(asset)["partition"]["offset"] == "0x3D0000"
+
+
+async def test_flash_littlefs_refuses_a_firmware_reaching_into_the_filesystem(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    fw = tmp_path / "filled.bin"
+    data = bytearray(_firmware(tmp_path).read_bytes())
+    data += bytes([0xFF]) * (0x3D0000 + 0x20000 - len(data))  # filled to flash size
+    fw.write_bytes(bytes(data))
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path, device={"id": "huzzah", "model": "Huzzah32"},
+        local_firmware_path=str(fw), protomq_host="h", protomq_port=1,
+    )
+    with pytest.raises(StageError, match="reaches into the filesystem partition"):
+        await run_stages([{"type": "flash", "offset": "0x0", "littlefs_secrets": True}], ctx)
+    assert host.writes() == [] and host.copied == {}
+
+
+async def test_flash_littlefs_without_local_firmware_uses_the_board_table(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path, device={"id": "v2", "model": "Feather ESP32 V2"},
+        protomq_host="h", protomq_port=1,
+    )
+    await run_stages([{"type": "flash", "offset": "0x0", "littlefs_secrets": True}], ctx)
+    tail = host.writes()[0][host.writes()[0].index("write_flash") + 1 :]
+    assert tail[0::2] == ["0x0", "0x670000"]
 
 
 async def test_write_secrets_littlefs_separate_write_at_partition_offset(tmp_path):
@@ -463,7 +495,10 @@ async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeyp
     assert read[read.index("--before") + 1] == "no-reset"
     assert read[read.index("--after") + 1] == "no-reset"
     assert esptool.index(read) < esptool.index(writes[0])
-    assert "--erase-all" in writes[0] and writes[0][-1].endswith("firmware-with-secrets.bin")
+    assert "--erase-all" in writes[0]
+    tail = writes[0][writes[0].index("write-flash") + 2 :]
+    assert tail[:3] == ["0x0", "/tmp/hil/j/firmware.bin", "0x3D0000"]
+    assert tail[3].endswith("littlefs-secrets.bin")
     assert not any("default-reset" in " ".join(a) for a in esptool)
 
 
@@ -528,3 +563,33 @@ async def test_arduino_host_local_honours_verify_identity_param():
     await adapter._flash()
     assert len(pi.reads()) == 1 and len(pi.esptool()) == 1
     assert "wrong board" in adapter._deploy_stdout
+
+
+async def test_write_secrets_littlefs_releases_the_serial_capture(tmp_path):
+    """After a power_cycle the capture holds the port: pause it around the
+    identity read + write, resume for the boot log."""
+    host = FakeHost(ESP32_READ_MAC)
+    order: list[str] = []
+    orig = host.exec
+
+    async def exec_(argv: list[str], **kw: Any) -> MagicMock:
+        if "esptool" in argv:
+            order.append("read" if "read_mac" in argv else "write")
+        return await orig(argv, **kw)
+
+    host.exec = exec_  # type: ignore[method-assign]
+
+    async def pause() -> None:
+        order.append("pause")
+
+    async def resume() -> None:
+        order.append("resume")
+
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path,
+        device={"id": "huzzah", "model": "Huzzah32 ESP32 Feather v1", "mac": "cc:db:a7:0c:73:a0"},
+        verify_identity="auto", protomq_host="h", protomq_port=1,
+        pause_serial=pause, resume_serial=resume,
+    )
+    await run_stages([{"type": "write_secrets_littlefs"}], ctx)
+    assert order == ["pause", "read", "write", "resume"]
