@@ -25,7 +25,7 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install -e ".[test,lint,camera,mcp]"
+        run: pip install -e ".[test,lint,camera,mcp,littlefs]"
 
       - name: Lint
         run: ruff check src/ tests/

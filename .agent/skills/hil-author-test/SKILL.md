@@ -74,14 +74,18 @@ Critical gotchas baked into this order:
   **not** unmap the solenoid channel. Use it when a latched state must survive
   the reset (e.g. a held TCA9548A I2C mux channel — see hil-i2c-strands); a
   true solenoid cold-boot would drop the latch.
-- **Board identity runs before the first erase/write, by itself.** The job
-  reads the chip's MAC with `--before <that stage's before> --after no_reset
-  --no-stub read_mac` (no stub, so the chip stays in download mode) and compares
-  it with the device record. Don't add a stage for it. A mismatch is `wrong
-  board at <port>: expected <mac>, saw <mac>`: state `error`, nothing written,
-  power untouched. Treat it as infra (the bench is mis-cabled or the record is
-  stale), never as a firmware verdict. Unrecorded MAC: logged + `identity.json`
-  asset with the `PATCH` to record it.
+- **Board identity runs before the first erase/write, by itself** when the
+  device record has a `mac` (`params.verify_identity`: `auto` default = enforce
+  with a recorded MAC, else off; `enforce` / `observe` / `off`). The job reads
+  the chip's MAC with `--baud 115200 --before <that stage's before> --after
+  no_reset --no-stub read_mac` (no stub, so the chip stays in download mode;
+  115200 so the ROM is still at the baud the next `no_reset` session opens at)
+  and compares it with the record. Don't add a stage for it. A mismatch is
+  `wrong board at <port>: expected <mac>, saw <mac>`: state `error`, nothing
+  written, power untouched. Treat it as infra (the bench is mis-cabled or the
+  record is stale), never as a firmware verdict. To learn an unrecorded MAC
+  from a job, set `verify_identity: "observe"`: logged + `identity.json` asset
+  with the `PATCH` to record it.
 
 ### Native-USB ESP32-S2 / ESP32-S3 (the default when the board is one)
 
@@ -277,21 +281,25 @@ verify_checkin | inject_…    # assert: it checked in / behaved as expected
 **Boards with no USB drive (LittleFS: Huzzah32, Feather ESP32 V2, QT Py ESP32
 Pico, ESP32-C3 / C5 / C6).** WipperSnapper reads `/secrets.json` from LittleFS
 there, so there is no MSC volume to write and no `power_cycle` before secrets.
-Merge the secrets into the flash instead:
+You don't have to change an existing chain: `params.secrets_storage: auto`
+(default) turns its `write_secrets_msc` into the form below for those boards
+(`msc` pins the drive, `littlefs` forces LittleFS). Written out, it is:
 
 ```
 enter_bootloader → erase                     # before/after: no_reset
 flash@0x0  littlefs_secrets: true            # firmware + LittleFS image, ONE write_flash
-(verify)                                     # checks the merged image
+(verify)                                     # checks the firmware
 power_cycle → verify_checkin | inject_…
 ```
 
 `littlefs_secrets` builds a LittleFS image holding the job's `secrets.json`
 (same JSON as the MSC path, `secrets_extra` works too), places it at the board's
-filesystem partition inside a copy of the firmware (offset from the firmware's
-own partition table at 0x8000, else the WS boards definition: `0x3D0000` /
-128 KiB on 4 MB boards, `0x670000` / 1.5 MiB on 8 MB ESP32s; override with
-`fs_offset`/`fs_size`) and writes the result in one esptool session. Or write
+filesystem partition (offset from the firmware's own partition table at
+0x8000, else the WS boards definition: `0x3D0000` / 128 KiB on 4 MB boards,
+`0x670000` / 1.5 MiB on 8 MB ESP32s; override with `fs_offset`/`fs_size`) and
+writes it as a second segment of the same `write_flash` (`0x0 fw.bin
+<fs_offset> littlefs.bin`, one esptool session, nothing padded). A firmware
+image that reaches into the partition is refused. Or write
 it on its own after the firmware with `{"type": "write_secrets_littlefs",
 "before": "no_reset", "after": "no_reset"}` (UART-bridge boards; refused on a
 native-USB S2, which loses download mode between sessions). The image is

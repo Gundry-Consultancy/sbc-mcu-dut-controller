@@ -376,3 +376,34 @@ async def test_unquoted_sexagesimal_mac_in_yaml_is_recovered(tmp_path):
     await init_db(db)
     await seed_topology(db, str(topo))
     assert (await _row(db, "d"))["mac"] == "10:06:12:18:34:56"
+
+
+@pytest.mark.parametrize(
+    ("written", "want"),
+    [
+        ("10:06:12:18:34:56", "10:06:12:18:34:56"),  # YAML 1.1 base-60 int
+        ("001122334455", "00:11:22:33:44:55"),  # octal int
+        ("101122334455", "10:11:22:33:44:55"),  # decimal int
+        ("0x1122334455", None),  # hex int: not a MAC as written, kept as text below
+    ],
+)
+async def test_unquoted_digit_only_macs_seed_from_their_text(tmp_path, written, want):
+    """L1: the seeder reads an unquoted all-digit MAC from its YAML text, so the
+    base YAML 1.1 picked never turns it into a different, valid-looking MAC."""
+    topo = tmp_path / "t.yaml"
+    topo.write_text(
+        "hosts:\n  - id: h\n    addr: 1.2.3.4\ndevices:\n"
+        f"  - id: d\n    host_id: h\n    mac: {written}\n"
+    )
+    db = str(tmp_path / "t.db")
+    await init_db(db)
+    await seed_topology(db, str(topo))
+    got = (await _row(db, "d"))["mac"]
+    assert got == (want if want is not None else written)
+
+
+def test_seed_mac_refuses_a_bare_number():
+    from hil_controller.topology.seeder import _seed_mac
+
+    assert _seed_mac({"id": "d", "mac": 1122334455}) is None
+    assert _seed_mac({"id": "d", "mac": "CC-DB-A7-0C-73-A0"}) == "cc:db:a7:0c:73:a0"

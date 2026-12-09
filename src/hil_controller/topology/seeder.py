@@ -69,9 +69,11 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
         log.warning("Topology file not found: %s", path)
         return
 
-    data = yaml.safe_load(path.read_text()) or {}
+    text = path.read_text()
+    data = yaml.safe_load(text) or {}
     hosts = data.get("hosts", [])
     devices = data.get("devices", [])
+    _restore_raw_macs(devices, text)
     auxes = data.get("auxes", [])
     cameras = data.get("cameras", [])
     connections = data.get("connections", [])
@@ -569,18 +571,77 @@ def _runtime_device_field_drift(
     return drift
 
 
+def _raw_device_macs(text: str) -> dict[str, str]:
+    """``devices[*].mac`` exactly as written in the YAML text, keyed by device id.
+
+    PyYAML (YAML 1.1) types an unquoted MAC made only of digits before the
+    seeder sees it: ``10:06:12:18:34:56`` becomes a base-60 int,
+    ``001122334455`` an octal one, ``101122334455`` a decimal one. The int alone
+    cannot say which, so the scalar's own text is read from the node tree.
+    """
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        return {}
+    out: dict[str, str] = {}
+    if not isinstance(root, yaml.MappingNode):
+        return out
+    for key, value in root.value:
+        if not (isinstance(key, yaml.ScalarNode) and key.value == "devices"):
+            continue
+        if not isinstance(value, yaml.SequenceNode):
+            continue
+        for item in value.value:
+            if not isinstance(item, yaml.MappingNode):
+                continue
+            fields = {k.value: v for k, v in item.value if isinstance(k, yaml.ScalarNode)}
+            node_id, node_mac = fields.get("id"), fields.get("mac")
+            if isinstance(node_id, yaml.ScalarNode) and isinstance(node_mac, yaml.ScalarNode):
+                out[str(node_id.value)] = str(node_mac.value)
+    return out
+
+
+def _restore_raw_macs(devices: Any, text: str) -> None:
+    """Put back the written text of any device ``mac`` YAML 1.1 read as a number."""
+    if not isinstance(devices, list):
+        return
+    numeric = [
+        d for d in devices
+        if isinstance(d, dict)
+        and isinstance(d.get("mac"), int | float)
+        and not isinstance(d.get("mac"), bool)
+    ]
+    if not numeric:
+        return
+    raw = _raw_device_macs(text)
+    for d in numeric:
+        written = raw.get(str(d.get("id")))
+        if written is not None:
+            log.warning(
+                "device %s: quote mac %s in the topology file (YAML 1.1 reads it as a "
+                "number); seeded from its text",
+                d.get("id"), written,
+            )
+            d["mac"] = written
+
+
 def _seed_mac(device: dict[str, Any]) -> str | None:
-    """The YAML ``mac`` in canonical form; an unparseable one is kept as written."""
+    """The YAML ``mac`` in canonical form.
+
+    An unparseable string is kept as written (a job then fails with a clear
+    "recorded mac is not a MAC address" infra error). A number whose written
+    text is unknown (YAML 1.1 typed an unquoted digit-only MAC, see
+    :func:`_raw_device_macs`) is refused with an error and not seeded: guessing
+    its base would record a wrong but valid-looking MAC.
+    """
     raw = device.get("mac")
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        # PyYAML (YAML 1.1) reads an unquoted all-digit MAC such as
-        # 10:06:12:18:34:56 as a base-60 integer: rebuild its six groups.
-        log.warning("device %s: quote mac in the topology file (read as %d)", device.get("id"), raw)
-        groups = []
-        for _ in range(5):
-            raw, rest = divmod(raw, 60)
-            groups.append(f"{rest:02d}")
-        raw = ":".join([f"{raw:02d}", *reversed(groups)])
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        log.error(
+            "device %s: mac was read as the number %r, not a MAC address; quote it in "
+            "the topology file (mac: \"aa:bb:cc:dd:ee:ff\"). Not seeded",
+            device.get("id"), raw,
+        )
+        return None
     try:
         return normalize_mac(raw)
     except ValueError:

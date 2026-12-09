@@ -21,13 +21,15 @@ dependencies = [
     "jinja2>=3.1",
     "aiomqtt>=2.0",
     "miniupnpc>=2.2",
-    # LittleFS images holding secrets.json for ESP boards without a USB drive
-    # (adapters/littlefs_secrets.py). Binary wheels incl. manylinux aarch64.
-    "littlefs-python>=0.19",
 ]
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.30,<2"]
+# LittleFS images holding secrets.json for ESP boards without a USB drive
+# (adapters/littlefs_secrets.py, imported only when a job writes one). Install
+# it on the controller: firmware-bench routes write_secrets_msc for those boards
+# (Huzzah32, Feather ESP32 V2, C3/C5/C6 ...) through LittleFS by default.
+littlefs = ["littlefs-python>=0.19"]
 # mDNS discovery of esp-usbip-bridges (_hil-bridge._tcp). Optional: without it
 # the controller falls back to avahi-browse, else add-by-address only.
 discovery = ["zeroconf>=0.130"]

@@ -1366,7 +1366,7 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
     except FlasherError as exc:
         text = f"{getattr(exc, 'stdout', '') or ''}\n{getattr(exc, 'stderr', '') or ''}"
         if not parse_base_mac(text):
-            doc = {
+            doc: dict[str, Any] = {
                 "device_id": device_id, "port": port, "verdict": "unreadable", "mode": mode,
                 "recorded": {"mac": expected_mac, "chip": expected_chip},
                 "detail": f"esptool could not read the board: {exc}",
