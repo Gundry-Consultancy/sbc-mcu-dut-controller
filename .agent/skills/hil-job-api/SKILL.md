@@ -89,6 +89,15 @@ from the device's by-path serial), and the device's wiring (`serial_port`,
 `hub_host_id`, `solenoid_channel`, `flasher`, `build_target`) all come from the
 DB, never the request.
 
+**IO username on the local broker.** With placeholder creds (`IO_KEY` empty or
+`placeholder`; `IO_USERNAME` empty, `hil` or `placeholder`) the controller
+writes a job-derived username into the DUT's `secrets.json` (the local protoMQ
+broker is anonymous). Every broker stage
+(`verify_checkin`, `inject_protobuf`, the i2c / pixel / display injects)
+publishes and listens under that same user, or under the one `verify_checkin`
+saw the DUT use. Don't add `io_username` to inject stages; it is only an
+override for targeting a different user on purpose.
+
 **protoMQ / protobuf refs** (firmware-bench `params`): `protomq_ref` (default
 `displays-v2-testing`), `protomq_repo`, `protobuf_ref` (default `api-v2`),
 `protobuf_repo`, `protomq_script` (a play script to activate). The broker
