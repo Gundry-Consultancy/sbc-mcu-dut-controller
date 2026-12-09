@@ -412,3 +412,30 @@ async def test_protomq_skipped_without_secrets_stage(tmp_path: Path, _patch_coll
     ctx = _patch_collaborators["ctx"]
     assert ctx.protomq_port == 0
     await a.release()
+
+
+# --------------------------------------------------------------------------- #
+# default stages follow the device's flasher (#19)                            #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("device_over", "expected"),
+    [
+        ({}, ["enter_bootloader", "erase", "flash", "verify", "power_cycle"]),
+        ({"flasher": "uf2-msc"}, ["enter_bootloader", "erase", "flash", "power_cycle"]),
+        ({"flasher": "bossac"}, ["enter_bootloader", "flash", "power_cycle"]),
+        ({"model": "Raspberry Pi Pico W"}, ["enter_bootsel", "picotool_rescue", "power_cycle"]),
+    ],
+)
+def test_build_stages_default_follows_device_flasher(
+    tmp_path: Path, device_over: dict, expected: list[str]
+) -> None:
+    a = _adapter(tmp_path, bare=True)
+    a.device = {**a.device, **device_over}
+    types = [
+        s["type"]
+        for s in a._build_stages(log_port="")
+        if s["type"] not in ("start_serial_log", "print_boot_log")
+    ]
+    assert types == expected
