@@ -11,8 +11,8 @@
 #   HIL_WIFI_SSID / HIL_WIFI_PASSWORD — bench WiFi the DUT joins to reach protomq
 #   HIL_IO_USERNAME / HIL_IO_KEY      — Adafruit IO creds (placeholders are fine;
 #                                       the per-session protomq broker autoresponds)
-#   HIL_CONTROLLER_REPO_TOKEN — read access to the (private) controller repo to
-#                               fetch scripts/hil_bisect.py + hil_controller.bisect
+#   (no repo token needed: scripts/hil_bisect.py + hil_controller.bisect come
+#    from the public Gundry-Consultancy/sbc-mcu-dut-controller)
 #
 # Variables:
 #   HIL_BASE_URL              — e.g. http://tachyon-<...>.ts.net:8080
@@ -70,8 +70,7 @@ jobs:
       - name: Fetch the bisection engine from the controller repo
         uses: actions/checkout@v4
         with:
-          repository: Gundry-Consultancy/usbip-hil-controller
-          token: ${{ secrets.HIL_CONTROLLER_REPO_TOKEN }}
+          repository: Gundry-Consultancy/sbc-mcu-dut-controller
           path: controller
           sparse-checkout: |
             src/hil_controller/bisect.py

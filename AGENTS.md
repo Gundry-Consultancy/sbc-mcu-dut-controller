@@ -4,7 +4,9 @@ FastAPI controller for a hardware-in-the-loop (HIL) bench fleet: it flashes and
 drives real microcontroller + SBC DUTs over SSH-managed hosts, with solenoid
 power control, camera proof capture, and I2C component-strand muxing. This is
 the public, cleaned-secrets home of the platform (history shared with the
-private `usbip-hil-controller` deploy repo).
+now-retired private `usbip-hil-controller` deploy repo). The Tachyon deploys
+from public `main`, and the live bench topology is `run/topology.yaml` here
+(see `docs/tachyon-setup-and-resume.md` "Deploy source").
 
 ## Start here
 

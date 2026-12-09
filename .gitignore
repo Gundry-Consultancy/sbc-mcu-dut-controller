@@ -223,3 +223,9 @@ __marimo__/
 
 # rubbish
 .scratch/run/jobs/
+
+# Live controller state lives in run/ on the Tachyon. Only the bench topology
+# is tracked (refreshed with POST /v1/topology/save); the job DB, job dirs,
+# firmware uploads, controller.env and the save/deploy backups never are.
+/run/*
+!/run/topology.yaml

@@ -99,6 +99,50 @@ Several hosts share `/etc/hil/keys/rpi-hil-fleet`; `rpi-displays` uses its own
 
 ---
 
+## Deploy source (from 2026-12-09)
+
+The Tachyon runs the controller from **public `main`** of
+`Gundry-Consultancy/sbc-mcu-dut-controller`. The private
+`Gundry-Consultancy/usbip-hil-controller` deploy repo (branch
+`codex/usbip-uat-live`) is **retired**; nothing new goes there.
+
+- **Code:** `git pull` of public `main` (plus `git submodule update --init`).
+  No more "sync public main into the private branch" step, so `examples/`,
+  docs and skills can no longer drift behind the tests.
+- **Live topology:** `run/topology.yaml` is tracked in the public repo. After
+  changing devices through the API/web UI, `POST /v1/topology/save` writes the
+  runtime DB back into that file in place (keeping a `.bak-<timestamp>` copy);
+  review `git diff run/topology.yaml` and commit/PR it. Live device *status*
+  stays in the DB.
+- **Everything else in `run/` stays local and untracked** (`.gitignore`:
+  `/run/*` except `run/topology.yaml`): `jobs.db`, `jobs/`,
+  `firmware_uploads/`, `controller.env` (real tokens/Wi-Fi), `*.bak*`,
+  `*.predeploy*`. No secrets in `run/topology.yaml`: hosts name SSH key
+  *paths*; bridge tokens come from env vars.
+
+### One-time switch from the private checkout
+
+The private branch *tracks* `run/jobs/**`, `run/firmware_uploads/**` and the
+topology backups, so `git checkout` of public `main` inside the old checkout
+would delete those files from disk. Use a fresh checkout and copy `run/`
+across instead (operator steps; stop the controller first):
+
+```bash
+cd ~/dev-projects/python
+git clone https://github.com/Gundry-Consultancy/sbc-mcu-dut-controller.git sbc-mcu-dut-controller
+cd sbc-mcu-dut-controller && git submodule update --init
+cp -a ../usbip-hil-controller/run/. run/        # jobs.db, jobs/, uploads, controller.env, live topology
+git status --short run/                          # only run/topology.yaml may show as modified
+git diff run/topology.yaml                       # live file (incl. any unpushed local commit) vs public
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[mcp,camera]"
+grep -nE 'HIL_(TOPOLOGY_FILE|DB_PATH)|usbip-hil-controller' run/controller.env   # fix absolute paths
+```
+
+Resolve any `git diff run/topology.yaml` difference before restarting. Either
+keep the live values and commit them, or confirm the public file is right.
+Then point the start command or systemd unit at the new directory. The
+commands below use the old directory name; substitute the new one.
+
 ## Resuming After Reboot / Fresh Session
 
 ### 1. Ensure SSH agent has the key
