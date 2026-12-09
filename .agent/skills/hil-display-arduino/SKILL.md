@@ -63,10 +63,13 @@ means writing a spec, not editing the driver.
 
 Step kinds (each takes optional `settle_s`):
 - **`display_add`** — `interface: i8080` uses the controller's
-  `display_add_i8080` builder; for SPI / I2C panels pass the controller's
-  `kind: display_add` (+ `display_write` / `display_modify` / `display_remove`)
-  with builder `params` (see "SPI / I2C displays" below), or any message via
-  `message_type` + `payload_json`. i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
+  `display_add_i8080` builder. For SPI / I2C panels use an `inject` /
+  `component_add` step with the controller's `kind: display_add` (+
+  `display_write` / `display_modify` / `display_remove`) and builder `params`
+  (see "SPI / I2C displays" below). **Companion change:** the firmware repo's
+  `hil_display_test.py` must pass those kinds and params (and `echo`,
+  `message_type` + `payload_json`) through to the stage; until it does, submit
+  the stages directly (controller `docs/api.md` "Sending protobufs"). i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
   `rst`, `wr`/`rd` (`pin_write`/`pin_read`; the builder refuses `alpha.1` without `wr`,
   as that firmware rejects the Add). `status_bar` always means "show the bar" (default `true`).
 - **`proto`** (on `display_add`, passed to the builder as `params.proto`) — the

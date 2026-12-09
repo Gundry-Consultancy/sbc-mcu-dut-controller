@@ -473,8 +473,10 @@ short form):
 unchanged. alpha.1 / alpha.2 SPI and I2C displays have no builder: send them
 with `message_type` + `payload_json`.
 
-Builder params (snake_case; unknown keys fail the stage, naming the key; the
-whole stage is checked when the job is submitted, before any hardware moves):
+Builder params (snake_case; unknown keys fail the stage, naming the key). The
+builder params are checked by `validate_stages`: at submit for MCP
+`prepare_job` / `submit_job` and the web form, and for a plain `POST /v1/jobs`
+when the job starts (after firmware staging, before the first stage runs):
 
 | param | for | notes |
 |---|---|---|
@@ -562,24 +564,48 @@ Feather ESP32-S3 Reverse TFT (ST7789 240×135 on SPI) Add + Write, alpha.6:
 ```
 
 Metro ESP32-S2 + 16×2 character LCD on the MCP23008 I2C backpack at `0x20`
-(SDA GPIO33, SCL GPIO34): replace the two `inject_protobuf` stages with
+(SDA GPIO33, SCL GPIO34), Add + Write, alpha.6:
 
 ```json
-{"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
- "params": {"display_class": "char_lcd", "name": "charlcd16x2", "driver": "charlcd",
-            "i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
-            "rows": 2, "columns": 16}},
-{"type": "inject_protobuf", "kind": "display_write", "echo": true, "settle_s": 5,
- "params": {"i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
-            "message": "HIL generic send\nMetro S2 LCD OK"}}
+{
+  "target": {"device": {"id": "mcu-metro-lcd-16x2"}, "pool": "public"},
+  "script": "firmware-bench",
+  "params": {
+    "firmware": {"path": "<path from POST /v1/firmware: an alpha.6 WipperSnapper build>"},
+    "protobuf_ref": "7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8",
+    "window_minutes": 0,
+    "stages": [
+      {"type": "enter_bootloader"},
+      {"type": "erase", "before": "no_reset", "after": "no_reset"},
+      {"type": "flash", "offset": "0x0", "before": "no_reset", "after": "no_reset"},
+      {"type": "verify", "before": "no_reset", "after": "no_reset"},
+      {"type": "power_cycle"},
+      {"type": "write_secrets_msc"},
+      {"type": "power_cycle"},
+      {"type": "verify_checkin", "proto": "v2"},
+      {"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
+       "params": {"display_class": "char_lcd", "name": "charlcd16x2", "driver": "charlcd",
+                  "i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+                  "rows": 2, "columns": 16}},
+      {"type": "inject_protobuf", "kind": "display_write", "echo": true, "settle_s": 5,
+       "params": {"i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+                  "message": "HIL generic send\nMetro S2 LCD OK"}}
+    ]
+  },
+  "secrets": {"IO_USERNAME": "hil", "IO_KEY": "hil", "WIFI_SSID": "free4all", "WIFI_PASSWORD": "password"},
+  "timeouts": {"total_s": 1200}
+}
 ```
 
-with `"target": {"device": {"id": "mcu-metro-lcd-16x2"}, …}`. v2 pin strings
+v2 pin strings
 resolve by skipping the non-numeric prefix (`"D33"` → 33, firmware
 `ws_helper_pins.h`), so `"33"` and `"GPIO33"` mean the same pin.
 
-Firmware that speaks **alpha.5** (Arduino #1191-era `display-proto-246`
-builds): add `"proto": "alpha.5"` to each stage's `params` and pin
+The controller cannot tell which layout a firmware speaks, only which protos
+the broker imported. As of 2026-12-09 no public Adafruit_Wippersnapper_Arduino
+branch is on alpha.6 yet (the newest display branch, `display-proto-246`, is
+alpha.5). Firmware that speaks **alpha.5** (Arduino #1191-era
+`display-proto-246` builds): add `"proto": "alpha.5"` to each stage's `params` and pin
 `"protobuf_ref": "0b22433bef7655042d49152670fbc0afad296e13"`. **v1** firmware
 (released WipperSnapper): `"api": "v1"` in `params`, `verify_checkin` with
 `"proto": "v1"`. v1 has no `panel` or status bar (drop them; `driver: ST7789`
