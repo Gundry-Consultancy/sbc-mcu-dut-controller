@@ -20,6 +20,7 @@ different secrets-delivery mechanism later without touching the stage pipeline.
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import logging
@@ -85,6 +86,17 @@ def select_block_device(by_id_names: list[str], msc_filter: str) -> str | None:
     return matches[0]
 
 
+def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge *over* into a copy of *base*; *over* wins on leaves."""
+    out = copy.deepcopy(base)
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
 def render_secrets_json(
     *,
     io_url: str,
@@ -93,12 +105,19 @@ def render_secrets_json(
     io_key: str = "",
     wifi_ssid: str = "",
     wifi_password: str = "",
+    extra: dict[str, Any] | None = None,
 ) -> str:
     """Render the WipperSnapper-Arduino ``secrets.json`` body.
 
     Field names match ``examples/wippersnapper-arduino/secrets.example.json``
     (``io_url`` / ``io_port`` are the broker overrides). ``io_port`` is emitted
     as a JSON number. Only the WiFi block is included when an SSID is given.
+
+    ``extra`` adds other WipperSnapper keys (e.g.
+    ``{"network_type_wifi": {"network_country": "GB"}}``,
+    ``status_pixel_brightness``). It is deep-merged *under* the rendered
+    fields: the credential/broker values above always win, so ``extra`` can add
+    keys beside them but never override ``io_*`` or the SSID/password.
     """
     body: dict[str, Any] = {
         "io_username": io_username,
@@ -111,6 +130,10 @@ def render_secrets_json(
             "network_ssid": wifi_ssid,
             "network_password": wifi_password,
         }
+    if extra:
+        if not isinstance(extra, dict):
+            raise TypeError("secrets extra must be a JSON object")
+        body = _deep_merge(extra, body)
     return json.dumps(body, indent=2) + "\n"
 
 

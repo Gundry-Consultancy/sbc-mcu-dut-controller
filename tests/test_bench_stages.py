@@ -725,6 +725,47 @@ async def test_write_secrets_msc_stage_uses_protomq_port_and_filter() -> None:
 
 
 @pytest.mark.asyncio
+async def test_write_secrets_msc_stage_merges_secrets_extra_without_logging_it() -> None:
+    async def _exec(argv, **kwargs):
+        if argv[:2] == ["ls", "-1"]:
+            return _result(0, stdout="usb-Adafruit_QT_Py_ESP32-S3-0:0")
+        if argv[:3] == ["udisksctl", "mount", "-b"]:
+            return _result(0, stdout="Mounted /dev/sda at /media/pi/WIPPER.")
+        return _result(0)
+
+    tp = AsyncMock()
+    tp.exec = AsyncMock(side_effect=_exec)
+    lines: list[str] = []
+    ctx = _ctx(
+        tp,
+        device={},
+        msc_filter="QT_Py_ESP32-S3",
+        protomq_host="192.168.1.169",
+        protomq_port=1884,
+        secrets={"IO_USERNAME": "bench", "IO_KEY": "k", "WIFI_SSID": "N", "WIFI_PASSWORD": "p"},
+        emit=lines.append,
+    )
+    extra = {"network_type_wifi": {"network_country": "XQ"}, "io_key": "override"}
+    await run_stages([{"type": "write_secrets_msc", "secrets_extra": extra}], ctx)
+
+    tee_call = next(c for c in tp.exec.call_args_list if c.args[0][0] == "tee")
+    import json as _json
+
+    body = _json.loads(tee_call.kwargs["stdin"].decode())
+    assert body["network_type_wifi"]["network_country"] == "XQ"
+    assert body["network_type_wifi"]["network_ssid"] == "N"
+    assert body["io_key"] == "k"  # credentials from secrets win
+    assert not any("XQ" in ln or "override" in ln for ln in lines)  # values never logged
+
+
+@pytest.mark.asyncio
+async def test_write_secrets_msc_stage_rejects_non_object_extra() -> None:
+    ctx = _ctx(_transport(), msc_filter="X", protomq_host="h", protomq_port=1884)
+    with pytest.raises(StageError, match="secrets_extra must be a JSON object"):
+        await run_stages([{"type": "write_secrets_msc", "secrets_extra": ["x"]}], ctx)
+
+
+@pytest.mark.asyncio
 async def test_write_secrets_msc_stage_requires_broker() -> None:
     tp = _transport()
     ctx = _ctx(tp, msc_filter="X", protomq_port=0)  # no port → cannot point firmware anywhere
