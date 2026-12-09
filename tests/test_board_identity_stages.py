@@ -83,7 +83,7 @@ def _ctx(host: FakeHost, hub: AsyncMock, tmp_path: Path, **kw: Any) -> BenchCont
         hub_transport=hub,
         flash_serial_port=PORT,
         esptool_chip="auto",
-        identity_path=str(tmp_path / "identity.json"),
+        identity_path=str(tmp_path / "identity.json"), verify_identity=True,
         littlefs_secrets_path=str(tmp_path / "littlefs-secrets.json"),
         secrets=dict(SECRETS),
         **kw,
@@ -383,7 +383,7 @@ async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeyp
     ctx = _s2_ctx(
         pi, device, esptool_cli="v5", local_firmware_path=str(fw),
         protomq_host="192.168.1.10", protomq_port=1884, secrets=dict(SECRETS),
-        identity_path=str(tmp_path / "identity.json"),
+        identity_path=str(tmp_path / "identity.json"), verify_identity=True,
     )
     stages = [
         {"type": "enter_bootloader", "entry": "native_usb"},
@@ -414,7 +414,10 @@ async def test_s2_wrong_board_stops_before_the_erase_all_session(tmp_path, monke
     monkeypatch.setattr(enu.asyncio, "sleep", _instant)
     pi = S2Pi(APP, after_touch=ROM_OTG)
     device = {**METRO, "mac": "84:f7:03:ef:bf:ba"}
-    ctx = _s2_ctx(pi, device, esptool_cli="v5", identity_path=str(tmp_path / "identity.json"))
+    ctx = _s2_ctx(
+        pi, device, esptool_cli="v5", identity_path=str(tmp_path / "identity.json"),
+        verify_identity=True,
+    )
     with pytest.raises(WrongBoardError, match="expected 84:f7:03:ef:bf:ba, saw 60:55:f9:da:ba:72"):
         await run_stages(
             [

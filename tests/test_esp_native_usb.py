@@ -120,6 +120,9 @@ class BenchPi:
 
 
 def _ctx(pi: BenchPi, device: dict[str, Any], **kw: Any) -> BenchContext:
+    # These tests pin exact esptool sessions; the board-identity read before the
+    # first write has its own S2 tests (test_board_identity_stages.py).
+    kw.setdefault("verify_identity", False)
     return BenchContext(
         dut_transport=pi,
         hub_transport=pi,
@@ -438,7 +441,10 @@ async def test_host_local_flash_runs_on_the_pi_with_s2_layout() -> None:
     # never attached over USB/IP, never flashed from the controller
     assert not any("usbip" in " ".join(c.args[0]) for c in controller.exec.call_args_list)
     assert not any("usbip" in " ".join(c) for c in pi.calls)
-    writes = pi.esptool()
+    # A ROM-only identity read (no MAC on record: noted, not fatal), then ONE write.
+    reads = [c for c in pi.esptool() if c[-1] == "read-mac"]
+    assert len(reads) == 1 and "--no-stub" in reads[0]
+    writes = [c for c in pi.esptool() if c[-1] != "read-mac"]
     assert len(writes) == 1
     argv = writes[0]
     assert argv[argv.index("--chip") + 1] == "esp32s2"
