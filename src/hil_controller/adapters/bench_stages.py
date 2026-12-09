@@ -220,6 +220,9 @@ class BenchContext:
     protomq_host: str = ""
     protomq_port: int = 0
     protomq_uid: str = ""
+    #: uid of a v1 (``<user>/wprsnpr/<uid>/...``) check-in seen by verify_checkin,
+    #: kept apart from the v2 ``protomq_uid`` so a v1 send never hits a v2 topic.
+    protomq_uid_v1: str = ""
     #: Set once a 1200-baud touch has asked the DUT to reboot into its
     #: bootloader (bootloader_touch, or enter_bootsel without a BOOTSEL
     #: solenoid). An RP2 in BOOTSEL has no CDC node, so picotool_rescue then
@@ -242,6 +245,15 @@ class BenchContext:
     #: unset.
     launch_protomq: Callable[[], Awaitable[tuple[str, int]]] | None = None
     encode_protobuf: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+    #: Generic sender hooks into the job's protoMQ (see adapters/proto_send.py):
+    #: ``encode_message(type, payload)`` validates + encodes + wraps one message,
+    #: ``decode_protobuf(frames)`` decodes captured ``[{topic, hex}]`` by topic,
+    #: ``protobuf_source()`` is ``{ref, sha, version}`` of the imported protos.
+    encode_message: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+    decode_protobuf: (
+        Callable[[list[dict[str, Any]]], Awaitable[list[dict[str, Any]]]] | None
+    ) = None
+    protobuf_source: Callable[[], Awaitable[dict[str, str]]] | None = None
     start_serial: Callable[[], Awaitable[None]] | None = None
     #: Release / re-take the serial port around an esptool op that needs it. On a
     #: no-solenoid host the power-cycle fallback is an esptool reset over the DUT's
@@ -261,6 +273,10 @@ class BenchContext:
     #: transcript to; the orchestrator registers it as a downloadable job asset
     #: at teardown (``serial-probe.log``). "" disables the asset copy.
     probe_log_path: str = ""
+    #: Controller-local JSONL file ``inject_protobuf`` appends one echo record to
+    #: per send with ``echo`` on (sent JSON, broker echo, device replies); the
+    #: orchestrator registers it as the ``proto-echo.jsonl`` job asset.
+    proto_echo_path: str = ""
     #: Verbosity of the LIVE streaming job log (the event feed CI tails). One of:
     #:   "all"      — emit every stdout+stderr line of every command (default).
     #:   "filtered" — emit only the :data:`NOTABLE_LIVE_LINES` allow-list + a summary.
@@ -2299,6 +2315,10 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         # <user>/ws-b2d/<uid> straight away instead of waiting for a *new*
         # check-in that never comes (issue #27).
         ctx.protomq_uid = uid
+    elif ok and matched == "v1":
+        # Same for a v1 device: inject_protobuf sends v1 messages to
+        # <user>/wprsnpr/<uid>/signals/broker/<sub>.
+        ctx.protomq_uid_v1 = uid
     # ``soft``: log the verdict but DON'T fail the job on a no-checkin. This lets a
     # caller (e.g. the version-bisection runner) distinguish a *broken firmware*
     # that flashed+booted but never connected (job finishes, CHECKIN_VERDICT
@@ -2316,24 +2336,43 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
 #: add new mechanisms — e.g. ``tinyuf2_install``, ``picotool``.
 
 async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> None:
-    """Publish an arbitrary v2 ``ws.signal.BrokerToDevice`` protobuf to the DUT.
+    """Send one protobuf message to the checked-in DUT through the job's protoMQ.
 
-    Generic component-injection over protomq ``POST /api/echo`` on
-    ``<io_user>/ws-b2d/<uid>`` (the same transport the i2c/pixel injectors use).
-    Reusable for any component: pass raw ``payload_hex`` (a full BrokerToDevice
-    message), or a convenience ``kind`` builder that constructs it from params.
+    The generic sender (docs/api.md "Sending protobufs"). Publishes with protoMQ
+    ``POST /api/echo``. Exactly one payload source:
 
-    Params:
-      payload_json  object encoded with the job's imported ProtoMQ schema. OR
-      payload_hex   raw BrokerToDevice bytes (hex; spaces ok). OR
-      kind          a known builder: "display_add_i8080".
-      params        kwargs for the builder. display_add_i8080 takes
-                    params.proto (or stage proto) = the firmware's display
-                    proto layout: "alpha.1" | "alpha.2" | "alpha.5" (default,
-                    Protobuf#246 / firmware #1191). "alpha.6" (Protobuf#247)
-                    fails the stage: #247 comments out the i8080 interface.
-      uid / topic   target override; otherwise wait_for_checkin derives the uid.
-      checkin_timeout_s (150), settle_s (0), io_username ("hil").
+      message_type + payload_json
+                    any broker->device message by fully-qualified name, e.g.
+                    ``ws.display.B2D``, ``ws.i2c.Add``, ``ws.signal.BrokerToDevice``
+                    (v2) or ``wippersnapper.signal.v1.DisplayRequest``,
+                    ``wippersnapper.display.v1.DisplayWrite`` (v1). The job's
+                    protoMQ validates every field against the protos it imported
+                    (errors name the field path; snake_case keys are accepted) and
+                    wraps it: v2 in ``ws.signal.BrokerToDevice`` on
+                    ``<user>/ws-b2d/<uid>``, v1 in its ``signals/broker/<sub>``
+                    request on ``<user>/wprsnpr/<uid>/signals/broker/<sub>``.
+      payload_json  alone: a ``ws.signal.BrokerToDevice`` object (as before).
+      payload_hex   raw ``ws.signal.BrokerToDevice`` bytes (hex; spaces ok).
+      kind          a builder: ``display_add`` / ``display_write`` /
+                    ``display_modify`` / ``display_remove`` (SPI TFT / EPD, I2C
+                    OLED / char LCD / LED backpack; ``params.proto`` alpha.6
+                    (default) / alpha.5 / v1, or ``params.api`` v2 / v1; see
+                    adapters/ws_display_json.py), or ``display_add_i8080`` (the
+                    hand-encoded i8080 Add, ``params.proto`` alpha.1 / alpha.2 /
+                    alpha.5 default).
+
+    Other params:
+      protobuf_ref  optional guard: fail unless the job's broker imported this
+                    ref (branch name or SHA prefix). One broker per job, so a
+                    stage cannot switch protos; pin ``params.protobuf_ref``.
+      echo          true, or ``{timeout_s: 5, settle_s: 0.5, expect_reply: false,
+                    fail_on_error: true}``: capture the broker's delivery of the
+                    message and the device's replies, decode them with the job's
+                    protoMQ, log ``PROTO_ECHO`` lines + ``PROTO_SEND_VERDICT``,
+                    and append a record to the ``proto-echo.jsonl`` asset.
+      uid / topic   target override; otherwise the check-in uid (v2, or v1 for
+                    v1 messages) from verify_checkin, or wait for a check-in.
+      checkin_timeout_s (150), settle_s (post-send hold, 0), io_username ("hil").
       expect_i2c    optional reading bounds / sea-level reference assertion.
       observe_s     event observation window for expect_i2c (default 12).
 
@@ -2343,6 +2382,7 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         raise StageError(
             "inject_protobuf needs protomq running (launch_protomq before this stage)"
         )
+    from hil_controller.adapters import proto_send
     from hil_controller.adapters.ws_i2c_inject import WsI2cProbeInjector
 
     io_user = stage.get("io_username") or "hil"
@@ -2358,14 +2398,71 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
 
     payload_hex = stage.get("payload_hex")
     payload_json = stage.get("payload_json")
+    message_type = stage.get("message_type")
     kind = stage.get("kind")
     if sum(x is not None for x in (payload_hex, payload_json, kind)) != 1:
         raise StageError("inject_protobuf needs exactly one of payload_json, payload_hex, kind")
-    if payload_json is not None:
+    if message_type is not None and payload_json is None:
+        raise StageError("inject_protobuf: message_type goes with payload_json")
+
+    await _check_protobuf_ref(stage, ctx)
+
+    api = "v2"
+    v1_suffix = ""
+    sent_json: Any = None
+    if kind in _DISPLAY_JSON_KINDS:
+        from hil_controller.adapters.ws_display_json import (
+            LAYOUT_VERSION,
+            DisplayParamError,
+            build_display_message,
+        )
+
+        p = dict(stage.get("params") or {})
+        try:
+            message_type, payload_json, layout = build_display_message(
+                kind.removeprefix("display_"),
+                p,
+                proto=p.get("proto") or stage.get("proto"),
+                api=p.get("api") or stage.get("api"),
+            )
+        except DisplayParamError as exc:
+            raise StageError(f"inject_protobuf {kind}: {exc}") from exc
+        ctx.log_line(f"inject_protobuf: {kind} proto={layout} type={message_type}")
+        if layout in LAYOUT_VERSION and ctx.protobuf_source is not None:
+            src = await ctx.protobuf_source()
+            want = LAYOUT_VERSION[layout]
+            have = src.get("version", "")
+            if have and have != want and not stage.get("allow_layout_mismatch"):
+                raise StageError(
+                    f"inject_protobuf {kind}: display proto {layout} expects Wippersnapper_"
+                    f"Protobuf {want}, but this job's protoMQ imported {have} "
+                    f"(protobuf_ref {src.get('ref') or '?'} @ {src.get('sha', '')[:10]}). "
+                    "Pin params.protobuf_ref to the firmware's layout (docs/api.md "
+                    "'protoMQ and protobuf refs') or set params.proto to match"
+                )
+    if message_type is not None:
+        if ctx.encode_message is None:
+            raise StageError("message_type requires the job's ProtoMQ encoder")
+        try:
+            encoded = await ctx.encode_message(str(message_type), payload_json)
+        except Exception as exc:  # noqa: BLE001 - the node validator names the field
+            raise StageError(f"inject_protobuf {message_type}: {exc}") from exc
+        payload = bytes.fromhex(encoded["hex"])
+        api = encoded.get("api", "v2")
+        v1_suffix = encoded.get("v1_topic_suffix") or ""
+        sent_json = encoded.get("normalized")
+        path = ".".join(encoded.get("path") or []) or "(envelope)"
+        ctx.log_line(
+            f"PROTO_SEND type={encoded.get('type', message_type)} api={api} "
+            f"envelope={encoded.get('envelope', '')} path={path}"
+        )
+        ctx.log_line(f"PROTOBUF_JSON normalized={json.dumps(sent_json, separators=(',', ':'))}")
+    elif payload_json is not None:
         if ctx.encode_protobuf is None:
             raise StageError("payload_json requires a per-job ProtoMQ schema encoder")
         encoded = await ctx.encode_protobuf(payload_json)
         payload = bytes.fromhex(encoded["hex"])
+        sent_json = encoded.get("normalized")
         ctx.log_line(f"PROTOBUF_JSON normalized={encoded['normalized']}")
     elif payload_hex:
         payload = bytes.fromhex(payload_hex.replace(" ", ""))
@@ -2410,11 +2507,32 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         except ValueError as exc:
             raise StageError(f"inject_protobuf display_add_i8080: {exc}") from exc
     else:
-        raise StageError("inject_protobuf needs payload_hex or a known kind")
+        raise StageError(
+            f"inject_protobuf: unknown kind {kind!r} (display_add / display_write / "
+            "display_modify / display_remove / display_add_i8080), or use payload_json"
+        )
 
     topic = stage.get("topic")
-    uid = stage.get("uid") or ctx.protomq_uid
-    if not topic:
+    uid = stage.get("uid")
+    if api == "v1":
+        if not topic:
+            uid = uid or ctx.protomq_uid_v1
+            if not uid:
+                ctx.log_line(
+                    f"inject_protobuf: waiting <={checkin_timeout:.0f}s for a v1 checkin on "
+                    f"{io_user}/wprsnpr/#"
+                )
+                v1 = WsSignalInjector(
+                    broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port,
+                    io_username=io_user,
+                )
+                uid = await v1.wait_for_checkin(timeout=checkin_timeout)
+                if not uid:
+                    raise StageError("inject_protobuf: no v1 DUT checkin observed")
+            ctx.protomq_uid_v1 = uid
+            topic = proto_send.v1_topic(io_user, uid, v1_suffix)
+    elif not topic:
+        uid = uid or ctx.protomq_uid
         if not uid:
             ctx.log_line(
                 f"inject_protobuf: waiting <={checkin_timeout:.0f}s for checkin on "
@@ -2426,7 +2544,11 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         ctx.protomq_uid = uid
         topic = inj.b2d_topic(uid)
 
+    echo = stage.get("echo")
+    label = kind or message_type or "raw"
     if stage.get("expect_i2c"):
+        if echo:
+            raise StageError("inject_protobuf: use either echo or expect_i2c, not both")
         from hil_controller.adapters.protobuf_probe import publish_and_check_i2c
 
         proof = await publish_and_check_i2c(
@@ -2434,7 +2556,12 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
             observe_s=float(stage.get("observe_s", 12)),
         )
         ctx.log_line(f"I2C_COMPONENT_VERDICT label={stage.get('label', kind or 'json')} {proof}")
-        resp = {"status": "OK", "observed": True}
+        resp: Any = {"status": "OK", "observed": True}
+    elif echo:
+        resp = await _send_with_echo(
+            stage, ctx, inj, topic=topic, payload=payload, api=api, uid=uid or "",
+            io_user=io_user, label=str(label), sent_json=sent_json,
+        )
     else:
         resp = await inj._echo(topic, payload)
     ctx.log_line(
@@ -2448,6 +2575,133 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         )
         await asyncio.sleep(settle)
 
+
+#: ``inject_protobuf`` kinds built as JSON for the job's protoMQ encoder.
+_DISPLAY_JSON_KINDS = frozenset(
+    {"display_add", "display_write", "display_modify", "display_remove"}
+)
+
+
+async def _check_protobuf_ref(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """A stage-level ``protobuf_ref`` must match what the job's broker imported."""
+    want = stage.get("protobuf_ref")
+    if not want:
+        return
+    if ctx.protobuf_source is None:
+        raise StageError(
+            f"inject_protobuf: protobuf_ref {want!r} given but this job cannot report "
+            "which protos its protoMQ imported"
+        )
+    src = await ctx.protobuf_source()
+    want = str(want).strip()
+    sha = src.get("sha", "")
+    hex_ref = len(want) >= 7 and all(c in "0123456789abcdefABCDEF" for c in want)
+    if want == src.get("ref") or (hex_ref and sha.lower().startswith(want.lower())):
+        return
+    raise StageError(
+        f"inject_protobuf: stage protobuf_ref {want!r} differs from the job's broker "
+        f"protobuf_ref {src.get('ref')!r} (sha {sha[:10] or '?'}, VERSION "
+        f"{src.get('version') or '?'}). One protoMQ per job: set params.protobuf_ref "
+        "on the job instead"
+    )
+
+
+async def _send_with_echo(
+    stage: dict[str, Any],
+    ctx: BenchContext,
+    inj: Any,
+    *,
+    topic: str,
+    payload: bytes,
+    api: str,
+    uid: str,
+    io_user: str,
+    label: str,
+    sent_json: Any,
+) -> Any:
+    """Publish with an echo capture; log + record what the broker and DUT saw."""
+    from hil_controller.adapters import proto_send
+
+    opts = stage.get("echo")
+    opts = dict(opts) if isinstance(opts, dict) else {}
+    timeout_s = float(opts.get("timeout_s", stage.get("echo_timeout_s", 5.0)))
+    settle_s = float(opts.get("settle_s", 0.5))
+    expect_reply = bool(opts.get("expect_reply", stage.get("expect_reply", False)))
+    fail_on_error = bool(opts.get("fail_on_error", True))
+    if uid:
+        topics = proto_send.watch_topics(api, io_user, uid)
+    else:  # explicit topic, no uid: watch it and its d2b twin
+        topics = [topic] + ([topic.replace("/ws-b2d/", "/ws-d2b/")] if "/ws-b2d/" in topic else [])
+    try:
+        resp, frames = await proto_send.publish_with_capture(
+            broker_host=ctx.protomq_host,
+            mqtt_port=ctx.protomq_port,
+            topics=topics,
+            publish=lambda: inj._echo(topic, payload),
+            timeout_s=timeout_s,
+            settle_s=settle_s,
+        )
+    except proto_send.EchoError as exc:
+        raise StageError(f"inject_protobuf echo: {exc}") from exc
+    decoded: list[dict[str, Any]]
+    if frames and ctx.decode_protobuf is not None:
+        try:
+            decoded = await ctx.decode_protobuf(frames)
+        except Exception as exc:  # noqa: BLE001 - keep the raw frames
+            ctx.log_line(f"PROTO_ECHO decode failed: {exc}")
+            decoded = [dict(f, decoded=False) for f in frames]
+    else:
+        decoded = [dict(f, decoded=False) for f in frames]
+    # Re-attach raw hex/timing (the decoder returns topic + json only).
+    merged = [{**raw, **dec} for raw, dec in zip(frames, decoded, strict=False)]
+    summary = proto_send.summarize_echo(sent_topic=topic, sent_hex=payload.hex(), decoded=merged)
+    for frame in merged:
+        direction = "d2b" if proto_send.is_reply(frame.get("topic", "")) else "b2d"
+        body = (
+            json.dumps(frame.get("json"), separators=(",", ":"))
+            if frame.get("decoded") else f"hex={frame.get('hex', '')}"
+        )
+        ctx.log_line(
+            f"PROTO_ECHO dir={direction} t={frame.get('t_s', '?')}s topic={frame.get('topic')} "
+            f"type={frame.get('name', '?')} {body}"
+        )
+    ctx.log_line(
+        f"PROTO_SEND_VERDICT label={label} published=true echoed="
+        f"{'true' if summary['echoed'] else 'false'} replies={len(summary['replies'])} "
+        f"errors={len(summary['errors'])} api={api} topic={topic}"
+    )
+    record = {
+        "at": _now_iso(),
+        "label": label,
+        "api": api,
+        "topic": topic,
+        "watched": topics,
+        "sent_hex": payload.hex(),
+        "sent_json": sent_json,
+        **summary,
+    }
+    if ctx.proto_echo_path:
+        try:
+            with open(ctx.proto_echo_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record) + "\n")
+        except OSError as exc:
+            ctx.log_line(f"PROTO_ECHO could not write {ctx.proto_echo_path}: {exc}")
+    soft = bool(stage.get("soft", False))
+    problems = []
+    if not summary["echoed"]:
+        problems.append(
+            f"the broker never delivered the sent message on {topic} within {timeout_s:.0f}s"
+        )
+    if expect_reply and not summary["replies"]:
+        problems.append(f"no device reply within {timeout_s:.0f}s (expect_reply)")
+    if fail_on_error and summary["errors"]:
+        problems.append(
+            "device replied with ws.error: "
+            + "; ".join(json.dumps(e.get("json"))[:300] for e in summary["errors"])
+        )
+    if problems and not soft:
+        raise StageError("inject_protobuf echo: " + " | ".join(problems))
+    return resp
 
 
 async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -3551,6 +3805,22 @@ def validate_stages(stages: list[dict[str, Any]]) -> None:
             step = inner.get("step")
             if step is not None and (stype != "io_ws_expect" or not isinstance(step, dict)):
                 raise StageError(f"stage {i}: 'step' is only valid as an object on io_ws_expect")
+            if stype == "inject_protobuf" and inner.get("kind") in _DISPLAY_JSON_KINDS:
+                # Display builder params are checkable before any hardware moves.
+                from hil_controller.adapters.ws_display_json import (
+                    DisplayParamError,
+                    build_display_message,
+                )
+
+                p = dict(inner.get("params") or {})
+                try:
+                    build_display_message(
+                        str(inner["kind"]).removeprefix("display_"), p,
+                        proto=p.get("proto") or inner.get("proto"),
+                        api=p.get("api") or inner.get("api"),
+                    )
+                except DisplayParamError as exc:
+                    raise StageError(f"stage {i}: inject_protobuf {inner['kind']}: {exc}") from exc
 
 
 async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:

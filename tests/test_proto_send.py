@@ -1,0 +1,607 @@
+"""Generic protobuf sender: routing, echo capture, stage wiring, MCP builder.
+
+No hardware and no broker: the job's protoMQ hooks (encode / decode / proto
+source) are stubs, MQTT is a fake ``aiomqtt`` client and ``/api/echo`` is the
+injector's ``_echo`` mock. Tests marked ``node`` additionally run the real
+``SEND_JSON_JS`` / ``DECODE_FRAMES_JS`` against a built protoMQ checkout when
+``HIL_PROTOMQ_DIR`` points at one (``npm ci && npm run import-protos`` done).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from hil_controller.adapters import proto_send
+from hil_controller.adapters.bench_stages import (
+    BenchContext,
+    StageError,
+    run_stages,
+    validate_stages,
+)
+from hil_controller.adapters.flashers.base import Artifact
+from hil_controller.adapters.protomq_launcher import (
+    DECODE_FRAMES_JS,
+    SEND_JSON_JS,
+    ProtomqLauncher,
+    ProtomqLaunchError,
+    _node_error,
+)
+from hil_controller.adapters.ws_display_json import build_display_message
+
+REPO = Path(__file__).resolve().parents[1]
+TFT = {
+    "display_class": "tft", "name": "tft0", "driver": "ST7789",
+    "spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42", "pin_dc": "D40",
+            "pin_rst": "D41"},
+    "width": 240, "height": 135, "rotation": 1, "text_size": 2,
+}
+ALPHA6 = {"ref": "api-v2", "sha": "7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8",
+          "version": "2.0.0-alpha.6"}
+
+
+# --------------------------------------------------------------------------- #
+# routing helpers                                                             #
+# --------------------------------------------------------------------------- #
+def test_message_api_and_topics() -> None:
+    assert proto_send.message_api("ws.display.B2D") == "v2"
+    assert proto_send.message_api(".wippersnapper.signal.v1.DisplayRequest") == "v1"
+    assert proto_send.v2_topics("hil", "u1") == ("hil/ws-b2d/u1", "hil/ws-d2b/u1")
+    assert (proto_send.v1_topic("hil", "u1", "signals/broker/display")
+            == "hil/wprsnpr/u1/signals/broker/display")
+    assert proto_send.watch_topics("v1", "hil", "u1") == ["hil/wprsnpr/u1/#"]
+    assert proto_send.is_reply("hil/ws-d2b/u1")
+    assert proto_send.is_reply("hil/wprsnpr/u1/signals/device/display")
+    assert not proto_send.is_reply("hil/wprsnpr/u1/signals/broker/display")
+
+
+def _js_v1_map(text: str, name: str) -> dict[str, str]:
+    block = re.search(name + r"\s*=\s*\{(.*?)\}", text, re.S)
+    assert block, name
+    pairs = re.findall(r"(\w+|'')\s*:\s*\[?\s*'(\w+)'(?:\s*,\s*'(\w+)')?", block.group(1))
+    out = {}
+    for key, first, second in pairs:
+        out["" if key == "''" else key] = second or first  # protoMQ: [d2b, b2d]
+    return out
+
+
+def test_v1_subtopics_match_the_node_sender() -> None:
+    assert _js_v1_map(SEND_JSON_JS, "V1_B2D") == proto_send.V1_B2D_SUBTOPICS
+
+
+def test_v1_subtopics_match_vendored_protomq() -> None:
+    js = REPO / "vendor" / "protomq" / "protobufs.js"
+    if not js.is_file():
+        pytest.skip("vendor/protomq submodule not checked out")
+    assert _js_v1_map(js.read_text(encoding="utf-8"), "V1_SIGNAL_SUBTOPICS") == (
+        proto_send.V1_B2D_SUBTOPICS
+    )
+
+
+def test_summarize_echo_splits_echo_replies_errors() -> None:
+    frames = [
+        {"topic": "hil/ws-b2d/u", "hex": "0a", "decoded": True, "json": {"checkin": {}}},
+        {"topic": "hil/ws-b2d/u", "hex": "aabb", "decoded": True, "json": {"display": {}}},
+        {"topic": "hil/ws-d2b/u", "hex": "52", "decoded": True,
+         "json": {"error": {"component": {"message": "bad driver"}}}},
+        {"topic": "hil/ws-d2b/u", "hex": "a2", "decoded": True, "json": {"i2c": {}}},
+    ]
+    s = proto_send.summarize_echo(sent_topic="hil/ws-b2d/u", sent_hex="aabb", decoded=frames)
+    assert s["echoed"] and s["echo"]["json"] == {"display": {}}
+    assert len(s["replies"]) == 2 and len(s["errors"]) == 1
+    assert s["broker_other"][0]["json"] == {"checkin": {}}
+
+
+# --------------------------------------------------------------------------- #
+# echo capture with a fake MQTT client                                        #
+# --------------------------------------------------------------------------- #
+class FakeMqtt:
+    """aiomqtt.Client stand-in: publish() callbacks push frames into the queue."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.subs: list[str] = []
+
+    def __call__(self, **kw: Any) -> FakeMqtt:
+        self.kw = kw
+        return self
+
+    async def __aenter__(self) -> FakeMqtt:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return False
+
+    async def subscribe(self, topic: str) -> None:
+        self.subs.append(topic)
+
+    def push(self, topic: str, payload: bytes) -> None:
+        self.queue.put_nowait(SimpleNamespace(topic=topic, payload=payload))
+
+    @property
+    def messages(self) -> Any:
+        async def gen() -> Any:
+            while True:
+                yield await self.queue.get()
+
+        return gen()
+
+
+@pytest.fixture
+def mqtt(monkeypatch: pytest.MonkeyPatch) -> FakeMqtt:
+    fake = FakeMqtt()
+    monkeypatch.setattr(
+        proto_send, "aiomqtt", SimpleNamespace(Client=fake, MqttError=RuntimeError)
+    )
+    return fake
+
+
+async def test_capture_subscribes_before_publishing(mqtt: FakeMqtt) -> None:
+    order: list[str] = []
+
+    async def publish() -> dict:
+        order.append(f"publish after {list(mqtt.subs)}")
+        mqtt.push("hil/ws-b2d/u", b"\xaa")
+        mqtt.push("hil/ws-d2b/u", b"\x01")
+        return {"status": "OK"}
+
+    resp, frames = await proto_send.publish_with_capture(
+        broker_host="127.0.0.1", mqtt_port=1884, topics=["hil/ws-b2d/u", "hil/ws-d2b/u"],
+        publish=publish, timeout_s=0.2, settle_s=0,
+    )
+    assert resp == {"status": "OK"}
+    assert order == ["publish after ['hil/ws-b2d/u', 'hil/ws-d2b/u']"]
+    assert [(f["topic"], f["hex"]) for f in frames] == [
+        ("hil/ws-b2d/u", "aa"), ("hil/ws-d2b/u", "01"),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# stage wiring                                                                #
+# --------------------------------------------------------------------------- #
+def _ctx(lines: list[str], **kw: Any) -> BenchContext:
+    transport = AsyncMock()
+    return BenchContext(
+        dut_transport=transport,
+        hub_transport=transport,
+        flash_serial_port="/dev/ttyACM0",
+        artifact=Artifact(path="/tmp/combined.bin", kind="combined_bin", offset=0),
+        emit=lines.append,
+        protomq_host="127.0.0.1",
+        protomq_port=1884,
+        **kw,
+    )
+
+
+def _encoder(api: str = "v2", suffix: str | None = None, hexv: str = "a20203") -> AsyncMock:
+    async def encode(message_type: str, payload: dict) -> dict:
+        return {
+            "api": api, "type": message_type, "envelope": "x", "path": ["display"],
+            "v1_topic_suffix": suffix, "hex": hexv, "normalized": {"display": payload},
+        }
+
+    return AsyncMock(side_effect=encode)
+
+
+@pytest.fixture
+def injector(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    import hil_controller.adapters.ws_i2c_inject as module
+
+    inj = AsyncMock()
+    inj.b2d_topic = MagicMock(side_effect=lambda uid: f"hil/ws-b2d/{uid}")
+    inj._echo.return_value = {"status": "OK"}
+    monkeypatch.setattr(module, "WsI2cProbeInjector", lambda **kw: inj)
+    return inj
+
+
+async def test_generic_v2_send_encodes_with_the_job_protomq(injector: AsyncMock) -> None:
+    lines: list[str] = []
+    enc = _encoder()
+    payload = {"write": {"descriptor": {"spi": {"spi": {"pinCs": "D42"}}}, "message": "hi"}}
+    await run_stages(
+        [{"type": "inject_protobuf", "message_type": "ws.display.B2D", "payload_json": payload}],
+        _ctx(lines, encode_message=enc, protomq_uid="u1"),
+    )
+    enc.assert_awaited_once_with("ws.display.B2D", payload)
+    injector._echo.assert_awaited_once_with("hil/ws-b2d/u1", bytes.fromhex("a20203"))
+    assert any("PROTO_SEND type=ws.display.B2D api=v2" in ln for ln in lines)
+    assert any("INJECT_VERDICT published=true topic=hil/ws-b2d/u1" in ln for ln in lines)
+
+
+async def test_encoder_field_error_fails_the_stage(injector: AsyncMock) -> None:
+    enc = AsyncMock(side_effect=ProtomqLaunchError(
+        "protobuf JSON encoding failed: ws.display.B2D.add.descriptor.spi.pin_dcx: "
+        "unknown field of ws.display.SpiDescriptor"))
+    with pytest.raises(StageError, match=r"add\.descriptor\.spi\.pin_dcx: unknown field"):
+        await run_stages(
+            [{"type": "inject_protobuf", "message_type": "ws.display.B2D",
+              "payload_json": {"add": {}}}],
+            _ctx([], encode_message=enc, protomq_uid="u1"),
+        )
+    injector._echo.assert_not_awaited()
+
+
+async def test_v1_send_uses_v1_uid_and_subtopic(injector: AsyncMock) -> None:
+    lines: list[str] = []
+    enc = _encoder(api="v1", suffix="signals/broker/display", hexv="1a00")
+    await run_stages(
+        [{"type": "inject_protobuf", "message_type": "wippersnapper.display.v1.DisplayWrite",
+          "payload_json": {"name": "tft0", "message": "hi"}}],
+        _ctx(lines, encode_message=enc, protomq_uid="v2uid", protomq_uid_v1="v1uid"),
+    )
+    injector._echo.assert_awaited_once_with(
+        "hil/wprsnpr/v1uid/signals/broker/display", bytes.fromhex("1a00")
+    )
+
+
+async def test_v1_send_waits_for_a_v1_checkin(
+    injector: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hil_controller.adapters.bench_stages as stages
+
+    v1 = AsyncMock()
+    v1.wait_for_checkin.return_value = "seen-v1"
+    monkeypatch.setattr(stages, "WsSignalInjector", lambda **kw: v1)
+    ctx = _ctx([], encode_message=_encoder(api="v1", suffix="signals/broker/i2c"))
+    await run_stages(
+        [{"type": "inject_protobuf", "message_type": "wippersnapper.signal.v1.I2CRequest",
+          "payload_json": {}}],
+        ctx,
+    )
+    assert ctx.protomq_uid_v1 == "seen-v1"
+    injector.wait_for_checkin.assert_not_awaited()  # never waits on the v2 topic
+    assert injector._echo.await_args.args[0] == "hil/wprsnpr/seen-v1/signals/broker/i2c"
+
+
+async def test_verify_checkin_keeps_a_v1_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hil_controller.adapters.bench_stages as stages
+
+    v1 = AsyncMock()
+    v1.wait_for_checkin.return_value = "dut-v1"
+    monkeypatch.setattr(stages, "WsSignalInjector", lambda **kw: v1)
+    ctx = _ctx([])
+    await run_stages([{"type": "verify_checkin", "proto": "v1", "checkin_timeout_s": 1}], ctx)
+    assert ctx.protomq_uid_v1 == "dut-v1" and ctx.protomq_uid == ""
+
+
+async def test_display_kind_builds_and_sends_via_encoder(injector: AsyncMock) -> None:
+    lines: list[str] = []
+    enc = _encoder()
+    await run_stages(
+        [{"type": "inject_protobuf", "kind": "display_add", "params": TFT}],
+        _ctx(lines, encode_message=enc, protomq_uid="u1",
+             protobuf_source=AsyncMock(return_value=ALPHA6)),
+    )
+    mtype, payload, _ = build_display_message("add", TFT)
+    enc.assert_awaited_once_with(mtype, payload)
+    assert any("display_add proto=alpha.6" in ln for ln in lines)
+
+
+async def test_display_kind_refuses_a_broker_on_another_layout(injector: AsyncMock) -> None:
+    src = AsyncMock(return_value={**ALPHA6, "version": "2.0.0-alpha.5", "sha": "0b22433bef"})
+    with pytest.raises(StageError, match="expects Wippersnapper_Protobuf 2.0.0-alpha.6.*"
+                                         "imported 2.0.0-alpha.5"):
+        await run_stages(
+            [{"type": "inject_protobuf", "kind": "display_add", "params": TFT}],
+            _ctx([], encode_message=_encoder(), protomq_uid="u1", protobuf_source=src),
+        )
+    # alpha.5 params against that broker are fine.
+    await run_stages(
+        [{"type": "inject_protobuf", "kind": "display_add",
+          "params": {**TFT, "proto": "alpha.5"}}],
+        _ctx([], encode_message=_encoder(), protomq_uid="u1", protobuf_source=src),
+    )
+
+
+@pytest.mark.parametrize(("ref", "ok"), [("api-v2", True), ("7e536f8", True),
+                                         ("7e536f8dda59", True), ("0b22433", False),
+                                         ("main", False)])
+async def test_stage_protobuf_ref_guard(injector: AsyncMock, ref: str, ok: bool) -> None:
+    stage = {"type": "inject_protobuf", "payload_hex": "aa", "protobuf_ref": ref}
+    ctx = _ctx([], protomq_uid="u1", protobuf_source=AsyncMock(return_value=ALPHA6))
+    if ok:
+        await run_stages([stage], ctx)
+    else:
+        with pytest.raises(StageError, match="differs from the job's broker protobuf_ref"):
+            await run_stages([stage], ctx)
+
+
+def test_validate_stages_checks_display_params_up_front() -> None:
+    validate_stages([{"type": "inject_protobuf", "kind": "display_write",
+                      "params": {"spi": TFT["spi"], "message": "x"}}])
+    with pytest.raises(StageError, match=r"stage 0: .*params\.spi\.pin_cs: required"):
+        validate_stages([{"type": "inject_protobuf", "kind": "display_write",
+                          "params": {"spi": {"pin_sck": "D36"}, "message": "x"}}])
+
+
+def test_message_type_needs_payload_json() -> None:
+    with pytest.raises(StageError, match="message_type goes with payload_json"):
+        asyncio.run(run_stages(
+            [{"type": "inject_protobuf", "message_type": "ws.display.B2D", "payload_hex": "aa"}],
+            _ctx([]),
+        ))
+
+
+# --------------------------------------------------------------------------- #
+# echo through the stage                                                      #
+# --------------------------------------------------------------------------- #
+def _decoder() -> AsyncMock:
+    async def decode(frames: list[dict]) -> list[dict]:
+        out = []
+        for f in frames:
+            if f["hex"] == "ff":
+                out.append({"topic": f["topic"], "hex": f["hex"], "decoded": False})
+                continue
+            name = "DeviceToBroker" if "/ws-d2b/" in f["topic"] else "BrokerToDevice"
+            body = {"error": {"device": {}}} if f["hex"] == "52" else {"display": {"seen": True}}
+            out.append({"topic": f["topic"], "decoded": True, "version": "v2",
+                        "name": name, "json": body})
+        return out
+
+    return AsyncMock(side_effect=decode)
+
+
+def _echo_stage(**extra: Any) -> dict[str, Any]:
+    return {"type": "inject_protobuf", "message_type": "ws.display.B2D",
+            "payload_json": {"write": {}}, "echo": {"timeout_s": 0.2, "settle_s": 0}, **extra}
+
+
+async def test_echo_records_broker_view_and_replies(
+    injector: AsyncMock, mqtt: FakeMqtt, tmp_path: Path
+) -> None:
+    async def broker_echo(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)  # the broker delivers what was sent
+        mqtt.push("hil/ws-d2b/u1", b"\xa2")  # and the device answers
+        return {"status": "OK"}
+
+    injector._echo.side_effect = broker_echo
+    lines: list[str] = []
+    record = tmp_path / "proto-echo.jsonl"
+    dec = _decoder()
+    await run_stages(
+        [_echo_stage()],
+        _ctx(lines, encode_message=_encoder(), decode_protobuf=dec, protomq_uid="u1",
+             proto_echo_path=str(record)),
+    )
+    assert mqtt.subs == ["hil/ws-b2d/u1", "hil/ws-d2b/u1"]
+    dec.assert_awaited_once()
+    verdict = next(ln for ln in lines if "PROTO_SEND_VERDICT" in ln)
+    assert "echoed=true replies=1 errors=0 api=v2" in verdict
+    assert any('PROTO_ECHO dir=b2d' in ln and '{"display":{"seen":true}}' in ln for ln in lines)
+    assert any("PROTO_ECHO dir=d2b" in ln and "type=DeviceToBroker" in ln for ln in lines)
+    rec = json.loads(record.read_text(encoding="utf-8").splitlines()[0])
+    assert rec["echoed"] and rec["sent_hex"] == "a20203"
+    assert rec["sent_json"] == {"display": {"write": {}}}
+    assert rec["echo"]["json"] == {"display": {"seen": True}}
+    assert len(rec["replies"]) == 1
+
+
+async def test_echo_missing_fails_unless_soft(injector: AsyncMock, mqtt: FakeMqtt) -> None:
+    ctx = _ctx([], encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1")
+    with pytest.raises(StageError, match="never delivered the sent message"):
+        await run_stages([_echo_stage()], ctx)
+    lines: list[str] = []
+    await run_stages(
+        [_echo_stage(soft=True)],
+        _ctx(lines, encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1"),
+    )
+    assert any("echoed=false" in ln for ln in lines)
+
+
+async def test_echo_device_error_and_expect_reply(injector: AsyncMock, mqtt: FakeMqtt) -> None:
+    async def error_reply(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)
+        mqtt.push("hil/ws-d2b/u1", b"\x52")
+        return {"status": "OK"}
+
+    injector._echo.side_effect = error_reply
+    ctx = _ctx([], encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1")
+    with pytest.raises(StageError, match="device replied with ws.error"):
+        await run_stages([_echo_stage()], ctx)
+
+    async def silent(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)
+        return {"status": "OK"}
+
+    injector._echo.side_effect = silent
+    lines: list[str] = []
+    ok_ctx = _ctx(lines, encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1")
+    await run_stages([_echo_stage()], ok_ctx)  # v2 display: no reply is success
+    assert any("echoed=true replies=0" in ln for ln in lines)
+    stage = _echo_stage(echo={"timeout_s": 0.2, "settle_s": 0, "expect_reply": True})
+    with pytest.raises(StageError, match="no device reply"):
+        await run_stages([stage], ok_ctx)
+
+
+async def test_echo_undecodable_frames_are_logged_raw(
+    injector: AsyncMock, mqtt: FakeMqtt
+) -> None:
+    async def junk(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)
+        mqtt.push("hil/ws-d2b/u1", b"\xff")
+        return {"status": "OK"}
+
+    injector._echo.side_effect = junk
+    lines: list[str] = []
+    await run_stages(
+        [_echo_stage()],
+        _ctx(lines, encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1"),
+    )
+    assert any("PROTO_ECHO dir=d2b" in ln and "hex=ff" in ln for ln in lines)
+
+
+# --------------------------------------------------------------------------- #
+# launcher hooks                                                              #
+# --------------------------------------------------------------------------- #
+def _result(code: int = 0, stdout: str = "", stderr: str = "") -> SimpleNamespace:
+    return SimpleNamespace(exit_status=code, stdout=stdout, stderr=stderr)
+
+
+def _launcher(tp: AsyncMock) -> ProtomqLauncher:
+    return ProtomqLauncher(
+        controller_transport=tp, repo="r", ref="main", work_dir="/tmp/j/protomq",
+        proto_ref="api-v2",
+    )
+
+
+async def test_launcher_encode_message_and_decode_frames() -> None:
+    tp = AsyncMock()
+    tp.exec = AsyncMock(return_value=_result(stdout='{"hex":"0a","api":"v2"}'))
+    out = await _launcher(tp).encode_message("ws.display.B2D", {"add": {}})
+    assert out["hex"] == "0a"
+    argv = tp.exec.call_args.args[0]
+    assert argv[:4] == ["node", "--input-type=module", "-e", SEND_JSON_JS]
+    assert json.loads(argv[4]) == {"type": "ws.display.B2D", "payload": {"add": {}}}
+    tp.exec = AsyncMock(return_value=_result(stdout='[{"topic":"t","decoded":false}]'))
+    assert await _launcher(tp).decode_frames([{"topic": "t", "hex": "00"}]) == [
+        {"topic": "t", "decoded": False}
+    ]
+    assert tp.exec.call_args.args[0][3] == DECODE_FRAMES_JS
+    assert await _launcher(tp).decode_frames([]) == []
+
+
+async def test_launcher_protobuf_source_reads_version_once() -> None:
+    tp = AsyncMock()
+    tp.exec = AsyncMock(side_effect=[_result(stdout="7e536f8dda\n"),
+                                     _result(stdout="2.0.0-alpha.6\n")])
+    launcher = _launcher(tp)
+    src = await launcher.protobuf_source()
+    assert src == {"ref": "api-v2", "sha": "7e536f8dda", "version": "2.0.0-alpha.6"}
+    assert tp.exec.call_args_list[1].args[0] == ["cat", "/tmp/j/Wippersnapper_Protobuf/VERSION"]
+    assert await launcher.protobuf_source() == src
+    assert tp.exec.await_count == 2
+
+
+async def test_launcher_error_is_the_thrown_message() -> None:
+    stderr = ("file:///x/[eval1]:75\n      throw Error(...)\n      ^\n\n"
+              "Error: ws.display.B2D.add.name: string required\n    at normalize (x)\n")
+    assert _node_error(stderr) == "ws.display.B2D.add.name: string required"
+    tp = AsyncMock()
+    tp.exec = AsyncMock(return_value=_result(1, stderr=stderr))
+    with pytest.raises(ProtomqLaunchError, match=r"add\.name: string required$"):
+        await _launcher(tp).encode_message("ws.display.B2D", {"add": {"name": 1}})
+
+
+# --------------------------------------------------------------------------- #
+# MCP / job builder                                                           #
+# --------------------------------------------------------------------------- #
+def test_build_send_stage_generic_and_display() -> None:
+    out = proto_send.build_send_stage(
+        message_type="ws.i2c.B2D", payload={"probe": {}}, echo=True, protobuf_ref="api-v2"
+    )
+    assert out["stage"] == {"type": "inject_protobuf", "message_type": "ws.i2c.B2D",
+                            "payload_json": {"probe": {}}, "echo": True}
+    assert out["params"] == {"protobuf_ref": "api-v2"}
+    disp = proto_send.build_send_stage(display_action="add", display=TFT, settle_s=5)
+    assert disp["stage"]["kind"] == "display_add" and disp["stage"]["settle_s"] == 5
+    assert disp["params"]["protobuf_ref"].startswith("7e536f8")
+    assert disp["preview"]["message_type"] == "ws.display.B2D"
+    v1 = proto_send.build_send_stage(display_action="add", display=TFT, api="v1")
+    assert v1["stage"]["params"]["api"] == "v1" and v1["params"] == {}
+    validate_stages([disp["stage"], v1["stage"]])
+    with pytest.raises(ValueError, match="either message_type"):
+        proto_send.build_send_stage()
+    with pytest.raises(ValueError, match="fully-qualified"):
+        proto_send.build_send_stage(message_type="B2D", payload={})
+
+
+async def test_mcp_proto_send_stage_tool() -> None:
+    pytest.importorskip("mcp")
+    import httpx
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from hil_controller.mcp_server import ControllerClient, create_server
+
+    server = create_server(ControllerClient(
+        "http://bench", "token", transport=httpx.MockTransport(lambda r: httpx.Response(500))
+    ))
+    async with create_connected_server_and_client_session(server) as session:
+        tools = {t.name: t for t in (await session.list_tools()).tools}
+        assert tools["proto_send_stage"].annotations.readOnlyHint
+        ok = await session.call_tool(
+            "proto_send_stage", {"display_action": "write",
+                                 "display": {"spi": TFT["spi"], "message": "hi"}, "echo": True},
+        )
+        assert not ok.isError
+        body = json.loads(ok.content[0].text)
+        assert body["stage"]["kind"] == "display_write" and body["stage"]["echo"] is True
+        bad = await session.call_tool(
+            "proto_send_stage", {"display_action": "write",
+                                 "display": {"spi": {"pin_sck": "D36"}, "message": "hi"}},
+        )
+        assert bad.isError and "pin_cs" in bad.content[0].text
+
+
+# --------------------------------------------------------------------------- #
+# the real node scripts (optional: needs a built protoMQ)                     #
+# --------------------------------------------------------------------------- #
+PROTOMQ_DIR = os.environ.get("HIL_PROTOMQ_DIR", "")
+node = pytest.mark.skipif(
+    not (PROTOMQ_DIR and (Path(PROTOMQ_DIR) / "node_modules").is_dir()
+         and (Path(PROTOMQ_DIR) / "protobufs" / "bundle.json").is_file()),
+    reason="set HIL_PROTOMQ_DIR to a protoMQ checkout after npm ci + import-protos",
+)
+
+
+def _node(script: str, arg: Any) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["node", "--input-type=module", "-e", script, json.dumps(arg)],
+        cwd=PROTOMQ_DIR, capture_output=True, text=True, check=False,
+    )
+
+
+@node
+@pytest.mark.parametrize("action", ["add", "write", "remove", "modify"])
+def test_node_sender_matches_python_protobuf(action: str) -> None:
+    """protoMQ's encoding of a builder message == python-protobuf's, byte for byte."""
+    from google.protobuf import json_format
+
+    from tests.test_ws_display_json import _cls
+
+    params = TFT if action != "write" else {"spi": TFT["spi"], "message": "hi"}
+    if action == "remove":
+        params = {"spi": TFT["spi"]}
+    mtype, payload, _ = build_display_message(action, params)
+    run = _node(SEND_JSON_JS, {"type": mtype, "payload": payload})
+    assert run.returncode == 0, run.stderr
+    out = json.loads(run.stdout)
+    assert out["path"] == ["display"] and out["envelope"] == "ws.signal.BrokerToDevice"
+    envelope = _cls("alpha.6", "ws.signal.BrokerToDevice")
+    expected = json_format.ParseDict({"display": payload}, envelope()).SerializeToString()
+    assert bytes.fromhex(out["hex"]) == expected
+
+
+@node
+def test_node_sender_wraps_by_schema_and_names_bad_fields() -> None:
+    write = _node(SEND_JSON_JS, {"type": "ws.display.Write",
+                                 "payload": {"descriptor": {"spi": {"spi": {"pin_cs": "D4"}}},
+                                             "message": "x"}})
+    assert json.loads(write.stdout)["path"] == ["display", "write"]  # snake_case accepted
+    v1 = _node(SEND_JSON_JS, {"type": "wippersnapper.display.v1.DisplayWrite",
+                              "payload": {"name": "t", "message": "x"}})
+    assert json.loads(v1.stdout)["v1_topic_suffix"] == "signals/broker/display"
+    bad = _node(SEND_JSON_JS, {"type": "ws.display.B2D",
+                               "payload": {"add": {"configDisplay": {"hide_bar": True}}}})
+    assert bad.returncode != 0
+    assert _node_error(bad.stderr).startswith(
+        "ws.display.B2D.add.configDisplay.hide_bar: unknown field of ws.display.DisplayProperties"
+    )
+
+
+@node
+def test_node_decoder_reads_frames_by_topic() -> None:
+    _, payload, _ = build_display_message("write", {"spi": TFT["spi"], "message": "hi"})
+    enc = json.loads(_node(SEND_JSON_JS, {"type": "ws.display.B2D", "payload": payload}).stdout)
+    dec = json.loads(_node(DECODE_FRAMES_JS, [{"topic": "hil/ws-b2d/u", "hex": enc["hex"]},
+                                              {"topic": "x/y", "hex": "00"}]).stdout)
+    assert dec[0]["decoded"] and dec[0]["json"]["display"]["write"]["message"] == "hi"
+    assert dec[1] == {"topic": "x/y", "hex": "00", "decoded": False}

@@ -408,8 +408,12 @@ class JobWorker:
             on_line=None,
             pat=self.params.get("protomq_pat") or self.params.get("pat") or None,
             credential_helper=s.git_credential_helper or None,
-            proto_repo=s.protobuf_repo,
-            proto_ref=s.protobuf_ref,
+            # Same per-job pin as firmware-bench (params.protobuf_ref), or inside
+            # params.protomq; the controller setting is the fallback.
+            proto_repo=cfg.get("protobuf_repo") or self.params.get("protobuf_repo")
+            or s.protobuf_repo,
+            proto_ref=cfg.get("protobuf_ref") or self.params.get("protobuf_ref")
+            or s.protobuf_ref,
         )
         await launcher.clone_and_build()
         await launcher.start()

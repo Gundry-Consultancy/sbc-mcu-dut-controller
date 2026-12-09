@@ -171,6 +171,7 @@ class FirmwareBenchAdapter:
         self._protomq_log_path: Path | None = None
         self._flash_log_path: Path | None = None
         self._probe_log_path: Path | None = None
+        self._proto_echo_path: Path | None = None
 
         # surfaced to the worker's post-run log scrape (kept empty: we stream live)
         self._deploy_stdout = ""
@@ -298,6 +299,7 @@ class FirmwareBenchAdapter:
         self._protomq_log_path = local_log_dir / "protomq.log"
         self._flash_log_path = local_log_dir / "flash.log"
         self._probe_log_path = local_log_dir / "serial-probe.log"
+        self._proto_echo_path = local_log_dir / "proto-echo.jsonl"
 
         if bridge_only:
             flash_port = log_port = ""
@@ -345,11 +347,15 @@ class FirmwareBenchAdapter:
             protomq_port=0,
             launch_protomq=self._do_launch_protomq,
             encode_protobuf=self._encode_protobuf,
+            encode_message=self._encode_message,
+            decode_protobuf=self._decode_protobuf,
+            protobuf_source=self._protobuf_source,
             start_serial=lambda: self._start_serial(log_port),
             pause_serial=self._pause_serial,
             resume_serial=self._resume_serial,
             serial_log_path=str(self._serial_log_path) if self._serial_log_path else "",
             probe_log_path=str(self._probe_log_path) if self._probe_log_path else "",
+            proto_echo_path=str(self._proto_echo_path) if self._proto_echo_path else "",
             # Live-stream verbosity: "all" (default, everything) or "filtered"
             # (NOTABLE_LIVE_LINES allow-list). flash.log asset is always full.
             stream_log_level=str(self.params.get("log_level", "all")).lower(),
@@ -829,6 +835,23 @@ class FirmwareBenchAdapter:
             raise RuntimeError("ProtoMQ must be launched before JSON injection")
         return await self._protomq.encode_payload(payload)
 
+    async def _encode_message(self, message_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._protomq is None:
+            raise RuntimeError("ProtoMQ must be launched before JSON injection")
+        return await self._protomq.encode_message(message_type, payload)
+
+    async def _decode_protobuf(self, frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._protomq is None:
+            raise RuntimeError("ProtoMQ must be launched before decoding")
+        return await self._protomq.decode_frames(
+            [{"topic": f["topic"], "hex": f["hex"]} for f in frames]
+        )
+
+    async def _protobuf_source(self) -> dict[str, str]:
+        if self._protomq is None:
+            raise RuntimeError("ProtoMQ must be launched before reading its protos")
+        return await self._protomq.protobuf_source()
+
     async def _launch_protomq(self) -> None:
         from hil_controller.config import get_settings
 
@@ -1083,6 +1106,7 @@ class FirmwareBenchAdapter:
         await self._register_log_asset(self._serial_log_path, "serial")
         await self._register_log_asset(self._protomq_log_path, "protomq")
         await self._register_log_asset(self._probe_log_path, "serial-probe")
+        await self._register_log_asset(self._proto_echo_path, "proto-echo")
         await self._flush_logs()
         if self._drain_task is not None:
             self._drain_task.cancel()

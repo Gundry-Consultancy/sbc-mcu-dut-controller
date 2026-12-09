@@ -106,6 +106,10 @@ def job_guide() -> dict[str, Any]:
             "CircuitPython needs a writable CIRCUITPY volume; boot.py must enable host writes.",
             "External brokers need firmware/test support for TLS and the chosen host/port.",
             "verify_checkin/inject_* inspect local protoMQ only; use other assertions for cloud.",
+            "Send any protobuf with an inject_protobuf stage (message_type + payload_json, or"
+            " kind display_add/display_write/display_modify/display_remove); proto_send_stage"
+            " builds one and the protobuf_ref pin. echo=true logs the broker's decoded view"
+            " and device replies (proto-echo.jsonl asset).",
             "staging/dev-lan only: io_api_component (REST feeds), io_ws_publish (ws-w2b JSON)"
             " and io_ws_expect (ws-b2w/ws-r2b assert, guarded step) drive the real IO stack.",
             "Inspect result, verdicts, and assets. Finished or skipped tests do not prove success.",

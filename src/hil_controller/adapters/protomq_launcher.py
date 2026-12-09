@@ -113,58 +113,227 @@ def start_argv(active_script: str | None = None) -> list[str]:
     return argv
 
 
-# Use the job's freshly imported schema, including enum name -> number conversion.
-# Validate before fromObject: protobufjs otherwise silently discards unknown enum names.
-ENCODE_JSON_JS = r"""
+# The JS below runs with ``node`` inside the job's protoMQ checkout, so it encodes
+# and decodes with exactly the protos this broker imported (``protobufs.js``:
+# the V2 bundle from ``protobuf_ref`` plus protoMQ's committed V1 bundle).
+#
+# SEND_JSON_JS takes ``{"type": <fully-qualified message>, "payload": {...}}``.
+# The payload is validated field by field first (protobufjs ``fromObject``
+# otherwise silently drops unknown fields and enum names), with errors naming
+# the full field path. snake_case keys are accepted and mapped to the camelCase
+# names protobufjs uses. The message is then wrapped in its envelope by schema
+# search, never by a hard-coded field number:
+#
+# - V2 (``ws.*``): the ``ws.signal.BrokerToDevice`` field (or field of a field,
+#   e.g. ``ws.display.Write`` -> ``display.write``) whose type is the message.
+# - V1 (``wippersnapper.*``): the ``wippersnapper.signal.v1.*Request`` for one
+#   broker subtopic (``signals/broker/<sub>``), mirroring protoMQ's
+#   ``V1_SIGNAL_SUBTOPICS``, or the checkin ``CreateDescriptionResponse``.
+#
+# Output: ``{api, type, envelope, path, v1_topic_suffix, hex, normalized}``.
+SEND_JSON_JS = r"""
 import { pathToFileURL } from 'node:url';
-const { BrokerToDevice: type } = await import(pathToFileURL(process.cwd() + '/protobufs.js'));
-const input = JSON.parse(process.argv[1]);
-function validate(type, obj, path = 'BrokerToDevice') {
-  type.resolveAll();
+const pb = await import(pathToFileURL(process.cwd() + '/protobufs.js'));
+const rootV2 = pb.default;
+const rootV1 = pb.protobufRootV1 || null;
+rootV2.resolveAll();
+if (rootV1) rootV1.resolveAll();
+const req = JSON.parse(process.argv[1]);
+const V1_PREFIX = 'wippersnapper.signal.v1.';
+const V1_CHECKIN = 'wippersnapper.description.v1.CreateDescriptionResponse';
+const V1_B2D = {
+  '': 'CreateSignalRequest', i2c: 'I2CRequest', ds18x20: 'Ds18x20Request',
+  servo: 'ServoRequest', pwm: 'PWMRequest', pixel: 'PixelsRequest',
+  uart: 'UARTRequest', display: 'DisplayRequest',
+};
+const strip = n => n.replace(/^\./, '');
+const camel = k => k.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+const INT32 = ['int32', 'sint32', 'sfixed32'];
+const UINT32 = ['uint32', 'fixed32'];
+const INT64 = ['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'];
+
+function normalize(type, obj, path) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj))
-    throw Error(path + ': object required');
-  for (const oneof of type.oneofsArray) {
-    if (oneof.oneof.filter(k => obj[k] != null).length > 1)
-      throw Error(path + ': multiple oneof values');
-  }
-  for (const [key, value] of Object.entries(obj)) {
+    throw Error(path + ': object required for ' + strip(type.fullName));
+  const out = {};
+  for (const [rawKey, value] of Object.entries(obj)) {
+    const key = type.fields[rawKey] ? rawKey : camel(rawKey);
     const field = type.fields[key];
-    if (!field) throw Error(path + '.' + key + ': unknown field (use camelCase JSON names)');
-    if (field.map && (!value || typeof value !== 'object' || Array.isArray(value)))
-      throw Error(path + '.' + key + ': map object required');
-    const values = field.map ? Object.values(value) : field.repeated ? value : [value];
-    if (!Array.isArray(values)) throw Error(path + '.' + key + ': array required');
-    for (const item of values) {
+    const label = path + '.' + rawKey;
+    if (!field)
+      throw Error(label + ': unknown field of ' + strip(type.fullName) + ' (fields: '
+        + type.fieldsArray.map(f => f.name).join(', ') + ')');
+    if (Object.hasOwn(out, key)) throw Error(label + ': field given twice');
+    if (value === null || value === undefined) continue;
+    const check = (item, itemLabel) => {
       const resolved = field.resolvedType;
-      const label = path + '.' + key;
-      if (resolved?.values) {
+      if (resolved && resolved.values) {
         const valid = typeof item === 'string' ? Object.hasOwn(resolved.values, item)
           : Number.isInteger(item) && Object.values(resolved.values).includes(item);
-        if (!valid) throw Error(label + ': unknown enum value ' + JSON.stringify(item));
-      } else if (resolved?.fields) validate(resolved, item, label);
-      else if (field.type === 'string' && typeof item !== 'string')
-        throw Error(label + ': string required');
-      else if (field.type === 'bool' && typeof item !== 'boolean')
-        throw Error(label + ': boolean required');
-      else if (['uint32', 'int32', 'sint32', 'fixed32', 'sfixed32'].includes(field.type)) {
-        const unsigned = ['uint32', 'fixed32'].includes(field.type);
+        if (!valid)
+          throw Error(itemLabel + ': unknown enum value ' + JSON.stringify(item) + ' for '
+            + strip(resolved.fullName) + ' (values: '
+            + Object.keys(resolved.values).join(', ') + ')');
+        return item;
+      }
+      if (resolved && resolved.fields) return normalize(resolved, item, itemLabel);
+      if (field.type === 'string' && typeof item !== 'string')
+        throw Error(itemLabel + ': string required');
+      if (field.type === 'bool' && typeof item !== 'boolean')
+        throw Error(itemLabel + ': boolean required');
+      if (INT32.includes(field.type) || UINT32.includes(field.type)) {
+        const unsigned = UINT32.includes(field.type);
         if (!Number.isInteger(item) || item < (unsigned ? 0 : -2147483648)
             || item > (unsigned ? 4294967295 : 2147483647))
-          throw Error(label + ': integer out of range');
+          throw Error(itemLabel + ': ' + field.type + ' integer out of range');
+      } else if (INT64.includes(field.type)) {
+        if (!Number.isInteger(item) && !(typeof item === 'string' && /^-?\d+$/.test(item)))
+          throw Error(itemLabel + ': ' + field.type + ' integer required');
       } else if (['float', 'double'].includes(field.type) && !Number.isFinite(item)) {
-        throw Error(label + ': finite number required');
+        throw Error(itemLabel + ': finite number required');
+      } else if (field.type === 'bytes' && typeof item !== 'string') {
+        throw Error(itemLabel + ': base64 string required');
       }
+      return item;
+    };
+    if (field.map) {
+      if (typeof value !== 'object' || Array.isArray(value))
+        throw Error(label + ': map object required');
+      const m = {};
+      for (const [k, v] of Object.entries(value)) m[k] = check(v, label + '[' + k + ']');
+      out[key] = m;
+    } else if (field.repeated) {
+      if (!Array.isArray(value)) throw Error(label + ': array required');
+      out[key] = value.map((v, i) => check(v, label + '[' + i + ']'));
+    } else {
+      out[key] = check(value, label);
     }
   }
+  for (const oneof of type.oneofsArray) {
+    const set = oneof.oneof.filter(k => out[k] != null);
+    if (set.length > 1)
+      throw Error(path + ': oneof ' + oneof.name + ' takes one of ' + set.join(', '));
+  }
+  return out;
 }
-validate(type, input);
-const message = type.fromObject(input);
-const error = type.verify(message);
-if (error) throw Error(error);
-const bytes = type.encode(message).finish();
-console.log(JSON.stringify({hex: Buffer.from(bytes).toString('hex'),
-  normalized: type.toObject(message, {enums: String})}));
+
+function lookup(name) {
+  const n = strip(String(name || ''));
+  const tries = n.startsWith('wippersnapper.') ? [['v1', rootV1]]
+    : n.startsWith('ws.') ? [['v2', rootV2]] : [['v2', rootV2], ['v1', rootV1]];
+  for (const [api, root] of tries) {
+    if (!root) continue;
+    try { return { api, type: root.lookupType(n) }; } catch (e) { /* next */ }
+  }
+  throw Error('unknown message type ' + JSON.stringify(name)
+    + ' in the protos this protoMQ imported'
+    + (n.startsWith('wippersnapper.') && !rootV1 ? ' (this protoMQ has no V1 bundle)' : ''));
+}
+
+function pathsTo(from, target, depth) {
+  const direct = from.fieldsArray
+    .filter(f => !f.repeated && !f.map && f.resolvedType === target).map(f => [f.name]);
+  if (direct.length || depth <= 1) return direct;
+  const out = [];
+  for (const f of from.fieldsArray) {
+    if (f.repeated || f.map || !f.resolvedType || !f.resolvedType.fields) continue;
+    for (const p of pathsTo(f.resolvedType, target, depth - 1)) out.push([f.name, ...p]);
+  }
+  return out;
+}
+
+function wrap(path, inner) {
+  return path.reduceRight((acc, key) => ({ [key]: acc }), inner);
+}
+
+const { api, type } = lookup(req.type);
+const typeName = strip(type.fullName);
+const payload = normalize(type, req.payload, typeName);
+let envelope, path = [], suffix = null;
+if (api === 'v2') {
+  envelope = pb.BrokerToDevice;
+  if (type !== envelope) {
+    path = (() => {
+      const found = pathsTo(envelope, type, 2);
+      if (found.length !== 1)
+        throw Error(typeName + (found.length ? ' is ambiguous inside ' : ' is not reachable from ')
+          + 'ws.signal.BrokerToDevice (send its parent message instead)'
+          + (found.length ? ': ' + found.map(p => p.join('.')).join(', ') : ''));
+      return found[0];
+    })();
+  }
+} else if (typeName === V1_CHECKIN) {
+  envelope = type; suffix = 'info/status/broker';
+} else {
+  const hits = [];
+  for (const [sub, short] of Object.entries(V1_B2D)) {
+    let env;
+    try { env = rootV1.lookupType(V1_PREFIX + short); } catch (e) { continue; }
+    if (env === type) { hits.push([sub, env, []]); continue; }
+    for (const p of pathsTo(env, type, 2)) hits.push([sub, env, p]);
+  }
+  if (hits.length !== 1)
+    throw Error(typeName + (hits.length ? ' is ambiguous across V1 subtopics: '
+      + hits.map(h => (h[0] || 'signals/broker') + ':' + h[2].join('.')).join(', ')
+      : ' is not sendable broker->device in V1 (no signals/broker subtopic request carries it)'));
+  [suffix, envelope, path] = hits[0];
+  suffix = 'signals/broker' + (suffix ? '/' + suffix : '');
+}
+const message = envelope.fromObject(wrap(path, payload));
+const error = envelope.verify(message);
+if (error) throw Error(strip(envelope.fullName) + ': ' + error);
+const bytes = envelope.encode(message).finish();
+console.log(JSON.stringify({
+  api, type: typeName, envelope: strip(envelope.fullName), path, v1_topic_suffix: suffix,
+  hex: Buffer.from(bytes).toString('hex'),
+  normalized: envelope.toObject(message, { enums: String, longs: String }),
+}));
 """
+
+#: Back-compat name: ``encode_payload`` (``payload_json``) now runs the same
+#: script with ``type = ws.signal.BrokerToDevice``.
+ENCODE_JSON_JS = SEND_JSON_JS
+
+#: Decode captured MQTT frames (``[{topic, hex}]``) by topic shape with the
+#: job's own ``decodeByTopic`` (ws-b2d / ws-d2b -> V2, wprsnpr -> V1).
+DECODE_FRAMES_JS = r"""
+import { pathToFileURL } from 'node:url';
+const pb = await import(pathToFileURL(process.cwd() + '/protobufs.js'));
+const frames = JSON.parse(process.argv[1]);
+const opts = { enums: String, longs: String, bytes: String };
+function fallback(topic, buf) {
+  if (topic.includes('/ws-b2d/'))
+    return { version: 'v2', name: 'BrokerToDevice', direction: 'b2d', type: pb.BrokerToDevice,
+             message: pb.BrokerToDevice.decode(buf) };
+  if (topic.includes('/ws-d2b/'))
+    return { version: 'v2', name: 'DeviceToBroker', direction: 'd2b', type: pb.DeviceToBroker,
+             message: pb.DeviceToBroker.decode(buf) };
+  return null;
+}
+const out = frames.map(({ topic, hex }) => {
+  const buf = Buffer.from(hex, 'hex');
+  let d = null;
+  try { d = pb.decodeByTopic ? pb.decodeByTopic(topic, buf) : fallback(topic, buf); }
+  catch (e) { d = null; }
+  if (!d) return { topic, hex, decoded: false };
+  return { topic, decoded: true, version: d.version, name: d.name, direction: d.direction,
+           json: d.type.toObject(d.message, opts) };
+});
+console.log(JSON.stringify(out));
+"""
+
+#: Decoding is per call; cap what one node invocation carries.
+MAX_DECODE_FRAMES = 64
+
+
+def _node_error(stderr: str | None) -> str:
+    """The thrown message from node's stderr (``Error: ...``), not the stack."""
+    text = (stderr or "").strip()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("Error: "):
+            return line[len("Error: "):][:1000]
+    return text[:1000]
 
 
 LineSink = Callable[[str], Awaitable[None]] | Callable[[str], None]
@@ -203,6 +372,7 @@ class ProtomqLauncher:
         self.ws_port: int | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._drain_task: asyncio.Task[None] | None = None
+        self._proto_source: dict[str, str] | None = None
 
     # ------------------------------------------------------------------ #
     # clone + build                                                       #
@@ -258,15 +428,57 @@ class ProtomqLauncher:
             await self._forward(f"BUILD_SOURCE component={label} sha={sha}")
         await self._forward("PROTOBUF_IMPORT_VERDICT ok=true command=npm_run_import-protos")
 
-    async def encode_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Encode JSON using this job's schema; reject unknown fields/enums first."""
+    async def _node(self, script: str, arg: Any, what: str) -> Any:
         result = await self.controller_transport.exec(
-            ["node", "--input-type=module", "-e", ENCODE_JSON_JS, json.dumps(payload)],
+            ["node", "--input-type=module", "-e", script, json.dumps(arg)],
             cwd=self.work_dir,
         )
         if result.exit_status != 0:
-            raise ProtomqLaunchError(f"protobuf JSON encoding failed: {result.stderr[:1000]}")
+            raise ProtomqLaunchError(f"{what} failed: {_node_error(result.stderr)}")
         return json.loads(result.stdout)
+
+    async def encode_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Encode a ``ws.signal.BrokerToDevice`` JSON object with this job's schema."""
+        return await self.encode_message("ws.signal.BrokerToDevice", payload)
+
+    async def encode_message(self, message_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate + encode *payload* as *message_type*, wrapped in its envelope.
+
+        Unknown fields / enum names / wrong value types fail before anything is
+        published, with the full field path in the error. See ``SEND_JSON_JS``.
+        """
+        return dict(
+            await self._node(
+                SEND_JSON_JS,
+                {"type": message_type, "payload": payload},
+                "protobuf JSON encoding",
+            )
+        )
+
+    async def decode_frames(self, frames: list[dict[str, str]]) -> list[dict[str, Any]]:
+        """Decode captured ``[{topic, hex}]`` frames with this job's ``decodeByTopic``."""
+        if not frames:
+            return []
+        return list(
+            await self._node(DECODE_FRAMES_JS, frames[:MAX_DECODE_FRAMES], "protobuf decoding")
+        )
+
+    async def protobuf_source(self) -> dict[str, str]:
+        """``{ref, sha, version}`` of the Wippersnapper_Protobuf this broker imported.
+
+        ``version`` is the checkout's ``VERSION`` file (e.g. ``2.0.0-alpha.6``);
+        "" when the file is absent. Read lazily, once.
+        """
+        if self._proto_source is None:
+            proto_dir = self._proto_dir()
+            sha = await self.controller_transport.exec(["git", "rev-parse", "HEAD"], cwd=proto_dir)
+            ver = await self.controller_transport.exec(["cat", f"{proto_dir}/VERSION"])
+            self._proto_source = {
+                "ref": self.proto_ref,
+                "sha": (sha.stdout or "").strip() if sha.exit_status == 0 else "",
+                "version": (ver.stdout or "").strip() if ver.exit_status == 0 else "",
+            }
+        return dict(self._proto_source)
 
     # ------------------------------------------------------------------ #
     # port discovery from a line stream                                   #
