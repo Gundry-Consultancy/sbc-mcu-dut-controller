@@ -277,3 +277,64 @@ skipped.
      outages; proactively flag a flaky host).
   3. **Fully-down host** — the SSH `reboot_host` can't recover an L3-unreachable
      host; distinguish "no route" (wait it out, ~3–5 min) from "up but wedged".
+
+## Smart USB Hub ports (`power_control: um-hub`)
+
+DUTs behind an Unexpected Maker Smart USB Hub (rpi-hil003's `1-1.1.1`: an
+ESP32-S3-run 7-port hub, fw 2.3.0) are powered per port through the hub's
+HTTP API, **with read-back** (`enabled`, `occupied`, `fault`, volts, mA per
+port). Device record:
+
+```yaml
+- id: mcu-feather-tft-13-240
+  host_id: rpi-hil003
+  hub_port_path: 1-1.1.1.4          # USB port 4 of the hub
+  power_control: um-hub
+  power_hub: {url: http://192.168.1.108, port: 3}   # API port = USB port - 1
+```
+
+- **Port numbering.** The API numbers the six DUT ports `1..6` = USB ports
+  `2..7` (`hub_port_path` ending `.2`..`.7`). USB port 1 (`1-1.1.1.1`, "port
+  0") is the hub's own ESP32-S3: it is **refused** everywhere (PATCH, web form,
+  seeder, stages, probe, client), as are the hub's built-in `.8` LAN, `.9`
+  card reader and `.10` CH347, and any host `protected_usb_paths` entry.
+  `hub_port_path`, when set, must end in `.<port+1>`.
+- **Presence probe** (`validate_um_hub_presence`): presence first, as for
+  every backend. An enumerated DUT is never switched and the hub is not even
+  read. An absent DUT gets one read of its port:
+  - unreadable hub -> nothing switched (an unknown state cannot be restored);
+  - over-current `fault` -> reported, nothing switched;
+  - port **on** -> absent with power on: reported with the port's
+    occupied/volts/mA, left on;
+  - port off and nothing plugged in (`occupied: false`) -> reported, nothing
+    switched;
+  - port **off**, occupied -> on, poll the node up to 25 s, then **off again**
+    (the observed state).
+- **Jobs** switch the port on at start only if it reads off, and at teardown
+  restore exactly what they found (these DUTs are normally always on: hub
+  `power_mode: boot`). `power_cycle` / recovery stages switch off -> on with
+  read-back on every switch and detect the DUT leaving and returning.
+- **Failures** (HTTP error, timeout, or a read-back that disagrees: the hub
+  answers `200` and ignores a switch it does not accept) raise an infra error
+  and claim no state change. The port is re-read after a failure and the audit
+  records what it really reads (a reply lost over Wi-Fi can follow an applied
+  switch); a power-cycle whose OFF failed switches the port back on if it now
+  reads off, so a failed cycle never leaves a DUT dark.
+- **Configuration** (seed, PATCH, web form): the hub must be declared on the
+  DUT's USB host as `power_up.after_channels: [{type: um-hub, url, usb_path}]`,
+  `hub_port_path` must be exactly `<usb_path>.<port + 1>`, and no two devices
+  may hold the same `{url, port}`. A refused seed leaves the device without
+  `power_hub` (its switch refuses to run); PATCH answers `422`.
+- **Power, not just `enabled`**: an ON counts only with the hub's `main5v`
+  and `upstream5v` present (an enabled port with main 5 V absent is dead,
+  LED pink); otherwise it is an infra error.
+- **Moving a DUT** (new `hub_port_path` + `power_hub` by PATCH): save the
+  topology (`POST /v1/topology/save`). Until then a restart keeps the live
+  `power_hub` when the YAML one no longer fits the live `hub_port_path`.
+- **Audit**: every switch, from any path, writes `power.um_hub.switch`
+  (`{source, device_id, url, n, usb_port, requested, before, after, ok,
+  error}`) to `audit_log` and a `WARNING` log line.
+- The hub's start-up `power_mode` (`manual` | `boot` | `connect`) is shown
+  read-only (`GET /v1/devices/{id}/power`, `GET /v1/hosts/{id}/power-hubs`).
+  The controller never writes hub settings, never uses the all-port switch,
+  never disconnects or reboots the hub's ESP32-S3.

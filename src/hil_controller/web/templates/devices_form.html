@@ -106,11 +106,21 @@
         <label for="f-dev-power-control">Power control</label>
         <input type="hidden" name="power_control_present" value="1">
         <select id="f-dev-power-control" name="power_control">
-          {% for pc, label in [("", "solenoid channel / none"), ("bridge-port", "bridge-port (esp-usbip-bridge hub port)"), ("bridge-port:force", "bridge-port:force (ganged hub, really switches)")] %}
+          {% for pc, label in [("", "solenoid channel / none"), ("bridge-port", "bridge-port (esp-usbip-bridge hub port)"), ("bridge-port:force", "bridge-port:force (ganged hub, really switches)"), ("um-hub", "um-hub (Unexpected Maker Smart USB Hub port)")] %}
           <option value="{{ pc }}" {% if device and (device.power_control or '') == pc %}selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
-        <span class="form-hint">For DUTs on an esp-usbip-bridge: power-cycle via the bridge's hub port (Hub port path = busid). Use <code>:force</code> only if the hub really switches that port.</span>
+        <span class="form-hint">For DUTs on an esp-usbip-bridge: power-cycle via the bridge's hub port (Hub port path = busid). Use <code>:force</code> only if the hub really switches that port. <code>um-hub</code>: set the Smart USB Hub URL and port below.</span>
+      </div>
+      <div class="form-group">
+        <label for="f-dev-power-hub-url">Smart USB Hub URL</label>
+        <input type="text" id="f-dev-power-hub-url" name="power_hub_url" value="{{ device.power_hub_url or '' if device else '' }}" placeholder="http://192.168.1.108">
+        <span class="form-hint">um-hub only. The hub's web address (<code>usb-hub.local</code> or its IP).</span>
+      </div>
+      <div class="form-group">
+        <label for="f-dev-power-hub-port">Smart USB Hub port</label>
+        <input type="number" min="1" max="6" id="f-dev-power-hub-port" name="power_hub_port" value="{{ device.power_hub_port or '' if device else '' }}" placeholder="1-6">
+        <span class="form-hint">um-hub only. API port 1-6 = USB port 2-7 (Hub port path ends in .port+1). Port 0 / USB port 1 is the hub's own ESP32-S3 and is refused.</span>
       </div>
       <div class="form-group">
         <label for="f-dev-usb-serial">USB iSerial</label>

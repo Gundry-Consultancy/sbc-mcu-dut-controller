@@ -335,6 +335,14 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     except Exception:
         pass  # column already exists
 
+    # power_control 'um-hub': the Smart USB Hub URL + API port of the DUT
+    # (adapters/um_smart_hub.py). Additive; no-op when present.
+    try:
+        await db.execute("ALTER TABLE devices ADD COLUMN power_hub_json TEXT")
+        await db.commit()
+    except Exception:
+        pass  # column already exists
+
     # Device/hub exclusivity leases.
     try:
         await db.execute(

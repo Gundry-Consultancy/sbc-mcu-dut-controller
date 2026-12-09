@@ -157,6 +157,9 @@ class FirmwareBenchAdapter:
         self._hub_feeds: frozenset[int] = frozenset()
         self._peer_nodes: list[tuple[str, str | None]] = []
         self._protected_usb_paths: list[str] = []
+        # power_control: um-hub: the DUT's hub port state observed at job start
+        # (True on / False off / None unknown); teardown restores exactly that.
+        self._um_hub_start_state: bool | None = None
 
         fw = self.params.get("firmware") or self.payload.get("firmware") or {}
         self._fw: dict = dict(fw)
@@ -518,6 +521,11 @@ class FirmwareBenchAdapter:
             hub_feed_channels=self._hub_feeds,
         )
 
+    def _is_um_hub(self) -> bool:
+        from hil_controller.adapters.um_smart_hub import uses_um_hub_power
+
+        return uses_um_hub_power(self.device)
+
     def _bridge_power(self) -> Any:
         """BridgePortPower for a ``power_control: bridge-port`` DUT, else None."""
         from hil_controller.adapters.esp_usbip_bridge import BridgePortPower, bridge_power_force
@@ -529,6 +537,84 @@ class FirmwareBenchAdapter:
         if force is None or client is None or not port:
             return None
         return BridgePortPower(client, str(port), force=force)
+
+    def _um_hub_power(self) -> Any:
+        """UmHubPortPower for a ``power_control: um-hub`` DUT, else None (raises on bad config)."""
+        from hil_controller.adapters.um_smart_hub import db_audit, port_power_for_device
+
+        return port_power_for_device(
+            self.device,
+            source=f"job:{self.job_id}",
+            audit=db_audit(self._db_path or ""),
+            on_line=lambda line: self._sink("bench", line),
+        )
+
+    async def _power_on_um_hub(self, hub: Any) -> None:
+        """Job start on a Smart USB Hub port: switch it on only if it reads OFF.
+
+        Unlike the solenoid's on-demand model these ports are normally left on
+        (hub ``power_mode: boot``), so the job remembers what it found and
+        teardown restores exactly that: a port found ON stays on, a port found
+        OFF is switched off again. An unreadable hub switches nothing.
+        """
+        state = await hub.is_on()
+        self._um_hub_start_state = state
+        if state is None:
+            self._sink(
+                "bench", f"WARNING: {hub.label} state unreadable; power not switched"
+            )
+            return
+        if state:
+            self._sink("bench", f"on-demand power: {hub.label} already on; left as found")
+            return
+        try:
+            await hub.on()
+        except Exception as exc:  # noqa: BLE001 — same policy as the solenoid path
+            self._sink("bench", f"WARNING: {hub.label} power on failed: {exc}")
+            return
+        node = self.device.get("serial_port") or ""
+        if not node:
+            await asyncio.sleep(3)
+            return
+        for _ in range(30):
+            try:
+                res = await self.dut_transport.exec(["test", "-e", node])
+                if getattr(res, "exit_status", 1) == 0:
+                    self._sink("bench", f"on-demand power: DUT enumerated at {node}")
+                    await asyncio.sleep(2)
+                    return
+            except Exception:  # noqa: BLE001 — keep polling
+                pass
+            await asyncio.sleep(1)
+        self._sink("bench", f"WARNING: DUT did not enumerate at {node} ~30s after power-on")
+
+    async def _restore_um_hub(self) -> None:
+        """Teardown for a Smart USB Hub port: back to the state seen at job start.
+
+        Found OFF and now on -> off (this job powered it). Found ON and now off
+        (a mid-job cycle whose ON failed) -> on, so an always-on DUT is never
+        left dark. Unknown at start or now -> nothing switched. Best effort,
+        audited like every switch.
+        """
+        start, self._um_hub_start_state = self._um_hub_start_state, None
+        if start is None:
+            return
+        try:
+            hub = self._um_hub_power()
+            if hub is None:
+                return
+            now = await hub.is_on()
+            if now is None or now == start:
+                return
+            if start:
+                await hub.on()
+            else:
+                await hub.off()
+            self._sink(
+                "bench", f"on-demand power: restored {hub.label} to {'on' if start else 'off'}"
+            )
+        except Exception as exc:  # noqa: BLE001 — teardown best-effort
+            log.warning("um-hub power restore at teardown failed: %s", exc)
 
     async def _attach_usbip(self) -> None:
         """Attach the bridge DUT's busid to its USB/IP receiver and keep it attached.
@@ -642,7 +728,17 @@ class FirmwareBenchAdapter:
         by-path node to enumerate (handles the transient ``-32`` retry). No-op for a
         channel-less / pio DUT (assumed already powered). An esp-usbip-bridge DUT
         with ``power_control: bridge-port`` powers its bridge hub port instead and
-        waits for the bridge to enumerate it (``GET /api/usb/devices/{busid}``)."""
+        waits for the bridge to enumerate it (``GET /api/usb/devices/{busid}``).
+        A ``power_control: um-hub`` DUT switches its Smart USB Hub port on only
+        when it reads off (see :meth:`_power_on_um_hub`)."""
+        try:
+            hub = self._um_hub_power()
+        except ValueError as exc:
+            self._sink("bench", f"WARNING: um-hub power not used: {exc}")
+            hub = None
+        if hub is not None:
+            await self._power_on_um_hub(hub)
+            return
         bridge = self._bridge_power()
         if bridge is not None:
             self._sink("bench", f"on-demand power: switching on {bridge.label}")
@@ -689,7 +785,14 @@ class FirmwareBenchAdapter:
         self._sink("bench", f"WARNING: DUT did not enumerate at {node} ~30s after power-on")
 
     async def _power_off_dut(self) -> None:
-        """On-demand power: de-energise this DUT's channel at teardown so it's idle-off."""
+        """On-demand power: de-energise this DUT's channel at teardown so it's idle-off.
+
+        A Smart USB Hub port is restored to the state observed at job start
+        (see :meth:`_restore_um_hub`).
+        """
+        if self._is_um_hub():
+            await self._restore_um_hub()
+            return
         try:
             bridge = self._bridge_power()
         except Exception as exc:  # noqa: BLE001 — teardown best-effort
