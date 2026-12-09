@@ -65,6 +65,8 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                 )
                 if r.get("bootsel_inverted"):
                     d["bootsel_inverted"] = True
+                if r.get("force_power_probe"):
+                    d["force_power_probe"] = True
                 if r.get("usb_json"):
                     d["usb"] = json.loads(r["usb_json"])
                 if r.get("capabilities_json"):

@@ -132,6 +132,18 @@ Lists/streams the run's captured artifacts: `serial.log`, `flash.log`,
 `protomq.log` (each line/command **UTC-ms timestamped** so they correlate), plus
 the linked `firmware`. CI pulls these as proof instead of scraping the UI.
 
+### `GET /v1/devices/{id}` · `PATCH /v1/devices/{id}`
+
+`GET` returns one device's detail (wiring, status, host, auxes).
+`PATCH` is a partial update: only the fields in the body change, and the
+response is the updated detail. Edits live in the DB; a restart reseeds from
+`topology.yaml` unless you `POST /v1/topology/save` (see `GET
+/v1/topology/drift`).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). Unlike the global `HIL_AVAIL_FORCE_POWER_PROBE`, it also lets the probe switch a solenoid channel shared with other device records. `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
+
 ---
 
 ## `firmware-bench` stage vocabulary
