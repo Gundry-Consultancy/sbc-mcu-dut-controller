@@ -448,6 +448,15 @@ def _runtime_device_field_drift(
 def _seed_mac(device: dict[str, Any]) -> str | None:
     """The YAML ``mac`` in canonical form; an unparseable one is kept as written."""
     raw = device.get("mac")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        # PyYAML (YAML 1.1) reads an unquoted all-digit MAC such as
+        # 10:06:12:18:34:56 as a base-60 integer: rebuild its six groups.
+        log.warning("device %s: quote mac in the topology file (read as %d)", device.get("id"), raw)
+        groups = []
+        for _ in range(5):
+            raw, rest = divmod(raw, 60)
+            groups.append(f"{rest:02d}")
+        raw = ":".join([f"{raw:02d}", *reversed(groups)])
     try:
         return normalize_mac(raw)
     except ValueError:

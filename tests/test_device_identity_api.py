@@ -258,3 +258,33 @@ async def test_identify_esptool_failure_is_502(app_topo):
             "SELECT COUNT(*) FROM device_leases WHERE released_at IS NULL"
         ) as cur:
             assert (await cur.fetchone())[0] == 0
+
+
+async def test_digits_only_mac_survives_save_and_reseed(app_topo, tmp_path):
+    """YAML 1.1 (PyYAML) reads 10:06:12:18:34:56 as a base-60 int if unquoted."""
+    app, db_file, topo = app_topo
+    async with _client(app) as c:
+        r = await c.patch("/v1/devices/huzzah", json={"mac": "10:06:12:18:34:56"})
+        assert r.status_code == 200
+        assert (await c.post("/v1/topology/save")).json()["written"] is True
+        drift = (await c.get("/v1/topology/drift")).json()
+    assert drift["summary"]["reverted_on_restart"] == 0
+    data = yaml.safe_load(topo.read_text())
+    huzzah = next(d for d in data["devices"] if d["id"] == "huzzah")
+    assert huzzah["mac"] == "10:06:12:18:34:56"
+    fresh = str(tmp_path / "fresh2.db")
+    await init_db(fresh)
+    await seed_topology(fresh, str(topo))
+    assert (await _row(fresh, "huzzah"))["mac"] == "10:06:12:18:34:56"
+
+
+async def test_unquoted_sexagesimal_mac_in_yaml_is_recovered(tmp_path):
+    topo = tmp_path / "t.yaml"
+    topo.write_text(
+        "hosts:\n  - id: h\n    addr: 1.2.3.4\ndevices:\n"
+        "  - id: d\n    host_id: h\n    mac: 10:06:12:18:34:56\n"
+    )
+    db = str(tmp_path / "t.db")
+    await init_db(db)
+    await seed_topology(db, str(topo))
+    assert (await _row(db, "d"))["mac"] == "10:06:12:18:34:56"
