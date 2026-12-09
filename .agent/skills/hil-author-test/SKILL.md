@@ -38,6 +38,9 @@ Endpoints, auth, the job request shape, and the full stage table live in
 
 ### ESP32 combined.bin (esptool)
 
+For classic / UART-bridge ESP32 boards. Native-USB ESP32-S2/S3 boards get their
+own default cycle; see the next section.
+
 ```
 enter_bootloader            # 1200-touch → USB-JTAG reset → hub recovery
 erase                       # before/after: no_reset
@@ -71,6 +74,94 @@ Critical gotchas baked into this order:
   **not** unmap the solenoid channel. Use it when a latched state must survive
   the reset (e.g. a held TCA9548A I2C mux channel — see hil-i2c-strands); a
   true solenoid cold-boot would drop the latch.
+
+### Native-USB ESP32-S2 / ESP32-S3 (the default when the board is one)
+
+A device whose model / build target names an ESP32-S2 or ESP32-S3 (and whose
+USB VID isn't a UART bridge) gets a native-USB cycle by default
+(`adapters/esp_native_usb.py`). The rule: **`--before no_reset` on every esptool
+step, `--after watchdog_reset` only on the LAST one** (the RTC-watchdog reboot
+into the new firmware; RTS/DTR aren't wired to EN/IO0 on these boards).
+
+```
+# ESP32-S2 (ROM download over USB-OTG), e.g. the Metro ESP32-S2
+enter_bootloader  entry: native_usb       # 1200-baud touch, mode read from sysfs
+flash @0x0  erase_all: true  before: no_reset  after: watchdog_reset   # ONE session
+power_cycle
+
+# ESP32-S3 (ROM over USB-Serial/JTAG)
+enter_bootloader  entry: native_usb
+erase   before: no_reset  after: no_reset
+flash   before: no_reset  after: no_reset
+verify  before: no_reset  after: watchdog_reset   # the last esptool step
+power_cycle
+```
+
+Why the S2 is one session: its ROM talks USB-OTG. Each esptool run loads the
+flasher stub, and `--after no_reset` exits the stub back to the ROM, which
+re-enumerates and drops download mode. The next run then finds the app again
+("No serial data received", smoke 2026-12-09). `write_flash --erase-all` does
+erase + write + esptool's own hash check ("Hash of data verified.") in one go, so
+no separate `verify` session is needed.
+
+- **Entry = 1200-baud touch** when firmware is running. The stage opens the CDC
+  at 1200 and closes it (DTR drops). It then reads the USB device at the
+  board's `hub_port_path` from the host's sysfs (no esptool session) to see where
+  it landed: `303a:0002` = ROM download (ready), `303a:1001` = USB-Serial/JTAG
+  (S3: esptool's probe confirms), mass storage with no CDC = TinyUF2, CDC = still
+  the app. **The Metro ESP32-S2's WipperSnapper app lands in the ROM** (observed
+  2026-12-09). If a board lands in **TinyUF2** there's no CDC for a second touch
+  and esptool can't talk to it. Either flash a `.uf2` (`flasher: uf2-msc`) or map
+  a BOOT strap: `bootsel_channel` = the solenoid on the BOOT button (the RP2
+  BOOTSEL machinery), which cold-boots the board with BOOT held.
+- **Do not send a separate `erase` stage to an ESP32-S2.** A standalone erase
+  session blanks the chip and its end drops download mode, so the board reboots
+  blank and leaves USB. Firmware-bench **folds** it for you: on an S2, `erase` +
+  the next `flash` become one `flash` with `erase_all: true, before: no_reset,
+  after: watchdog_reset`, and a `verify` right after it is dropped (the write is
+  hash-verified, and a second session can't reach the ROM after the watchdog
+  reset). The job log says so (`esp32s2: folded erase ...`). An S2 `erase` with
+  no following `flash` is refused at job start. The generic CI stage lists
+  (`hil-checkin-run.sh`, `ws_v2_suite.py`, `examples/mcp/*.json`) therefore work
+  unchanged on an S2 and keep their per-step form on S3 / classic ESP32.
+- **Blank board** (the host sees no USB device at the port): the entry first
+  polls sysfs for ~15 s (a board just power-cycled, or an app mid-reboot, is
+  briefly absent too). Still nothing: a touch can't work without an app. The
+  stage fails with **"needs manual BOOT+RESET"** as a `DutLostError` (only that
+  device is flagged unavailable; never a host wedge), or uses the BOOT strap if
+  mapped (never on a hub-feed channel). If the host sees the ROM (`303a:0002`),
+  it just flashes.
+- **No `default_reset` after an erase** on these chips. A reset reboots a blank
+  chip with GPIO0 high: no app, no USB, manual BOOT+RESET needed (what bricked
+  the Metro in the smoke retry). Firmware-bench refuses such a pipeline at
+  job start, before any esptool step runs: an esptool step after an erase whose
+  `before` is `default_reset` / `usb_reset` **or omitted** (esptool's default is
+  `default_reset`), or a separate erase whose `after` is explicitly
+  `hard_reset` / `watchdog_reset` / `soft_reset`. Write `before: no_reset` /
+  `after: no_reset` explicitly. Use
+  `allow_reset_after_erase: true` on the stage only if you really mean it. The
+  S2 recovery path never uses `default_reset` either.
+- **Host-local**: esptool runs on the bench Pi that physically holds the board,
+  by `/dev/serial/by-path/...` (same node for app and ROM), or by the tty under
+  the USB location in sysfs before udev makes that link. arduino-ws jobs flash
+  a native-USB **ESP32-S2** host-local instead of `pio upload` over USB/IP (its
+  ROM loses download mode between sessions; bootloader at `0x1000`). An
+  **ESP32-S3** keeps the plan's `flash_mode` (USB/IP `pio upload` works) unless
+  `exec.native_usb_host_local: true` opts in to the host-local four-file layout
+  (bootloader at `0x0`; not bench-verified yet). Both fall back to the plan's
+  mode with `exec.native_usb_usbip: true`, on an esp-usbip-bridge host (no
+  shell), or when the record has no `hub_port_path`. For an esp-usbip-bridge
+  DUT in firmware-bench, the sysfs entry is skipped (the bridge's busid is not
+  in the receiver's sysfs) and esptool's own ladder runs over the attachment
+  (prefer `bridge_rescue`).
+- **esptool spelling** follows the host's esptool. Firmware-bench asks it once
+  per job (`esptool version`): v5 gets `no-reset` / `watchdog-reset` /
+  `write-flash`, v4 the underscore names. Write stages with the underscore names
+  either way. `params.esptool_cli: legacy|v5` pins it.
+- The watchdog reset boots the new app straight away, before `start_serial_log`
+  attaches (it is auto-inserted before the first `power_cycle`). The following
+  `power_cycle` gives the boot log and the secrets-driven check-in a clean boot,
+  so keep it.
 
 ### RP2040 / Pico (BOOTSEL + power sequencing)
 

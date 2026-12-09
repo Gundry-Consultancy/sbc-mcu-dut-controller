@@ -37,3 +37,9 @@ Results and firmware hashes from the real run are recorded in
 Ready-to-use [Codex, Claude Code, and Gemini CLI configs](configs/README.md)
 connect over SSH to Tachyon. The [PR1014 I2C job](pr1014-i2c.json) also pins
 updated protobuf sources and checks real scan replies.
+
+The PR1014 jobs use the per-step ESP32 flash order (`erase` / `flash` /
+`verify`, all `no_reset`) for their ESP32-S3 target. Sent to a native-USB
+ESP32-S2 instead, firmware-bench folds that into one `write_flash --erase-all`
+session ending in `watchdog_reset` (a separate erase would leave the S2 blank
+and off USB), so the files work unchanged on either.

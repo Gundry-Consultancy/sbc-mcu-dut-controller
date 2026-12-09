@@ -23,6 +23,22 @@ distinct step (it is no longer fused into the build chain):
   in an ``exclusive_device`` lease and torn down in a ``finally``.
 * ``ship-artifacts`` — copy the built ``.pio/build/<env>/`` set to the DUT host
   and run esptool there.
+
+**Native-USB ESP32-S2 boards flash host-local**, whatever the plan's default
+``flash_mode``: their USB-OTG ROM loses download mode whenever a session ends,
+so the USB/IP bind/attach (``pio upload``) cannot work. The build set is copied
+to the DUT host, a 1200-baud touch puts the running app into the ROM (USB mode
+read from sysfs, see :mod:`hil_controller.adapters.esp_native_usb`), and ONE
+esptool session writes every segment with ``--before no_reset --after
+watchdog_reset``.
+
+**ESP32-S3 boards keep the plan's mode** (``pio upload`` over USB/IP works for
+them) unless ``exec.native_usb_host_local: true`` opts in: the fixed four-file
+host-local layout is not bench-verified on an S3 yet.
+
+Fallback to the plan's mode (USB/IP by default): ``exec.native_usb_usbip:
+true``, a DUT host with no shell (an esp-usbip-bridge), or a device record with
+no ``hub_port_path`` (no USB location to read the mode from or to touch).
 """
 
 from __future__ import annotations
@@ -32,6 +48,14 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from hil_controller.adapters.esp_native_usb import (
+    ROM,
+    USB_JTAG,
+    NativeUsbEntryError,
+    enter_rom_download,
+    native_usb_family,
+)
+from hil_controller.adapters.flashers.esptool import EsptoolFlasher, stty_1200_touch_argv
 from hil_controller.adapters.git_deploy import GitDeployAdapter
 from hil_controller.adapters.usbip_bridge import UsbipBridge
 
@@ -44,6 +68,13 @@ _ESP32S3_ARTIFACTS = [
     ("0xe000", "boot_app0.bin"),
     ("0x10000", "firmware.bin"),
 ]
+
+#: Same layout per chip family: the ESP32-S2 second-stage bootloader sits at
+#: 0x1000, the S3's at 0x0.
+_ARTIFACTS_BY_FAMILY = {
+    "esp32s3": _ESP32S3_ARTIFACTS,
+    "esp32s2": [("0x1000", "bootloader.bin"), *_ESP32S3_ARTIFACTS[1:]],
+}
 
 
 class ArduinoWsExecAdapter:
@@ -164,11 +195,99 @@ class ArduinoWsExecAdapter:
     # flash                                                               #
     # ------------------------------------------------------------------ #
 
+    def effective_flash_mode(self) -> str:
+        """``host-local`` for a native-USB ESP32-S2 (an ESP32-S3 only with
+        ``native_usb_host_local: true``), else the plan's ``flash_mode``.
+
+        Falls back to the plan's mode when ``native_usb_usbip: true``, when the
+        DUT host has no shell (esp-usbip-bridge), or when the record has no
+        ``hub_port_path``; the reason is logged.
+        """
+        from hil_controller.hosts.esp_bridge import bridge_client_of
+
+        family = native_usb_family(self.device, self.exec_plan.get("esptool_chip"))
+        planned = str(self._flash_mode)
+        if not family or self.exec_plan.get("native_usb_usbip"):
+            return planned
+        if family == "esp32s3" and not self.exec_plan.get("native_usb_host_local"):
+            return planned
+        why = ""
+        if bridge_client_of(self.dut_transport) is not None:
+            why = "the DUT host is an esp-usbip-bridge (no shell to run esptool on)"
+        elif not self.device.get("hub_port_path"):
+            why = "the device record has no hub_port_path (no USB location to touch/read)"
+        if why:
+            log.warning(
+                "native-USB %s host-local flash not possible: %s; using flash_mode %s",
+                family, why, planned,
+            )
+            return planned
+        return "host-local"
+
     async def _flash(self) -> None:
-        if self._flash_mode == "ship-artifacts":
+        mode = self.effective_flash_mode()
+        if mode == "host-local":
+            await self._flash_native_usb_host_local()
+        elif mode == "ship-artifacts":
             await self._flash_ship_artifacts()
         else:
             await self._flash_usbip()
+
+    async def _ship_build_set(self, names: list[str]) -> PurePosixPath:
+        """Copy the build files to ``/tmp/hil/<job>-fw`` on the DUT host."""
+        build_dir = self.work_dir / ".pio" / "build" / self._pio_env
+        remote_dir = PurePosixPath("/tmp/hil") / f"{self.job_id}-fw"
+        await self.dut_transport.exec(["mkdir", "-p", str(remote_dir)])
+        with tempfile.TemporaryDirectory() as td:
+            for fname in names:
+                local = Path(td) / fname
+                await self.controller_transport.copy_from(build_dir / fname, local)
+                await self.dut_transport.copy_to(local, remote_dir / fname)
+        return remote_dir
+
+    async def _flash_native_usb_host_local(self) -> None:
+        """Flash a native-USB ESP32-S2/S3 with esptool on its own bench host."""
+        family = str(native_usb_family(self.device, self.exec_plan.get("esptool_chip")))
+        layout = _ARTIFACTS_BY_FAMILY[family]
+        remote_dir = await self._ship_build_set([name for _, name in layout])
+        port = self.device.get("serial_port") or ""
+        busid = self.device.get("hub_port_path")
+        notes: list[str] = []
+
+        async def touch(p: str) -> None:
+            await self.dut_transport.exec(stty_1200_touch_argv(p))
+
+        try:
+            mode, port = await enter_rom_download(
+                self.dut_transport,
+                port=port,
+                busid=str(busid) if busid else None,
+                touch=touch,
+                on_line=notes.append,
+            )
+        except NativeUsbEntryError as exc:
+            self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
+            raise RuntimeError(f"flash ({family}, host-local): {exc}") from exc
+        flasher = EsptoolFlasher(
+            transport=self.dut_transport, port=port, chip=family, cli="auto",
+            probe_no_stub=family == "esp32s2",
+        )
+        if mode.kind == USB_JTAG and not await flasher.is_in_download_mode():
+            # S3 Serial/JTAG: its reset reaches the ROM even with no app running.
+            await flasher.force_download_via_reset(on_line=notes.append)
+        elif mode.kind not in (ROM, USB_JTAG):
+            notes.append(f"USB mode {mode.label()}: trying esptool's own entry")
+        result = await flasher.write_segments(
+            [(int(off, 0), str(remote_dir / name)) for off, name in layout],
+            before="no_reset",
+            after="watchdog_reset",
+        )
+        self._deploy_stdout += (
+            "\n" + "\n".join(notes)
+            + f"\n$ esptool ({family}, host-local {port}) write_flash --before no_reset "
+            f"--after watchdog_reset\n" + result.raw_stdout
+        )
+        self._deploy_stderr += result.raw_stderr
 
     async def _flash_usbip(self) -> None:
         # The job's exclusive_device lease is held by the scheduler for the
@@ -206,15 +325,7 @@ class ArduinoWsExecAdapter:
                 )
 
     async def _flash_ship_artifacts(self) -> None:
-        build_dir = self.work_dir / ".pio" / "build" / self._pio_env
-        remote_dir = PurePosixPath("/tmp/hil") / f"{self.job_id}-fw"
-        await self.dut_transport.exec(["mkdir", "-p", str(remote_dir)])
-
-        with tempfile.TemporaryDirectory() as td:
-            for _, fname in _ESP32S3_ARTIFACTS:
-                local = Path(td) / fname
-                await self.controller_transport.copy_from(build_dir / fname, local)
-                await self.dut_transport.copy_to(local, remote_dir / fname)
+        remote_dir = await self._ship_build_set([fname for _, fname in _ESP32S3_ARTIFACTS])
 
         port = self.device.get("serial_port") or "/dev/ttyACM0"
         write_args = " ".join(f"{off} {name}" for off, name in _ESP32S3_ARTIFACTS)

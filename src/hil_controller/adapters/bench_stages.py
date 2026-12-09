@@ -40,6 +40,7 @@ from hil_controller.adapters.circuitpython import (
     serial_checkpoint,
     write_circuitpython,
 )
+from hil_controller.adapters.esp_native_usb import native_usb_family, native_usb_flash_stages
 from hil_controller.adapters.esp_usbip_bridge import (
     BridgePortPower,
     EspBridgeError,
@@ -222,6 +223,14 @@ class BenchContext:
     pio_env: str = ""
     esptool_chip: str = "auto"
     esptool_baud: int = 921600
+    #: esptool spelling: "legacy" (underscores, v4 + v5), "v5" (hyphens) or
+    #: "auto" (ask the host's esptool once; firmware-bench jobs default to auto).
+    esptool_cli: str = "legacy"
+    esptool_cli_cache: dict[str, str] = field(default_factory=dict)
+    #: "esp32s2" / "esp32s3" for a native-USB board (see adapters/esp_native_usb.py),
+    #: else None. Selects the 1200-baud touch + sysfs mode entry and keeps
+    #: default_reset away from a USB-OTG (S2) chip.
+    native_usb_family: str | None = None
     #: SAM application offset for the bossac flasher (0x4000 SAMD51 / 0x2000 SAMD21).
     bossac_offset: int = SAMD51_APP_OFFSET
     sudo: bool = False
@@ -404,6 +413,11 @@ class BenchContext:
                 chip=self.esptool_chip,
                 baud=self.esptool_baud,
                 sudo=self.sudo,
+                cli=self.esptool_cli,
+                cli_cache=self.esptool_cli_cache,
+                # USB-OTG ROM (ESP32-S2): a stub session ending in no_reset exits
+                # the stub and drops download mode, so probes stay ROM-only.
+                probe_no_stub=self.native_usb_family == "esp32s2",
             )
         else:
             raise StageError(
@@ -553,6 +567,11 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         await _enter_bootloader_sam(stage, ctx)
         return
 
+    entry = str(stage.get("entry") or "auto").lower()
+    if entry == "native_usb" or (entry == "auto" and ctx.native_usb_family):
+        if await _enter_bootloader_native_usb(stage, ctx):
+            return
+
     flasher = ctx.make_flasher("esptool")
     attempts = int(stage.get("attempts", 8))
     settle_s = float(stage.get("settle_s", 3.0))
@@ -579,7 +598,12 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         state = "unknown"
     if state == "blank_or_corrupt_flash":
         ctx.dut_disturbed = ctx.dut_disturbed or "blank flash"
-    if state in ("blank_or_corrupt_flash", "bootloader_error", "app_panic", "unknown"):
+    if ctx.native_usb_family == "esp32s2":
+        ctx.log_line(
+            "rectify skipped: no --before default_reset on a native-USB ESP32-S2 (its "
+            "USB-OTG ROM drops off USB on reset when the flash is blank)"
+        )
+    elif state in ("blank_or_corrupt_flash", "bootloader_error", "app_panic", "unknown"):
         ctx.log_line("rectify: forcing download via USB-JTAG reset (--before default_reset)")
         if await flasher.force_download_via_reset(
             attempts=int(stage.get("reset_attempts", 40)), on_line=ctx.log_line
@@ -592,6 +616,118 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
             "could not enter ROM download mode via touch or USB-JTAG reset (recovery disabled)"
         )
     await _recover_download_via_hub(stage, ctx, reason="touch + USB-JTAG reset failed")
+
+
+def _boot_strap(stage: dict[str, Any], ctx: BenchContext) -> Callable[[], Awaitable[None]] | None:
+    """A cold boot with BOOT (GPIO0) held, when the topology maps one.
+
+    Reuses the RP2 BOOTSEL machinery (#40): ``bootsel_channel`` is the solenoid
+    pressing the board's BOOT button, ``solenoid_channel`` its power. A stage can
+    override either; the power channel still goes through the hub-feed check
+    (a channel in ``ctx.hub_feed_channels`` powers a whole hub and is never
+    cycled), and the adapter refuses a feed as well. None when either is
+    missing or the power channel is a hub feed, so the caller reports "needs
+    manual BOOT+RESET".
+    """
+    boot_ch = stage.get("bootsel_channel", ctx.device.get("bootsel_channel"))
+    power_ch = stage.get("solenoid_channel", ctx.device.get("solenoid_channel"))
+    if boot_ch is None or power_ch is None:
+        return None
+    if int(power_ch) in ctx.hub_feed_channels:
+        ctx.log_line(
+            f"BOOT strap unavailable: solenoid ch {power_ch} feeds a whole hub on this host "
+            "and is never cycled"
+        )
+        return None
+    inverted = bool(stage.get("bootsel_inverted", ctx.device.get("bootsel_inverted") or False))
+
+    async def _strap() -> None:
+        hub = _solenoid(ctx)
+        try:
+            await hub.bootsel_entry(
+                power_channel=int(power_ch),
+                bootsel_channel=int(boot_ch),
+                inverted=inverted,
+                off_s=float(stage.get("off_s", 1.0)),
+                settle_s=float(stage.get("strap_settle_s", 1.5)),
+            )
+        except (SolenoidHubError, ValueError) as exc:
+            raise StageError(f"BOOT-strap cold boot failed: {exc}") from exc
+
+    return _strap
+
+
+async def _enter_bootloader_native_usb(stage: dict[str, Any], ctx: BenchContext) -> bool:
+    """1200-baud touch entry for a native-USB ESP32-S2/S3 (see esp_native_usb.py).
+
+    Reads the board's USB identity from the host's sysfs (no esptool session,
+    which on an S2 would itself drop download mode), touches a running app at
+    1200 baud and watches where it lands. Returns True when the board is in the
+    USB-OTG ROM (esptool-ready; ``ctx.flash_serial_port`` is updated to the
+    host-local tty). Returns False when esptool's own ladder should take over:
+    USB-Serial/JTAG (S3), or no ``hub_port_path`` to read. A blank / unpowered
+    board raises :class:`StageError` ("needs manual BOOT+RESET"), never a
+    host-wedge error.
+    """
+    from hil_controller.adapters.esp_native_usb import (
+        UNKNOWN,
+        USB_JTAG,
+        NativeUsbEntryError,
+        enter_rom_download,
+    )
+
+    if not ctx.usb_on_dut_host:
+        # An esp-usbip-bridge DUT: hub_port_path is the bridge's port, and this
+        # host's sysfs says nothing about it. Use the esptool ladder instead.
+        ctx.log_line(
+            "native-USB entry skipped: the DUT's USB is on another box (USB/IP); its "
+            "sysfs mode cannot be read here, using the esptool probe ladder"
+        )
+        return False
+    busid = ctx.device.get("hub_port_path")
+    flasher = ctx.make_flasher("esptool")
+
+    async def touch(port: str) -> None:
+        flasher.port = port
+        await flasher.bootloader_touch_1200(settle_s=0)
+
+    try:
+        mode, port = await enter_rom_download(
+            ctx.dut_transport,
+            port=ctx.flash_serial_port,
+            busid=str(busid) if busid else None,
+            touch=touch,
+            strap=_boot_strap(stage, ctx),
+            attempts=int(stage.get("touch_attempts", 4)),
+            touch_settle_s=float(stage.get("touch_settle_s", 8.0)),
+            on_line=ctx.log_line,
+        )
+    except NativeUsbEntryError as exc:
+        if ctx.native_usb_family == "esp32s3" and not stage.get("entry") == "native_usb_strict":
+            # An S3's ROM is on USB-Serial/JTAG, which esptool's own reset ladder
+            # (and hub recovery) can still reach: fall back rather than fail.
+            ctx.log_line(f"native-USB entry: {exc}; falling back to the esptool ladder")
+            return False
+        # A blank board is a DUT problem, not a host one: DutLostError flags only
+        # this device (no host reboot). The entry already waited ~15 s for it to
+        # enumerate, so a board that is merely mid-reboot is not caught here.
+        err = DutLostError if exc.blank else StageError
+        raise err(f"enter_bootloader ({ctx.native_usb_family or 'native USB'}): {exc}") from exc
+    if port and port != ctx.flash_serial_port:
+        ctx.log_line(f"native-USB entry: esptool port {ctx.flash_serial_port!r} -> {port!r}")
+        ctx.flash_serial_port = port
+    if mode.kind == UNKNOWN:
+        ctx.log_line(
+            "native-USB entry: no hub_port_path to read the USB mode from; using the "
+            "esptool probe ladder"
+            + (" (ROM-only probes on this ESP32-S2)" if ctx.native_usb_family == "esp32s2" else "")
+        )
+        return False
+    if mode.kind == USB_JTAG:
+        ctx.log_line("native-USB entry: USB-Serial/JTAG; esptool's probe confirms download mode")
+        return False
+    ctx.log_line("device is in ROM download mode (native USB, no esptool probe)")
+    return True
 
 
 def _bridge_power(ctx: BenchContext) -> BridgePortPower | None:
@@ -735,9 +871,15 @@ async def _recover_download_via_hub(
     # ~1.6s. boot_settle is reserved for the app-mode 1200-touch fallback.
     await _hub_power_cycle(ctx, bridge, off_s=off_s, settle_s=0.0, post_off_s=post_off)
     flasher = ctx.make_flasher("esptool")
+    if ctx.native_usb_family == "esp32s2":
+        # No default_reset on a USB-OTG ROM: a blank S2 drops off USB on it. Use
+        # the touch + sysfs mode entry (it fails clearly when nothing enumerates).
+        ctx.log_line("recovery: native-USB ESP32-S2, no --before default_reset; touch entry")
+        if await _enter_bootloader_native_usb(stage, ctx):
+            return
     # A freshly power-cycled erased/blank board boot-loops in normal mode — the
     # USB-Serial/JTAG reset catches it; fall back to the 1200-touch for an app.
-    if await flasher.force_download_via_reset(
+    elif await flasher.force_download_via_reset(
         attempts=int(stage.get("reset_attempts", 40)), on_line=ctx.log_line
     ):
         ctx.log_line("device is in ROM download mode (after hub recovery, via USB-JTAG reset)")
@@ -910,10 +1052,14 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     artifact = ctx.stage_artifact(stage)
     before, after = stage.get("before"), stage.get("after")
 
+    erase_all = bool(stage.get("erase_all", False))
+    if erase_all and which != "esptool":
+        raise StageError(f"flash: erase_all is an esptool option (flasher {which!r})")
+
     async def _do() -> Any:
         flasher = ctx.make_flasher(which)
         if isinstance(flasher, EsptoolFlasher):
-            return await flasher.flash(artifact, before=before, after=after)
+            return await flasher.flash(artifact, before=before, after=after, erase_all=erase_all)
         return await flasher.flash(artifact)
 
     # Two layers of resilience: _retry_step re-tries transient glitches for the
@@ -926,9 +1072,11 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     while True:
         ctx.log_line(
             f"flash {artifact.path} @ 0x{(artifact.offset or 0):X} via {which}"
+            + (" (--erase-all: erase + write + hash verify in one session)" if erase_all else "")
             + _reset_flags(stage)
         )
-        ctx.dut_disturbed = ctx.dut_disturbed or "flash write"
+        # --erase-all blanks the chip first: a board lost after it is an erase.
+        ctx.dut_disturbed = "erase" if erase_all else (ctx.dut_disturbed or "flash write")
         try:
             result = await _retry_step(ctx, stage, label="flash", do=_do)
             if result.bytes_written:
@@ -3914,7 +4062,10 @@ def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
     row, the model / build target): ``uf2-msc`` -> :data:`SAMD51_FLASH_STAGES`,
     ``bossac`` -> :data:`SAMD51_BOSSAC_FLASH_STAGES`, ``picotool`` / RP2040 /
     RP2350 / Pico -> :data:`RP2_FLASH_STAGES`, anything else ->
-    :data:`DEFAULT_FLASH_STAGES` (ESP32 esptool). Returns a fresh copy.
+    native-USB ESP32-S2 / ESP32-S3 (esptool or no flasher; chip from the
+    model / build target, see :func:`~hil_controller.adapters.esp_native_usb.native_usb_family`)
+    -> :func:`~hil_controller.adapters.esp_native_usb.native_usb_flash_stages`,
+    anything else -> :data:`DEFAULT_FLASH_STAGES` (ESP32 esptool). Returns a fresh copy.
     """
     device = device or {}
     flasher = str(device.get("flasher") or "").strip().lower()
@@ -3924,6 +4075,10 @@ def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
         chosen = SAMD51_BOSSAC_FLASH_STAGES
     elif _is_rp2(device):
         chosen = RP2_FLASH_STAGES
+    elif flasher in ("", "esptool") and native_usb_family(device):
+        # Native-USB ESP32-S2/S3: 1200-baud touch entry, no-reset steps, one
+        # watchdog reset at the end (an S2 flashes in a single esptool session).
+        return native_usb_flash_stages(str(native_usb_family(device)))
     else:
         chosen = DEFAULT_FLASH_STAGES
     return [dict(s) for s in chosen]
