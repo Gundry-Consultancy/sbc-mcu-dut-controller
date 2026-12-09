@@ -169,9 +169,15 @@ async def validate_bridge_presence(
     Without ``power_control: bridge-port``, or with ``active=False``, it is a
     single passive probe and the port is never switched. With bridge power and
     ``active=True`` (the on-demand model: idle DUTs are off) the check reads the
-    port's current power first: already on -> just poll for the device; off or
-    unknown -> switch it on, poll up to ``settle_s``, and switch it off again in
-    a ``finally``. The port always ends in the state it started in.
+    port's current power first:
+
+    - on -> just poll for the device, leave it on;
+    - off -> switch it on, poll up to ``settle_s``, switch it off again in a
+      ``finally`` (restoring the observed off state);
+    - unknown (``hubs()`` failed, port not listed, odd value) -> single passive
+      probe, no power calls. A port is only ever restored to a state that was
+      actually observed, so one whose prior state is unknown is never switched
+      (it might have been on, and switching it off would cut a running DUT).
     """
     from hil_controller.adapters.esp_usbip_bridge import (
         BridgePortPower,
@@ -186,9 +192,17 @@ async def validate_bridge_presence(
     power = BridgePortPower(bridge, str(busid), force=bool(force), poll_s=poll_s)
     if force is None or not active:
         return await power.present()
-    if await _bridge_port_powered(bridge, str(busid)) is True:
+    prior = await _bridge_port_powered(bridge, str(busid))
+    if prior is True:
         # Someone (a job, an operator) has it on: observe, leave it on.
         return await power.await_presence(True, timeout_s=settle_s)
+    if prior is None:
+        # Can't restore what we never observed: observe only, switch nothing.
+        log.warning(
+            "validate_bridge_presence: %s port state unknown; passive check, power not switched",
+            power.label,
+        )
+        return await power.present()
     try:
         await power.on()
     except EspBridgeError as exc:
@@ -210,7 +224,7 @@ async def probe_device_presence(
     device: dict,
     transport_for: Callable[[str], Any] | None,
     *,
-    active_power: bool = False,
+    active_power: bool = True,
 ) -> tuple[bool, str | None]:
     """The availability reconciler's presence probe: ``(present, reason)``.
 
@@ -218,13 +232,14 @@ async def probe_device_presence(
     error storm (bridge DUTs: the bridge reports the busid). Each "absent" answer
     carries a reason, which the reconciler stores as ``unavailable_reason``.
 
-    ``active_power`` (``HIL_AVAIL_ACTIVE_PROBE``, default **off**) decides whether
-    the probe may switch power. Off: solenoid channels and bridge ports are never
-    touched, so a DUT that is idle-off under on-demand power reads as absent and
-    the reason says the probe was passive. On: a solenoid device is validated
-    with :func:`validate_presence_active` (channel on -> check -> off) and a
-    bridge-port device with :func:`validate_bridge_presence` (prior port state
-    restored).
+    ``active_power`` (``HIL_AVAIL_ACTIVE_PROBE``, default **on**) decides whether
+    the probe may switch power. On: a solenoid device is validated with
+    :func:`validate_presence_active` (channel on -> check -> off) and a
+    bridge-port device with :func:`validate_bridge_presence` (an observed prior
+    port state is restored; an unknown one is never switched). Off (opt-out):
+    solenoid channels and bridge ports are never touched, so a DUT that is
+    idle-off under on-demand power reads as absent and the reason says the
+    probe was passive.
     """
     from hil_controller.hosts.esp_bridge import bridge_client_of
 

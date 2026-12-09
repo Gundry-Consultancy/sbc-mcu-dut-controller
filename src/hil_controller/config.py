@@ -74,12 +74,14 @@ class Settings(BaseSettings):
     # Let the availability reconciler SWITCH POWER while it validates a flagged
     # device: solenoid channel on -> check -> off (validate_presence_active) and
     # bridge hub port on -> check -> back to its prior state
-    # (validate_bridge_presence). OFF by default: the reconciler then only
-    # observes (passive by-path / bridge presence check) and records why the
-    # device looks absent; it never touches solenoids or bridge ports, so a
-    # device on on-demand power stays flagged until a job or an operator powers
-    # it. Override via HIL_AVAIL_ACTIVE_PROBE.
-    avail_active_probe: bool = False
+    # (validate_bridge_presence; a port whose state can't be read is only
+    # observed, never switched). ON by default, so idle-off on-demand DUTs can
+    # still self-heal. Opt out with HIL_AVAIL_ACTIVE_PROBE=false: the reconciler
+    # then only observes (passive by-path / bridge presence check) and records
+    # why the device looks absent; it never touches solenoids or bridge ports,
+    # so a device on on-demand power stays flagged until a job or an operator
+    # powers it.
+    avail_active_probe: bool = True
     # Expected DUT-host downtime advertised to CI callers when a wedge/auto-reboot
     # is triggered: the flagged devices get retry_after = now + this many seconds
     # (and the reason notes "back ~Ns"), so a `wait_for_target_available` CI helper

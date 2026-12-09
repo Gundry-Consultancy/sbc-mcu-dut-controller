@@ -77,17 +77,20 @@ the thin async wrapper that calls it on a timer.
    resolve on its host (the `/dev/serial/by-path` node exists)? This is the
    default `temporary→available` healer and matches how the bench already
    reasons about presence.
-   **Power is never switched by default.** A device on on-demand power (a
-   `solenoid_channel`, or `power_control: bridge-port`) is idle-off, so the
-   default passive probe reads it as absent and records
-   `... (passive probe; power not switched ...)` as the reason; it stays
-   flagged until a job or an operator powers it. Set
-   `HIL_AVAIL_ACTIVE_PROBE=true` to let the reconciler validate such devices
-   actively: solenoid channel on → await enumeration (≤25 s) → dmesg clean →
-   channel off; bridge port: if the port is already on, observe only and leave
-   it on, otherwise on → await the busid → off (the port ends in the state it
-   started in). Solenoid channels have no state readback, so an active probe
-   always ends with the channel off.
+   **By default the probe may switch power** (`HIL_AVAIL_ACTIVE_PROBE`,
+   default `true`), because a device on on-demand power (a `solenoid_channel`,
+   or `power_control: bridge-port`) is idle-off and could otherwise never pass.
+   Solenoid channel: on → await enumeration (≤25 s) → dmesg clean → off.
+   Solenoid channels have no state readback, so an active probe always ends
+   with the channel off. Bridge port: the probe reads the port's power first.
+   Already on → observe only and leave it on. Off → on → await the busid → off
+   (restored to the observed state). **Unknown** (the bridge's hub listing
+   failed or does not show the port) → passive check only, no power calls: a
+   port is only ever restored to a state that was actually observed.
+   **Opt out** with `HIL_AVAIL_ACTIVE_PROBE=false`: the probe is then passive,
+   never switches a solenoid or bridge port, reads an idle-off device as
+   absent and records `... (passive probe; power not switched ...)` as the
+   reason; the device stays flagged until a job or an operator powers it.
 2. **Recovery action (optional, opt-in per device)** — for a known-wedgeable
    native-USB DUT, a bounded recovery (solenoid power-cycle → re-probe) may be
    attempted on the *last* retry before giving up. Off by default; gated so the
@@ -160,7 +163,7 @@ skipped.
 | `HIL_AVAIL_RETRY_WINDOW_S` | `180` | window the tries are spread across |
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
 | `HIL_AVAIL_PROBE_RECOVERY` | `false` | allow a power-cycle recovery on the last retry |
-| `HIL_AVAIL_ACTIVE_PROBE` | `false` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); off = observe and record only |
+| `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
 | `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery run `all_off → reboot → all_on` |
 
 ## Status / scope

@@ -37,12 +37,13 @@ UPDATE devices SET retry_attempts = 0, retry_after = NULL
 WHERE status != 'available' AND unavailable_kind = 'temporary';
 ```
 
-Then watch `/v1/targets`. By default (`HIL_AVAIL_ACTIVE_PROBE` unset/false)
-the probe is **passive**: it never switches solenoids or bridge ports, so an
-idle-off on-demand DUT stays flagged with reason `... (passive probe; power not
-switched ...)` until a job or you power it. With `HIL_AVAIL_ACTIVE_PROBE=true`,
+Then watch `/v1/targets`. By default (`HIL_AVAIL_ACTIVE_PROBE` unset/true)
 active probes are serialized and power-cycle each channel (~30–60s per
-device), so a full bench takes minutes, not one tick.
+device), so a full bench takes minutes, not one tick. With
+`HIL_AVAIL_ACTIVE_PROBE=false` (opt-out) the probe is **passive**: it never
+switches solenoids or bridge ports, so an idle-off on-demand DUT stays flagged
+with reason `... (passive probe; power not switched ...)` until a job or you
+power it.
 
 ### What the presence probe needs (or it can never pass)
 
@@ -59,11 +60,13 @@ hardware but are data problems:
    Restore them directly (`status='available'`, clear the unavailable columns)
    once you've confirmed host SSH works.
 
-Only with `HIL_AVAIL_ACTIVE_PROBE=true` are devices with a `solenoid_channel`
-probed **actively** (power on → await enumeration ≤25s → dmesg clean → power
-off) and `power_control: bridge-port` devices switched on and back to their
-prior port state. Default: everything is checked passively (no power
-switched); channel-less MCUs are expected to be always-powered.
+By default (`HIL_AVAIL_ACTIVE_PROBE` unset/true) devices with a
+`solenoid_channel` are probed **actively** (power on → await enumeration ≤25s →
+dmesg clean → power off) and `power_control: bridge-port` devices are switched
+on and back to their observed prior port state (a port already on is only
+observed; a port whose state can't be read is never switched). With
+`HIL_AVAIL_ACTIVE_PROBE=false` everything is checked passively (no power
+switched). Channel-less MCUs are expected to be always-powered.
 
 ## Power, BOOTSEL, and hands-on channel control
 

@@ -1,11 +1,12 @@
-"""WO-1: the availability reconciler switches no power unless opted in.
+"""WO-1: availability-reconciler power switching is on by default, with an opt-out.
 
-``HIL_AVAIL_ACTIVE_PROBE`` (``Settings.avail_active_probe``) defaults to off.
-Off: a reconcile pass over a solenoid device and a ``power_control:
-bridge-port`` device issues zero power commands (no ``turn_on.sh`` /
-``turn_off.sh``, no ``POST /api/ports/...``) and records a passive reason.
-On: the old active validation runs, and a bridge port ends in the state it
-started in.
+``HIL_AVAIL_ACTIVE_PROBE`` (``Settings.avail_active_probe``) defaults to on.
+On (default): the active validation runs (solenoid on -> check -> off; a bridge
+port is restored to its observed prior state, and a port whose state can't be
+read is never switched). Off (opt-out): a reconcile pass over a solenoid device
+and a ``power_control: bridge-port`` device issues zero power commands (no
+``turn_on.sh`` / ``turn_off.sh``, no ``POST /api/ports/...``) and records a
+passive reason.
 """
 
 from __future__ import annotations
@@ -105,17 +106,19 @@ def _port_posts(bridge: FakeBridge) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def test_active_probe_defaults_off(monkeypatch) -> None:
+def test_active_probe_defaults_on_with_opt_out(monkeypatch) -> None:
     monkeypatch.delenv("HIL_AVAIL_ACTIVE_PROBE", raising=False)
-    assert Settings(_env_file=None).avail_active_probe is False
-    monkeypatch.setenv("HIL_AVAIL_ACTIVE_PROBE", "1")
     assert Settings(_env_file=None).avail_active_probe is True
+    monkeypatch.setenv("HIL_AVAIL_ACTIVE_PROBE", "false")
+    assert Settings(_env_file=None).avail_active_probe is False
+    monkeypatch.setenv("HIL_AVAIL_ACTIVE_PROBE", "0")
+    assert Settings(_env_file=None).avail_active_probe is False
 
 
-async def test_probe_default_never_switches_solenoid(no_sleep) -> None:
+async def test_probe_opted_out_never_switches_solenoid(no_sleep) -> None:
     ssh = RecordingTransport(powered=False)  # idle-off under on-demand power
     present, reason = await host_recovery.probe_device_presence(
-        _solenoid_device(), _registry(ssh, FakeBridge())
+        _solenoid_device(), _registry(ssh, FakeBridge()), active_power=False
     )
     assert present is False
     assert ssh.power_calls() == []
@@ -123,12 +126,12 @@ async def test_probe_default_never_switches_solenoid(no_sleep) -> None:
     assert "channel 4 left as found" in reason
 
 
-async def test_probe_default_never_switches_bridge_port(no_sleep) -> None:
+async def test_probe_opted_out_never_switches_bridge_port(no_sleep) -> None:
     fake = FakeBridge()
     fake._set_power("1-1.1", False)
     fake.calls.clear()
     present, reason = await host_recovery.probe_device_presence(
-        _bridge_device(), _registry(RecordingTransport(powered=False), fake)
+        _bridge_device(), _registry(RecordingTransport(powered=False), fake), active_power=False
     )
     assert present is False
     assert _port_posts(fake) == []
@@ -136,12 +139,13 @@ async def test_probe_default_never_switches_bridge_port(no_sleep) -> None:
     assert reason is not None and "passive probe; power not switched" in reason
 
 
-async def test_probe_default_still_heals_a_powered_device(no_sleep) -> None:
+async def test_probe_opted_out_still_heals_a_powered_device(no_sleep) -> None:
     ssh = RecordingTransport(powered=True)
     fake = FakeBridge()  # port on, device present
     tf = _registry(ssh, fake)
-    assert await host_recovery.probe_device_presence(_solenoid_device(), tf) == (True, None)
-    assert await host_recovery.probe_device_presence(_bridge_device(), tf) == (True, None)
+    passive = functools.partial(host_recovery.probe_device_presence, active_power=False)
+    assert await passive(_solenoid_device(), tf) == (True, None)
+    assert await passive(_bridge_device(), tf) == (True, None)
     assert ssh.power_calls() == [] and _port_posts(fake) == []
 
 
@@ -173,7 +177,7 @@ async def _seed(db_path: str) -> None:
         await db.commit()
 
 
-async def test_reconcile_pass_default_issues_zero_power_commands(tmp_path, no_sleep) -> None:
+async def test_reconcile_pass_opted_out_issues_zero_power_commands(tmp_path, no_sleep) -> None:
     db_path = str(tmp_path / "r.db")
     await _seed(db_path)
     ssh = RecordingTransport(powered=False)
@@ -181,7 +185,9 @@ async def test_reconcile_pass_default_issues_zero_power_commands(tmp_path, no_sl
     fake._set_power("1-1.1", False)
     fake.calls.clear()
     probe = functools.partial(
-        host_recovery.probe_device_presence, transport_for=_registry(ssh, fake)
+        host_recovery.probe_device_presence,
+        transport_for=_registry(ssh, fake),
+        active_power=False,
     )
     await reconcile_once(db_path, probe=probe, max_attempts=3, window_s=180)
     assert ssh.power_calls() == []
@@ -228,3 +234,69 @@ async def test_active_probe_leaves_bridge_port_that_was_on(no_sleep) -> None:
     assert present is True
     assert _port_posts(fake) == []
     assert fake.power["1-1.1"] is True
+
+
+async def test_reconcile_pass_default_heals_idle_off_devices(tmp_path, no_sleep) -> None:
+    """Default (active) keeps today's behaviour: idle-off DUTs are powered, proven, put back."""
+    db_path = str(tmp_path / "r.db")
+    await _seed(db_path)
+    ssh = RecordingTransport(powered=False)
+    fake = FakeBridge()
+    fake._set_power("1-1.1", False)
+    fake.calls.clear()
+    probe = functools.partial(
+        host_recovery.probe_device_presence, transport_for=_registry(ssh, fake)
+    )
+    await reconcile_once(db_path, probe=probe, max_attempts=3, window_s=180)
+    assert ssh.power_calls() == ["bash -lc ~/turn_on.sh 4", "bash -lc ~/turn_off.sh 4"]
+    assert _port_posts(fake) == ["/api/ports/1-1.1/on", "/api/ports/1-1.1/off"]
+    assert ssh.powered is False and fake.power["1-1.1"] is False
+    async with get_db(db_path) as db:
+        rows = {
+            r["id"]: r["status"]
+            for r in await (await db.execute("SELECT id, status FROM devices")).fetchall()
+        }
+    assert rows == {
+        "mcu-solenoid": availability.STATUS_AVAILABLE,
+        "mcu-bridge": availability.STATUS_AVAILABLE,
+    }
+
+
+async def test_active_probe_never_switches_bridge_port_of_unknown_state(
+    no_sleep, monkeypatch
+) -> None:
+    """hubs() fails -> prior port state unknown -> observe only, never switch it."""
+    from hil_controller.adapters.esp_usbip_bridge import EspBridgeError
+
+    fake = FakeBridge()  # port is really ON with the DUT running
+    client = fake.client()
+
+    async def _hubs_down() -> list:
+        raise EspBridgeError("hubs listing unavailable")
+
+    monkeypatch.setattr(client, "hubs", _hubs_down)
+    tf = {"bridge-s31": SimpleNamespace(bridge=client)}.__getitem__
+    present, _ = await host_recovery.probe_device_presence(_bridge_device(), tf, active_power=True)
+    assert present is True
+    assert _port_posts(fake) == []
+    assert fake.power["1-1.1"] is True  # not switched off
+
+    # Absent device, still unknown state: still no power calls.
+    fake.devices.pop("1-1.1")
+    present, reason = await host_recovery.probe_device_presence(
+        _bridge_device(), tf, active_power=True
+    )
+    assert present is False and reason is not None
+    assert _port_posts(fake) == []
+    assert fake.power["1-1.1"] is True
+
+
+async def test_active_probe_never_switches_bridge_port_missing_from_listing(no_sleep) -> None:
+    """The hub listing doesn't show the busid -> unknown state -> no power calls."""
+    fake = FakeBridge()
+    device = dict(_bridge_device(), hub_port_path="1-1.9")  # not a port the bridge lists
+    present, _ = await host_recovery.probe_device_presence(
+        device, _registry(RecordingTransport(powered=False), fake), active_power=True
+    )
+    assert present is False
+    assert _port_posts(fake) == []

@@ -100,8 +100,9 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
             # Presence probe: is the device actually back on its host? Lets the
             # reconciler auto-clear a temporary outage once the device
             # re-enumerates. Power switching during the probe (solenoid channel /
-            # bridge port) is opt-in via HIL_AVAIL_ACTIVE_PROBE, default off: the
-            # reconciler then only observes and records why a device is absent.
+            # bridge port) is on by default; HIL_AVAIL_ACTIVE_PROBE=false opts out,
+            # and the reconciler then only observes and records why a device is
+            # absent.
             active_probe = bool(settings.avail_active_probe)
             log.info(
                 "availability reconciler presence probe: %s",
