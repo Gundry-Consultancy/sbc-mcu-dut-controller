@@ -75,6 +75,8 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                     d["force_power_probe"] = True
                 if r.get("usb_json"):
                     d["usb"] = json.loads(r["usb_json"])
+                if r.get("power_hub_json"):
+                    d["power_hub"] = json.loads(r["power_hub_json"])
                 if r.get("capabilities_json"):
                     d["capabilities"] = _jlist(r["capabilities_json"])
                 if dp.get(r["id"]):

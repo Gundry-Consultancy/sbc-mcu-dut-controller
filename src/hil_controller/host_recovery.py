@@ -479,6 +479,126 @@ async def validate_bridge_presence(
 
 PASSIVE_NOTE = "passive probe; power not switched"
 
+
+async def validate_um_hub_presence(
+    transport: Any,
+    device: dict[str, Any],
+    node: str,
+    *,
+    active: bool = True,
+    forced: bool = False,
+    settle_s: float = 25.0,
+    poll_s: float = 1.0,
+    audit: Any = None,
+) -> tuple[bool, str | None]:
+    """Presence probe for a ``power_control: um-hub`` DUT (Smart USB Hub port).
+
+    The DUT's USB is on an SSH host (``test -e <by-path node>``); the hub only
+    switches and reads back its port. The hub's read-back (``enabled``,
+    ``occupied``, ``fault``, volts/mA) is used as evidence and quoted in the
+    reason, and it makes the restore exact:
+
+    1. Presence first (skipped when ``forced``): node present -> healthy unless
+       the dmesg tail shows errors for its busid; nothing is switched. A failed
+       check (SSH error) is reported, not read as absence; nothing is switched.
+    2. Absent: read the port once (``GET /api/ports/{n}``).
+       - unreadable -> nothing switched (an unknown state can't be restored);
+       - over-current ``fault`` -> reported, nothing switched;
+       - ``active`` off (``HIL_AVAIL_ACTIVE_PROBE=0``) -> passive, reported;
+       - port **on** -> the device is absent with power on: reported, left on;
+       - port off and nothing plugged in (``occupied`` false) -> reported,
+         nothing switched (the sense line works with power off);
+       - port **off**, occupied -> switch on, poll up to ``settle_s``, switch
+         it **off again** in a ``finally`` (restoring the observed state).
+    """
+    from hil_controller.adapters.um_smart_hub import (
+        UmHubError,
+        describe_port,
+        port_power_for_device,
+    )
+
+    host_id = device.get("hub_host_id") or device.get("host_id")
+    try:
+        hub = port_power_for_device(device, source="availability-probe", audit=audit)
+    except ValueError as exc:
+        return False, f"um-hub power config invalid ({exc}); power not switched"
+    assert hub is not None
+    if not forced:
+        state, detail = await _node_state(transport, node)
+        if state is None:
+            return False, (
+                f"presence pre-check failed on {host_id} ({detail}); {hub.label} not switched"
+            )
+        if state:
+            busid = device.get("hub_port_path")
+            errors = await dmesg_usb_error_count(
+                transport,
+                busid=str(busid) if busid and not str(busid).startswith("/") else None,
+            )
+            if errors:
+                return False, (
+                    f"{errors} recent USB errors in {host_id} dmesg ({node} "
+                    f"{PRESENT_BEFORE_POWER}; {hub.label} not switched)"
+                )
+            log.info(
+                "presence probe: %s %s on %s %s; %s not switched",
+                device.get("id"), node, host_id, PRESENT_BEFORE_POWER, hub.label,
+            )
+            return True, PRESENT_BEFORE_POWER
+    try:
+        entry = await hub.read()
+    except UmHubError as exc:
+        log.warning("presence probe: %s state unreadable: %s", hub.label, exc)
+        return False, (
+            f"{node} not present on {host_id}; {hub.label} state unreadable ({exc}); "
+            "power not switched"
+        )
+    desc = describe_port(entry)
+    if entry.get("fault"):
+        return False, (
+            f"{node} not present on {host_id}; {hub.label} reports an over-current fault "
+            f"({desc}); power not switched"
+        )
+    if not active:
+        return False, f"{node} not present on {host_id} ({hub.label}: {desc}; {PASSIVE_NOTE})"
+    if entry.get("enabled"):
+        if await _await_node(transport, node, settle_s=min(settle_s, 5.0), poll_s=poll_s):
+            return True, None
+        return False, (
+            f"{node} not present on {host_id} with {hub.label} powered ({desc}); "
+            "power left on"
+        )
+    if not entry.get("occupied"):
+        return False, (
+            f"{node} not present on {host_id}; nothing plugged into {hub.label} ({desc}); "
+            "power not switched"
+        )
+    try:
+        await hub.on()
+    except UmHubError as exc:
+        return False, f"{node} not present on {host_id}; {hub.label} power on failed: {exc}"
+    try:
+        if await _await_node(transport, node, settle_s=settle_s, poll_s=poll_s):
+            return True, None
+        return False, (
+            f"{node} not present on {host_id} after powering {hub.label} for {settle_s:.0f}s"
+        )
+    finally:
+        try:
+            await hub.off()  # restore the observed (off) state
+        except UmHubError as exc:  # best effort; leave-on is the only failure mode
+            log.warning("presence probe: %s restore off failed: %s", hub.label, exc)
+
+
+async def _await_node(transport: Any, node: str, *, settle_s: float, poll_s: float) -> bool:
+    deadline = asyncio.get_running_loop().time() + settle_s
+    while True:
+        if await _node_present(transport, node):
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(poll_s)
+
 #: Reason a probe reports when the device was already enumerated, so no power
 #: was switched (the presence-first rule). Logged by the reconciler on heal.
 PRESENT_BEFORE_POWER = "present before power probe"
@@ -523,6 +643,7 @@ async def probe_device_presence(
     force_power_probe: bool = False,
     shared_channel_with: Sequence[str] = (),
     hub_feed: bool = False,
+    power_audit: Any = None,
 ) -> tuple[bool, str | None]:
     """The availability reconciler's presence probe: ``(present, reason)``.
 
@@ -558,6 +679,9 @@ async def probe_device_presence(
        solenoid that was off before the probe is put back off: a device that
        only appears when powered is on on-demand power, and its idle state is
        off.
+       A ``power_control: um-hub`` device (Smart USB Hub port) goes to
+       :func:`validate_um_hub_presence`: the hub's read-back decides, an
+       observed-off port is restored to off, an unreadable one never switched.
     3. A solenoid channel that other device records share
        (``shared_channel_with``, see :func:`solenoid_channel_peers`) is never
        switched by the probe: switching it would power-cycle the other boards
@@ -571,6 +695,7 @@ async def probe_device_presence(
     override does anything when ``active_power`` is off.
     """
     from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, bridge_power_force
+    from hil_controller.adapters.um_smart_hub import uses_um_hub_power
     from hil_controller.hosts.esp_bridge import bridge_client_of
 
     if transport_for is None:
@@ -618,6 +743,12 @@ async def probe_device_presence(
         if not active_power and device.get("power_control"):
             reason += f" ({PASSIVE_NOTE})"
         return False, reason
+    if node is not None and uses_um_hub_power(device):
+        # Smart USB Hub port: presence first, then the hub's read-back decides
+        # (an observed-off port is restored to off; unknown is never switched).
+        return await validate_um_hub_presence(
+            transport, device, node, active=active_power, forced=forced, audit=power_audit
+        )
     if node is None:
         # An SBC has no USB node — the host being reachable IS the presence
         # signal. Anything else nodeless can't be probed.
@@ -740,7 +871,9 @@ def make_presence_probe(
     force_power_probe: bool = False,
 ) -> Callable[[dict[str, Any]], Awaitable[tuple[bool, str | None]]]:
     """Build the reconciler's probe: :func:`probe_device_presence` plus the
-    shared-solenoid-channel lookup in *db_path* (``main.py`` wires this in)."""
+    shared-solenoid-channel lookup in *db_path* (``main.py`` wires this in).
+    Smart USB Hub switches the probe makes are audited in *db_path*."""
+    from hil_controller.adapters.um_smart_hub import db_audit
 
     async def _probe(device: dict[str, Any]) -> tuple[bool, str | None]:
         peers: list[str] = []
@@ -759,6 +892,7 @@ def make_presence_probe(
             force_power_probe=force_power_probe,
             shared_channel_with=peers,
             hub_feed=feed,
+            power_audit=db_audit(db_path),
         )
 
     return _probe
@@ -1073,7 +1207,10 @@ PowerUpHook = Callable[..., Awaitable[Any]]
 #:       after_channels:
 #:         - {type: <registered name>, ...step config...}
 #:
-#: An unknown type is logged and reported as skipped; it never fails the pass.
+#: A step that raises is recorded as ``failed: ...`` and retried by the next
+#: pass; an unknown type is recorded as skipped. Either one on the LAST pass
+#: makes the power-up fail (:attr:`PowerUpResult.ok`): a configured step that
+#: never succeeded must not be reported as a good power-up.
 POWER_UP_HOOKS: dict[str, PowerUpHook] = {}
 
 
@@ -1104,8 +1241,19 @@ class PowerUpResult:
     nodes: dict[str, bool] = field(default_factory=dict)
 
     @property
+    def failed_hooks(self) -> list[str]:
+        """``after_channels`` steps whose last pass did not end ``ok``.
+
+        An earlier pass may fail (a smart hub still booting) as long as the last
+        one succeeds."""
+        last: dict[str, dict[str, Any]] = {}
+        for h in self.hooks:
+            last[str(h.get("type"))] = h
+        return [f"{t} ({h.get('status')})" for t, h in last.items() if h.get("status") != "ok"]
+
+    @property
     def ok(self) -> bool:
-        return self.came_back and not self.missing_hubs
+        return self.came_back and not self.missing_hubs and not self.failed_hooks
 
     def __bool__(self) -> bool:
         return self.ok
@@ -1124,9 +1272,13 @@ class PowerUpResult:
                 )
             else:
                 parts.append(f"hubs {', '.join(self.expected_hubs)} enumerated")
-        skipped = [h["type"] for h in self.hooks if h.get("status") != "ok"]
-        if skipped:
-            parts.append(f"after_channels step(s) not run: {', '.join(skipped)}")
+        failed = self.failed_hooks
+        if failed:
+            parts.append(f"after_channels step(s) FAILED: {', '.join(failed)}")
+        else:
+            retried = sorted({h["type"] for h in self.hooks if h.get("status") != "ok"})
+            if retried:
+                parts.append(f"after_channels step(s) ok after a retry: {', '.join(retried)}")
         if self.refused:
             parts.append(f"refused: {'; '.join(self.refused)}")
         return "; ".join(parts)
@@ -1154,7 +1306,9 @@ async def _run_after_channels(
     host_id: str | None,
     pass_no: int,
     report: list[dict[str, Any]] | None,
-) -> None:
+) -> bool:
+    """Run every step for pass *pass_no*; True when all of them ran ``ok``."""
+    all_ok = True
     for step in steps:
         stype = str((step or {}).get("type") or "")
         hook = POWER_UP_HOOKS.get(stype)
@@ -1165,6 +1319,7 @@ async def _run_after_channels(
                 pass_no, stype,
             )
             entry["status"] = "skipped: no handler registered"
+            all_ok = False
         else:
             try:
                 await hook(transport, dict(step), host_id=host_id, pass_no=pass_no)
@@ -1172,8 +1327,10 @@ async def _run_after_channels(
             except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
                 log.warning("power-up pass %d: after_channels %s failed: %s", pass_no, stype, exc)
                 entry["status"] = f"failed: {exc}"
+                all_ok = False
         if report is not None:
             report.append(entry)
+    return all_ok
 
 
 async def cascade_power_up(
@@ -1214,7 +1371,7 @@ async def cascade_power_up(
                 await transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(ch)}"])
             except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
                 log.warning("power-up pass %d: turn_on ch %s failed: %s", n, ch, exc)
-        await _run_after_channels(
+        hooks_ok = await _run_after_channels(
             transport, after_channels, host_id=host_id, pass_no=n, report=report
         )
         tree: frozenset[str] = frozenset()
@@ -1247,7 +1404,9 @@ async def cascade_power_up(
         snapshots.append(snap)
         log.warning("power-up pass %d: %d USB devices%s", n, len(snap),
                     "" if changed else " (unchanged)")
-        if n >= min_passes and not changed:
+        # A failed after_channels step (e.g. the smart hub still booting) gets
+        # another pass even when the tree is stable, up to max_passes.
+        if n >= min_passes and not changed and hooks_ok:
             break
     return snapshots
 

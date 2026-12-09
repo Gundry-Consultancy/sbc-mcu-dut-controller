@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime, timezone
 from typing import Annotated, Any
 
@@ -16,6 +17,9 @@ from hil_controller.auth.tokens import require_auth
 from hil_controller.db.connection import get_db
 
 router = APIRouter(prefix="/v1/devices", tags=["devices"])
+
+#: Accepted ``devices.power_control`` values (null = solenoid channel / esptool).
+POWER_CONTROL_VALUES = ("bridge-port", "bridge-port:force", "um-hub")
 Auth = Annotated[Principal, Depends(require_auth)]
 
 
@@ -48,12 +52,23 @@ class DeviceDetail(DeviceSummary):
     auxes: list[dict[str, Any]]
     #: Reconciler always runs the active power probe (no presence-first pre-check).
     force_power_probe: bool = False
+    # USB wiring + power, as PATCH sets them (so a PATCH/GET round-trips).
+    hub_host_id: str | None = None
+    hub_port_path: str | None = None
+    solenoid_channel: int | None = None
+    bootsel_channel: int | None = None
+    #: ``{"vid": "239a", "pid": "8143"}`` (the device form's USB VID/PID).
+    usb: dict[str, Any] | None = None
+    usb_serial: str | None = None
+    power_control: str | None = None
+    #: ``power_control: um-hub``: ``{"url": "http://<hub>", "port": 1..6}``.
+    power_hub: dict[str, Any] | None = None
+    unavailable_kind: str | None = None
+    unavailable_reason: str | None = None
     #: Board identity checked by esptool before any write (null = not recorded).
     mac: str | None = None
     chip: str | None = None
     build_target: str | None = None
-    usb_serial: str | None = None
-    hub_port_path: str | None = None
 
 
 @router.get("", response_model=list[DeviceSummary])
@@ -178,6 +193,26 @@ async def retry_device_availability(
     return result
 
 
+_HEX4 = re.compile(r"^(0x)?[0-9a-fA-F]{1,4}$")
+
+
+class UsbPair(BaseModel):
+    """The device's primary USB id, stored as ``usb_json`` (topology ``usb:``)."""
+
+    model_config = {"extra": "forbid"}
+
+    vid: str
+    pid: str
+
+    @field_validator("vid", "pid")
+    @classmethod
+    def _hex(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if not _HEX4.match(v):
+            raise ValueError("must be a 1-4 digit hex USB id, e.g. 239a")
+        return v.removeprefix("0x").zfill(4)
+
+
 class DevicePatch(BaseModel):
     """Partial device update; only the fields sent are changed (``null`` clears)."""
 
@@ -200,6 +235,13 @@ class DevicePatch(BaseModel):
     bootsel_channel: int | None = None
     usb_serial: str | None = None
     power_control: str | None = None
+    #: ``power_control: um-hub``: ``{"url": "http://<hub>", "port": 1..6}`` (the
+    #: Smart USB Hub API port, = USB port - 1). Port 0 (the hub's own ESP32-S3)
+    #: and a port that does not match ``hub_port_path`` are rejected.
+    power_hub: dict[str, Any] | None = None
+    #: Primary USB id ``{"vid", "pid"}`` (null clears). More ids per device:
+    #: ``POST /v1/devices/{id}/usb-ids``.
+    usb: UsbPair | None = None
     camera_id: str | None = None
     qr_identifier: str | None = None
     #: true = the availability reconciler skips its passive presence pre-check
@@ -237,8 +279,10 @@ class DevicePatch(BaseModel):
     @field_validator("power_control")
     @classmethod
     def _power_control(cls, v: str | None) -> str | None:
-        if v not in (None, "", "bridge-port", "bridge-port:force"):
-            raise ValueError("power_control must be bridge-port, bridge-port:force or null")
+        if v not in (None, "", *POWER_CONTROL_VALUES):
+            raise ValueError(
+                "power_control must be bridge-port, bridge-port:force, um-hub or null"
+            )
         return v or None
 
 
@@ -289,6 +333,51 @@ async def patch_device(
             raise HTTPException(status_code=422, detail=refused)
         if "capabilities" in changes:
             changes["capabilities_json"] = json.dumps(changes.pop("capabilities"))
+        if "usb" in changes:
+            usb = changes.pop("usb")
+            changes["usb_json"] = json.dumps(usb) if usb else None
+        if {"power_control", "power_hub", "hub_port_path", "hub_host_id", "host_id"} & set(
+            changes
+        ):
+            # Validate the MERGED row: PATCH is partial, the hub/port pair is not.
+            from hil_controller.adapters.um_smart_hub import (
+                POWER_CONTROL_UM_HUB,
+                device_power_hub,
+                host_power_context,
+                um_hub_port_claimant,
+                validate_device_power,
+            )
+
+            merged = {**dict(row), **changes}
+            if "power_hub" in changes:
+                hub_in = changes.pop("power_hub")
+            elif merged.get("power_control") == POWER_CONTROL_UM_HUB:
+                hub_in = device_power_hub(dict(row))
+            else:
+                hub_in = None  # leaving um-hub (or never on it) drops the hub config
+            hub_host = merged.get("hub_host_id") or merged.get("host_id")
+            protected, hub_paths = await host_power_context(db_path, hub_host)
+            try:
+                hub = validate_device_power(
+                    merged.get("power_control"),
+                    hub_in,
+                    hub_port_path=merged.get("hub_port_path"),
+                    protected_paths=protected,
+                    hub_paths=hub_paths,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            if hub:
+                other = await um_hub_port_claimant(
+                    db, hub["url"], hub["port"], exclude_id=device_id
+                )
+                if other:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"um-hub {hub['url']} port {hub['port']} is already the power "
+                        f"of device {other}",
+                    )
+            changes["power_hub_json"] = json.dumps(hub) if hub else None
         status_now = changes.get("status", row["status"])
         if status_now == "available":
             # Clearing an outage resets its bookkeeping (as the reconciler does).
@@ -361,12 +450,37 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         host=dict(host_row) if host_row else None,
         auxes=[dict(a) for a in aux_rows],
         force_power_probe=bool(dict(row).get("force_power_probe")),
+        **_wiring(dict(row)),
         mac=dict(row).get("mac"),
         chip=dict(row).get("chip"),
         build_target=dict(row).get("build_target"),
-        usb_serial=dict(row).get("usb_serial"),
-        hub_port_path=dict(row).get("hub_port_path"),
     )
+
+
+def _wiring(r: dict[str, Any]) -> dict[str, Any]:
+    """The PATCH-settable wiring/power columns of a device row, decoded."""
+
+    def _json(raw: Any) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    return {
+        "hub_host_id": r.get("hub_host_id"),
+        "hub_port_path": r.get("hub_port_path"),
+        "solenoid_channel": r.get("solenoid_channel"),
+        "bootsel_channel": r.get("bootsel_channel"),
+        "usb": _json(r.get("usb_json")),
+        "usb_serial": r.get("usb_serial"),
+        "power_control": r.get("power_control"),
+        "power_hub": _json(r.get("power_hub_json")),
+        "unavailable_kind": r.get("unavailable_kind"),
+        "unavailable_reason": r.get("unavailable_reason"),
+    }
 
 
 # ---------------------------------------------------------------------------

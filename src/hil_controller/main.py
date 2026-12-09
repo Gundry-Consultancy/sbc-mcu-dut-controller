@@ -32,6 +32,14 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
         await seed_topology(_db_path, _topology_file)
         await startup_sweep(_db_path)
 
+        # Host power-up cascade step for Smart USB Hub ports
+        # (power_up.after_channels: [{type: um-hub, url, usb_path}]). Every
+        # power-up runs in this process (reboot recovery, POST /v1/hosts/{id}/
+        # power-up, and the MCP power_up_host tool, which calls that endpoint).
+        from hil_controller.adapters.um_smart_hub import register_um_hub_power_up_hook
+
+        register_um_hub_power_up_hook(_db_path)
+
         event_bus = EventBus()
 
         host_registry = None
@@ -165,6 +173,7 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
     from hil_controller.api.hosts import router as hosts_router
     from hil_controller.api.jobs import router as jobs_router
     from hil_controller.api.leases import router as leases_router
+    from hil_controller.api.power import router as power_router
     from hil_controller.api.strands import router as strands_router
     from hil_controller.api.targets import router as targets_router
     from hil_controller.api.topology import router as topology_router
@@ -180,6 +189,7 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
     app.include_router(job_profiles_router)
     app.include_router(hosts_router)
     app.include_router(devices_router)
+    app.include_router(power_router)
     app.include_router(aux_router)
     app.include_router(cameras_router)
     app.include_router(topology_router)

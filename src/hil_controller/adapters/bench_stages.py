@@ -91,6 +91,13 @@ from hil_controller.adapters.msc_secrets import (
 )
 from hil_controller.adapters.serial_capture import SerialWriteError, write_serial_bytes
 from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter, SolenoidHubError
+from hil_controller.adapters.um_smart_hub import (
+    UmHubError,
+    UmHubPortPower,
+    db_audit,
+    port_power_for_device,
+    uses_um_hub_power,
+)
 from hil_controller.adapters.ws_checkin_identity import (
     CheckinExpectation,
     parse_boot_out,
@@ -842,11 +849,46 @@ def _feed_note(ctx: BenchContext) -> str:
 
 
 def _has_hub_power(ctx: BenchContext) -> bool:
-    """True when the DUT can be power-cycled (its own solenoid channel or a bridge port)."""
-    return _switchable_channel(ctx) is not None or bridge_power_force(ctx.device) is not None
+    """True when the DUT can be power-cycled (its own solenoid channel, a bridge
+    port or a Smart USB Hub port)."""
+    return (
+        _switchable_channel(ctx) is not None
+        or bridge_power_force(ctx.device) is not None
+        or uses_um_hub_power(ctx.device)
+    )
 
 
-def _power_label(ctx: BenchContext, bridge: BridgePortPower | None) -> str:
+#: A DUT's own switched port: an esp-usbip-bridge hub port or a Smart USB Hub port.
+PortPower = BridgePortPower | UmHubPortPower
+
+
+def _um_hub_power(ctx: BenchContext) -> UmHubPortPower | None:
+    """The DUT's Smart USB Hub port power, when ``power_control: um-hub``.
+
+    The config is re-validated here (API port 1..6, ``hub_port_path`` = USB
+    port n+1), so the hub's own ESP32-S3 controller port can never be reached.
+    Every switch is written to the job log and the controller audit log.
+    """
+    try:
+        return port_power_for_device(
+            ctx.device,
+            source=f"job-stage:{ctx.device.get('id') or ''}",
+            audit=db_audit(ctx.db_path),
+            on_line=ctx.log_line,
+        )
+    except ValueError as exc:
+        raise StageError(
+            f"power_control=um-hub on {ctx.device.get('id') or 'this device'}: {exc} "
+            "(infra error, not a test verdict)"
+        ) from exc
+
+
+def _port_power(ctx: BenchContext) -> PortPower | None:
+    """The DUT's switched port (Smart USB Hub or bridge), else None (solenoid/esptool)."""
+    return _um_hub_power(ctx) or _bridge_power(ctx)
+
+
+def _power_label(ctx: BenchContext, bridge: PortPower | None) -> str:
     if bridge is not None:
         return bridge.label
     return f"solenoid ch {ctx.device.get('solenoid_channel')}"
@@ -854,7 +896,7 @@ def _power_label(ctx: BenchContext, bridge: BridgePortPower | None) -> str:
 
 async def _hub_power_cycle(
     ctx: BenchContext,
-    bridge: BridgePortPower | None,
+    bridge: PortPower | None,
     *,
     off_s: float,
     settle_s: float,
@@ -881,11 +923,16 @@ async def _hub_power_cycle(
         return
     try:
         ctx.log_line(f"{bridge.label}: power off")
-        await bridge.off()
+        try:
+            await bridge.off()
+        except UmHubError:
+            if isinstance(bridge, UmHubPortPower):
+                await bridge.restore_on_after_failed_off()
+            raise
         await asyncio.sleep(off_s + post_off_s)
         ctx.log_line(f"{bridge.label}: power on")
         await bridge.on()
-    except EspBridgeError as exc:
+    except (EspBridgeError, UmHubError) as exc:
         raise StageError(f"hub power-cycle failed on {bridge.label}: {exc}") from exc
     if settle_s > 0:
         await asyncio.sleep(settle_s)
@@ -903,7 +950,7 @@ async def _recover_download_via_hub(
     otherwise the 1200-touch flips it. Raises :class:`StageError` if the DUT has
     no solenoid channel (or bridge hub port) to cycle.
     """
-    bridge = _bridge_power(ctx)
+    bridge = _port_power(ctx)
     channel = _switchable_channel(ctx)
     if channel is None and bridge is None:
         raise StageError(
@@ -1005,7 +1052,7 @@ async def _enter_bootloader_sam(stage: dict[str, Any], ctx: BenchContext) -> Non
     except FlasherError as exc:
         ctx.log_line(f"tier1 hammer did not reach {which} bootloader ({exc})")
 
-    bridge = _bridge_power(ctx)
+    bridge = _port_power(ctx)
     if not stage.get("power_cycle", True) or (channel is None and bridge is None):
         raise StageError(
             f"could not enter {which} bootloader via 1200-touch hammer "
@@ -1734,7 +1781,7 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
     channel = _switchable_channel(ctx)
     if channel is None and ctx.device.get("solenoid_channel") is not None:
         ctx.log_line("power_cycle: using the esptool reset" + _feed_note(ctx))
-    bridge = _bridge_power(ctx)
+    bridge = _port_power(ctx)
     force_esptool = str(stage.get("reset_via") or "").lower() in ("esptool", "soft_reset", "reset")
     ctx.dut_disturbed = ctx.dut_disturbed or "reset"
     if (channel is None and bridge is None) or force_esptool:
@@ -1770,6 +1817,9 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
                 await ctx.resume_serial()
         return
 
+    if isinstance(bridge, UmHubPortPower):
+        await _power_cycle_via_um_hub(stage, ctx, bridge)
+        return
     if bridge is not None:
         await _power_cycle_via_bridge(stage, ctx, bridge)
         return
@@ -1861,6 +1911,42 @@ async def _power_cycle_via_bridge(
             )
     if settle_s > 0:
         await asyncio.sleep(settle_s)
+
+
+async def _power_cycle_via_um_hub(
+    stage: dict[str, Any], ctx: BenchContext, hub: UmHubPortPower
+) -> None:
+    """``power_cycle`` through a Smart USB Hub port (``power_control: um-hub``).
+
+    Same detection-driven shape and defaults as the solenoid path (off 1 s,
+    disappear <=10 s, reappear <=30 s, settle 2 s): presence is the DUT's
+    by-path serial node on its USB host. Each switch is verified by the hub's
+    read-back (``enabled``), and power is always requested back on after a
+    successful off. ``await_enumeration: false`` gives the plain timed cycle.
+    """
+    off_s = float(stage.get("off_s", 1.0)) + float(stage.get("post_off_s", 0.0))
+    settle_s = float(stage.get("settle_s", 2.0))
+    port = ctx.log_serial_port or ctx.flash_serial_port
+    detect = bool(stage.get("await_enumeration", True)) and bool(port)
+
+    async def _present() -> bool:
+        return await _serial_node_present(ctx, port)
+
+    ctx.log_line(f"power-cycle {hub.label} (off {off_s}s, settle {settle_s}s)")
+    try:
+        ok = await hub.power_cycle(
+            off_s=off_s,
+            settle_s=settle_s,
+            present=_present if detect else None,
+            disappear_timeout_s=float(stage.get("disappear_timeout_s", 10.0)),
+            reappear_timeout_s=float(stage.get("reappear_timeout_s", 30.0)),
+        )
+    except UmHubError as exc:
+        raise StageError(
+            f"power-cycle failed on {hub.label}: {exc} (infra error, not a test verdict)"
+        ) from exc
+    if detect and not ok:
+        ctx.log_line(f"WARNING: power-cycle on {hub.label} was not confirmed by {port}")
 
 
 async def _stage_write_secrets_msc(stage: dict[str, Any], ctx: BenchContext) -> None:

@@ -384,6 +384,38 @@ def create_server(
         """Cancel this job and let the controller release its hardware lease."""
         return await client.request("POST", f"/v1/jobs/{_segment(job_id)}/cancel")
 
+    @server.tool(annotations=READ_ONLY)
+    async def device_power_status(device_id: str) -> Any:
+        """Read a DUT's power backend and state (Smart USB Hub port read-back,
+        bridge port power, or solenoid channel). Switches nothing."""
+        return await client.request("GET", f"/v1/devices/{_segment(device_id)}/power")
+
+    @server.tool(annotations=MUTATING)
+    async def device_power(
+        device_id: str,
+        action: Literal["on", "off", "cycle"],
+        off_s: float = 2.0,
+        force: bool = False,
+    ) -> Any:
+        """Switch ONE DUT's own power port on/off or power-cycle it (audited).
+
+        Refused while a job holds the device unless force=true. Never a bulk
+        switch; a Smart USB Hub's controller port is never reachable.
+        """
+        if not 0 <= off_s <= 30:
+            raise ValueError("off_s must be 0-30 seconds")
+        return await client.request(
+            "POST",
+            f"/v1/devices/{_segment(device_id)}/power",
+            json={"action": action, "off_s": off_s, "force": force},
+        )
+
+    @server.tool(annotations=READ_ONLY)
+    async def host_power_hubs(host_id: str) -> Any:
+        """Read-only status of the Smart USB Hubs powering a host's DUTs, incl.
+        each port's start-up power_mode (never written by the controller)."""
+        return await client.request("GET", f"/v1/hosts/{_segment(host_id)}/power-hubs")
+
     return server
 
 

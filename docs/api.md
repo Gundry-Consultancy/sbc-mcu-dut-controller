@@ -146,12 +146,15 @@ response is the updated detail. Edits live in the DB; a restart reseeds from
 
 | Field | Type | Meaning |
 |---|---|---|
+| `power_control` | string \| null | Power backend: `null` (solenoid channel, else esptool reset), `bridge-port`, `bridge-port:force`, or `um-hub`. Leaving `um-hub` drops `power_hub`. |
+| `power_hub` | object \| null | `power_control: um-hub` only: `{"url": "http://192.168.1.108", "port": 1..6}`, the Smart USB Hub's API port (= USB port - 1). Port 0 / USB port 1 is the hub's own ESP32-S3 and is rejected (422), and so is a `port` that does not match `hub_port_path` (which must end `.<port+1>`). Validated on the merged row, so a PATCH of `hub_port_path` alone is checked too. |
+| `usb` | object \| null | Primary USB id `{"vid": "303a", "pid": "1001"}` (hex, stored lower-case). Extra ids: `POST /v1/devices/{id}/usb-ids`. |
+| `usb_serial`, `hub_host_id`, `hub_port_path`, `solenoid_channel`, `bootsel_channel` | | USB wiring; `GET` returns all of them, plus `unavailable_kind` / `unavailable_reason`. |
 | `mac` | string | Factory MAC of the board on this port (`aa:bb:cc:dd:ee:ff`; `-`, `.` or no separators accepted and normalised; an 8-byte EUI-64 with `ff:fe` folds to its 6-byte base). ESP jobs check it before writing: see [Board identity check](#board-identity-check-esp-devices). `null` clears it. |
 | `chip` | string | esptool chip family (`esp32`, `esp32s2`, `esp32s3`, `esp32c6`, ...; `ESP32-S3` accepted). Checked with the MAC. |
 | `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). Unlike the global `HIL_AVAIL_FORCE_POWER_PROBE`, it also lets the probe switch a solenoid channel shared with other device records. `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
 
-`GET` also returns `mac`, `chip`, `build_target`, `usb_serial` and
-`hub_port_path`. `mac` and `chip` round-trip through `topology.yaml`
+`GET` also returns `mac`, `chip` and `build_target`. `mac` and `chip` round-trip through `topology.yaml`
 (seed, export, drift, save); like `usb_serial`, a value set in the DB survives a
 restart even when the YAML leaves it blank. Extra USB ids (bootloader/app
 VID:PID pairs) are added with `POST /v1/devices/{id}/usb-ids`, not `PATCH`.
@@ -187,6 +190,40 @@ connect. Response:
 
 `verdict` is `match`, `mismatch` (`detail`: `wrong board at <port>: expected
 <mac>, saw <mac>`), `unrecorded` or `unreadable`.
+
+### `GET|POST /v1/devices/{id}/power` · `GET /v1/hosts/{id}/power-hubs` — manual power
+
+One device's own port per call, whatever powers it (`um-hub`, `bridge-port`,
+or its solenoid channel). There is no bulk switch.
+
+- `GET /v1/devices/{id}/power` reads, never switches: `{kind, label,
+  readable, powered, port, hub}`. For `um-hub`, `port` is the hub's read-back
+  (`enabled`, `occupied`, `fault`, `volts`, `ma`, start-up `power_mode`) and
+  `hub` is `{fw, uptime_s, reset_reason, s3_usb_connected}`. A solenoid
+  channel has no read-back (`readable: false`).
+- `POST /v1/devices/{id}/power` `{"action": "on" | "off" | "cycle", "off_s":
+  2.0, "force": false}` switches and returns the read-back. The token must
+  allow the device's pool and carry `trusted-firmware` (as a firmware-bench
+  job does), else `403`; `force` also needs `admin` (or the static token).
+  `409` when a running job holds the device (send `force: true` to override),
+  the device has no power control, or its solenoid channel feeds a whole hub
+  (host `hub_feed_channels`: never switched); `422` for an invalid hub config;
+  `502` when the backend failed (for `um-hub`: HTTP error, timeout, a
+  read-back that disagrees, or an ON with the hub's `main5v` / `upstream5v`
+  absent; no state change is claimed). `powered` in the read-back needs the
+  port enabled **and** both hub rails present. Every call is audited
+  (`power.manual`, plus `power.um_hub.switch` per hub switch).
+- `GET /v1/hosts/{id}/power-hubs` is read-only: every Smart USB Hub the host's
+  `um-hub` devices use, with each port's state, owning device and
+  `power_mode`. The controller never writes `power_mode`.
+
+MCP tools: `device_power_status`, `device_power`, `host_power_hubs`. Web UI:
+the device's On / Off / Cycle buttons use the same path; the device form has
+*Power control* `um-hub` plus *Smart USB Hub URL* / *port* fields.
+
+Smart USB Hub API used (fw 2.3.0, [`docs/rest_api.md`](https://github.com/UnexpectedMaker/um_smart_usb_hub_6/blob/ad38d1a/docs/rest_api.md)):
+`GET /api/hub`, `GET /api/ports`, `GET /api/ports/{n}`, `POST /api/port?n=&on=`.
+Nothing else is reachable from the controller's client.
 
 ---
 

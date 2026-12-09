@@ -109,17 +109,22 @@ CREATE TABLE IF NOT EXISTS devices (
     build_target        TEXT,                    -- arduino-cli build-target name (e.g. "qtpy_esp32s3_n4r2")
     -- Power backend. NULL = legacy (solenoid_channel if set, else esptool reset);
     -- 'bridge-port' / 'bridge-port:force' = the esp-usbip-bridge hub port at
-    -- hub_port_path on hub_host_id (see adapters/esp_usbip_bridge.py).
+    -- hub_port_path on hub_host_id (see adapters/esp_usbip_bridge.py);
+    -- 'um-hub' = an Unexpected Maker Smart USB Hub port (power_hub_json).
     power_control       TEXT,
     -- 1 = the availability reconciler skips its passive presence pre-check and
     -- always runs the active power probe (a presence check that can lie), and
     -- may switch a solenoid channel shared with other devices. See
     -- docs/device-availability.md "Presence probe".
     force_power_probe   INTEGER NOT NULL DEFAULT 0,
+    -- power_control 'um-hub': {"url": "http://<hub>", "port": n} where n is the
+    -- Unexpected Maker Smart USB Hub API port 1..6 (= USB port n+1). See
+    -- adapters/um_smart_hub.py.
+    power_hub_json      TEXT,
     -- Board identity read by esptool before any erase/flash/secrets write (see
     -- adapters/board_identity.py): factory MAC "aa:bb:cc:dd:ee:ff" and the
-    -- esptool --chip family ("esp32s3"). NULL = not recorded (the job logs what
-    -- it saw and continues); a mismatch aborts the job before writing.
+    -- esptool --chip family ("esp32s3"). NULL = not recorded (identity check
+    -- off by default); a mismatch aborts the job before writing.
     mac                 TEXT,
     chip                TEXT
 );
