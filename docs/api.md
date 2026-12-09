@@ -351,7 +351,13 @@ on `{user}/ws-b2w` for `{deviceId, action: checkin|i2cScanResults|error, args}`.
 **v2 broker wire contract.** The injection stages talk to the DUT over the
 per-job protoMQ broker on two per-device topics: `<io_user>/ws-b2d/<uid>`
 (broker → device, a `ws.signal.BrokerToDevice`) and `<io_user>/ws-d2b/<uid>`
-(device → broker, a `ws.signal.DeviceToBroker`). `inject_protobuf` publishes via
+(device → broker, a `ws.signal.DeviceToBroker`). `<io_user>` is the username the
+DUT actually uses: the user a `verify_checkin` saw it check in under, else the
+`IO_USERNAME` written to its `secrets.json` for this job. With placeholder
+creds on the local broker (`IO_KEY` empty or `placeholder`, `IO_USERNAME` empty,
+`hil` or `placeholder`) that is a username derived from the job id, not `hil`. Stages pick it up themselves, so an explicit
+`io_username` on an inject is only needed to target some other user on purpose.
+`inject_protobuf` publishes via
 protoMQ's `POST /api/echo` (the payload is the encoded protobuf sent as a
 **latin1** string). The message *shape* — oneof members and field numbers — is
 defined by the current [`Wippersnapper_Protobuf`](https://github.com/adafruit/Wippersnapper_Protobuf)
