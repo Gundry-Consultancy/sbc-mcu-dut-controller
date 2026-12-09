@@ -769,3 +769,28 @@ async def test_live_topology_maker_hub_ports(tmp_path):
         hub = json.loads(r["power_hub_json"])
         assert r["hub_port_path"] == f"1-1.1.1.{hub['port'] + 1}"
     assert sorted(json.loads(r["power_hub_json"])["port"] for r in rows) == [1, 2, 3, 4, 5, 6]
+
+
+async def test_job_teardown_turns_back_on_a_port_found_on(hub, no_sleep):
+    """A mid-job cycle whose ON genuinely failed leaves the port off: teardown
+    restores the ON the job found, so an always-on DUT is not left dark."""
+    from hil_controller.adapters.bench_stages import BenchContext, StageError, _stage_power_cycle
+
+    ssh = LinkedHost(hub, 3)
+    a = _adapter(_device(), ssh)
+    await a._power_on_dut()  # found on, left on
+    real_switch = hub._switch
+
+    def _on_fails(n: int, on: bool) -> None:
+        if not on:
+            real_switch(n, on)  # OFF applies; ON is ignored (hub refuses it)
+
+    hub._switch = _on_fails  # type: ignore[method-assign]
+    ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
+                       device=_device())
+    with pytest.raises(StageError):
+        await _stage_power_cycle({"type": "power_cycle"}, ctx)
+    assert hub.enabled[3] is False
+    hub._switch = real_switch  # type: ignore[method-assign]
+    await a._power_off_dut()
+    assert hub.enabled[3] is True

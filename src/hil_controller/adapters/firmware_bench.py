@@ -157,9 +157,9 @@ class FirmwareBenchAdapter:
         self._hub_feeds: frozenset[int] = frozenset()
         self._peer_nodes: list[tuple[str, str | None]] = []
         self._protected_usb_paths: list[str] = []
-        # power_control: um-hub: True when this job found the DUT's hub port OFF
-        # and switched it on, so teardown restores exactly that observed state.
-        self._um_hub_restore_off = False
+        # power_control: um-hub: the DUT's hub port state observed at job start
+        # (True on / False off / None unknown); teardown restores exactly that.
+        self._um_hub_start_state: bool | None = None
 
         fw = self.params.get("firmware") or self.payload.get("firmware") or {}
         self._fw: dict = dict(fw)
@@ -558,6 +558,7 @@ class FirmwareBenchAdapter:
         OFF is switched off again. An unreadable hub switches nothing.
         """
         state = await hub.is_on()
+        self._um_hub_start_state = state
         if state is None:
             self._sink(
                 "bench", f"WARNING: {hub.label} state unreadable; power not switched"
@@ -571,7 +572,6 @@ class FirmwareBenchAdapter:
         except Exception as exc:  # noqa: BLE001 — same policy as the solenoid path
             self._sink("bench", f"WARNING: {hub.label} power on failed: {exc}")
             return
-        self._um_hub_restore_off = True
         node = self.device.get("serial_port") or ""
         if not node:
             await asyncio.sleep(3)
@@ -587,6 +587,34 @@ class FirmwareBenchAdapter:
                 pass
             await asyncio.sleep(1)
         self._sink("bench", f"WARNING: DUT did not enumerate at {node} ~30s after power-on")
+
+    async def _restore_um_hub(self) -> None:
+        """Teardown for a Smart USB Hub port: back to the state seen at job start.
+
+        Found OFF and now on -> off (this job powered it). Found ON and now off
+        (a mid-job cycle whose ON failed) -> on, so an always-on DUT is never
+        left dark. Unknown at start or now -> nothing switched. Best effort,
+        audited like every switch.
+        """
+        start, self._um_hub_start_state = self._um_hub_start_state, None
+        if start is None:
+            return
+        try:
+            hub = self._um_hub_power()
+            if hub is None:
+                return
+            now = await hub.is_on()
+            if now is None or now == start:
+                return
+            if start:
+                await hub.on()
+            else:
+                await hub.off()
+            self._sink(
+                "bench", f"on-demand power: restored {hub.label} to {'on' if start else 'off'}"
+            )
+        except Exception as exc:  # noqa: BLE001 — teardown best-effort
+            log.warning("um-hub power restore at teardown failed: %s", exc)
 
     async def _attach_usbip(self) -> None:
         """Attach the bridge DUT's busid to its USB/IP receiver and keep it attached.
@@ -759,21 +787,12 @@ class FirmwareBenchAdapter:
     async def _power_off_dut(self) -> None:
         """On-demand power: de-energise this DUT's channel at teardown so it's idle-off.
 
-        A Smart USB Hub port is restored to the state observed at job start: it
-        is switched off only if this job switched it on.
+        A Smart USB Hub port is restored to the state observed at job start
+        (see :meth:`_restore_um_hub`).
         """
-        if self._um_hub_restore_off:
-            self._um_hub_restore_off = False
-            try:
-                hub = self._um_hub_power()
-                if hub is not None:
-                    await hub.off()
-                    self._sink("bench", f"on-demand power: restored {hub.label} to off")
-            except Exception as exc:  # noqa: BLE001 — teardown best-effort
-                log.warning("um-hub power restore at teardown failed: %s", exc)
-            return
         if self._is_um_hub():
-            return  # found on at job start: leave it on
+            await self._restore_um_hub()
+            return
         try:
             bridge = self._bridge_power()
         except Exception as exc:  # noqa: BLE001 — teardown best-effort
