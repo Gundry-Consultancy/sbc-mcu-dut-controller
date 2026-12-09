@@ -386,6 +386,11 @@ devices:
     host_id: rpi-hil003
     kind: microcontroller
     model: "Metro ESP32-S2"            # confirmed ch2 (solenoid probe 2026-06-12)
+    # Native-USB ESP32-S2 (USB-OTG ROM): esptool flasher + this build target select
+    # the native-USB cycle (1200-baud touch entry read from sysfs, then ONE esptool
+    # session: write_flash --erase-all, --before no_reset, --after watchdog_reset).
+    flasher: esptool
+    build_target: metroesp32s2
     hub_port_path: "1-1.1.3"
     solenoid_channel: 2
     pool: public

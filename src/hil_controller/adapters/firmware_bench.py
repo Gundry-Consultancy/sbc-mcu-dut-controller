@@ -37,11 +37,13 @@ from hil_controller.adapters.bench_stages import (
     BenchContext,
     DutLostError,
     HostUsbWedgedError,
+    StageError,
     default_stages_for,
     run_stages,
     validate_stages,
     walk_stages,
 )
+from hil_controller.adapters.esp_native_usb import check_no_reset_after_erase, native_usb_family
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
 from hil_controller.adapters.protomq_launcher import ProtomqLauncher
@@ -326,6 +328,19 @@ class FirmwareBenchAdapter:
 
         stages = self._build_stages(log_port=log_port)
         validate_stages(stages)
+        family = native_usb_family(self.device, self.params.get("esptool_chip"))
+        try:
+            check_no_reset_after_erase(list(walk_stages(stages)), family)
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        if family:
+            where = (
+                f"over the USB/IP attachment from {self.usbip_server_addr} (the bridge has "
+                "no shell; re-enumeration can drop it, prefer bridge_rescue)"
+                if self.usbip_server_addr
+                else "host-local on the DUT's own host (by-path, or the sysfs tty)"
+            )
+            self._sink("bench", f"native-USB {family}: esptool runs {where}")
 
         ctx = BenchContext(
             dut_transport=self.dut_transport,
@@ -344,6 +359,10 @@ class FirmwareBenchAdapter:
             workspace_dir=self.params.get("workspace_dir", ""),
             pio_env=self.params.get("pio_env", ""),
             esptool_chip=self.params.get("esptool_chip", "auto"),
+            # Spell reset modes / commands the way the host's esptool expects
+            # (v5 hyphens, else underscores); "legacy" / "v5" pin it.
+            esptool_cli=str(self.params.get("esptool_cli", "auto")),
+            native_usb_family=family,
             esptool_baud=int(self.params.get("esptool_baud", 921600)),
             bossac_offset=_parse_offset(self.params.get("bossac_offset"), SAMD51_APP_OFFSET),
             sudo=bool(self.params.get("sudo", False)),

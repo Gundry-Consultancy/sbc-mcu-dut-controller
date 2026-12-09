@@ -1,0 +1,456 @@
+"""Native-USB ESP32-S2/S3 flashing: 1200-baud touch entry, no-reset steps, one
+final watchdog reset, host-local esptool, and the esptool v4/v5 spelling.
+
+Regression cover for the 2026-12-09 smoke: the Metro ESP32-S2 lost download mode
+between separate esptool sessions, and a ``default_reset`` after the erase left
+the blank chip off USB.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import yaml
+
+from hil_controller.adapters import esp_native_usb as enu
+from hil_controller.adapters.arduino_ws_exec import ArduinoWsExecAdapter
+from hil_controller.adapters.bench_stages import (
+    BenchContext,
+    HostUsbWedgedError,
+    StageError,
+    _recover_download_via_hub,
+    default_stages_for,
+    run_stages,
+)
+from hil_controller.adapters.flashers.base import Artifact
+from hil_controller.adapters.flashers.esptool import (
+    EsptoolFlasher,
+    esptool_cli_style,
+    spell_esptool_argv,
+)
+from hil_controller.hosts.base import ExecResult
+
+BUSID = "1-1.1.3"
+BY_PATH = "/dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.3:1.0"
+METRO = {
+    "id": "mcu-metro-lcd-16x2",
+    "model": "Metro ESP32-S2",
+    "flasher": "esptool",
+    "hub_port_path": BUSID,
+    "solenoid_channel": 2,
+    "serial_port": BY_PATH,
+}
+
+# USB identities as sysfs shows them
+APP = ("239a", "80df", ["02", "0a", "08"])  # WipperSnapper: CDC + MSC
+ROM_OTG = ("303a", "0002", ["02", "0a"])  # S2 ROM download over USB-OTG
+TINYUF2 = ("239a", "00df", ["08"])  # mass storage only
+JTAG = ("303a", "1001", ["02", "0a", "ff"])
+
+
+async def _instant(_s: float) -> None:
+    return None
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    import hil_controller.adapters.bench_stages as bs
+    import hil_controller.adapters.flashers.esptool as et
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _instant)
+    monkeypatch.setattr(et.asyncio, "sleep", _instant)
+
+
+def _r(exit_status: int = 0, stdout: str = "", stderr: str = "") -> MagicMock:
+    r = MagicMock(spec=ExecResult)
+    r.exit_status = exit_status
+    r.stdout = stdout
+    r.stderr = stderr
+    return r
+
+
+class BenchPi:
+    """The DUT's bench host: sysfs at BUSID changes as the board is touched."""
+
+    def __init__(
+        self,
+        state: tuple[str, str, list[str]] | None,
+        *,
+        after_touch: tuple[str, str, list[str]] | None = ROM_OTG,
+        by_path: bool = True,
+        esptool_version: str = "esptool v5.7.0\n5.7.0",
+    ) -> None:
+        self.state = state
+        self.after_touch = after_touch
+        self.by_path = by_path
+        self.esptool_version = esptool_version
+        self.calls: list[list[str]] = []
+        self.exec = AsyncMock(side_effect=self._exec)
+        self.copy_to = AsyncMock(return_value=None)
+        self.copy_from = AsyncMock(return_value=None)
+
+    async def _exec(self, argv: list[str], **_kw: Any) -> MagicMock:
+        self.calls.append(list(argv))
+        joined = " ".join(argv)
+        if argv[:1] == ["stty"]:
+            self.state = self.after_touch
+            return _r(0)
+        if "idVendor" in joined:
+            if self.state is None:
+                return _r(0, "absent\n")
+            vid, pid, classes = self.state
+            return _r(0, f"vid={vid} pid={pid}\n" + "".join(f"class={c}\n" for c in classes))
+        if "/tty/tty" in joined:
+            return _r(0, f"/sys/bus/usb/devices/{BUSID}:1.0/tty/ttyACM0\n" if self.state else "")
+        if argv[:2] == ["test", "-e"]:
+            return _r(0 if (self.by_path and self.state is not None) else 1)
+        if argv[1:4] == ["-m", "esptool", "version"]:
+            return _r(0, self.esptool_version)
+        if argv[1:3] == ["-m", "esptool"]:
+            return _r(0, "Chip type: ESP32-S2\nWrote 1000 bytes\nHash of data verified.\n")
+        return _r(0)
+
+    def esptool(self) -> list[list[str]]:
+        return [c for c in self.calls if c[1:3] == ["-m", "esptool"] and c[3:4] != ["version"]]
+
+
+def _ctx(pi: BenchPi, device: dict[str, Any], **kw: Any) -> BenchContext:
+    return BenchContext(
+        dut_transport=pi,
+        hub_transport=pi,
+        flash_serial_port=device.get("serial_port", ""),
+        device=device,
+        artifact=Artifact(path="/tmp/hil/j/firmware.bin", kind="combined_bin", offset=0),
+        native_usb_family=enu.native_usb_family(device),
+        **kw,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# family detection + default stages
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("device", "chip", "family"),
+    [
+        ({"model": "Metro ESP32-S2"}, None, "esp32s2"),
+        ({"build_target": "metroesp32s2"}, None, "esp32s2"),
+        ({"build_target": "qtpy_esp32s3"}, None, "esp32s3"),
+        ({"model": "Feather ESP32-S3 Reverse TFT"}, None, "esp32s3"),
+        ({"model": "anything"}, "esp32s2", "esp32s2"),
+        ({"model": "Feather HUZZAH32 ESP32"}, None, None),
+        ({"model": "Feather ESP32-S2", "usb": {"vid": "10c4", "pid": "ea60"}}, None, None),
+        ({"model": "Pico W"}, "auto", None),
+    ],
+)
+def test_native_usb_family(device, chip, family) -> None:
+    assert enu.native_usb_family(device, chip) == family
+
+
+def test_default_stages_s2_is_one_esptool_session_ending_in_watchdog_reset() -> None:
+    stages = default_stages_for(METRO)
+    assert [s["type"] for s in stages] == ["enter_bootloader", "flash", "power_cycle"]
+    flash = stages[1]
+    assert flash["erase_all"] is True
+    assert (flash["before"], flash["after"]) == ("no_reset", "watchdog_reset")
+    assert stages[0]["entry"] == "native_usb"
+
+
+def test_default_stages_s3_keeps_chain_with_watchdog_reset_last() -> None:
+    stages = default_stages_for({"model": "QT Py ESP32-S3", "flasher": "esptool"})
+    esptool = [s for s in stages if s["type"] in ("erase", "flash", "verify")]
+    assert [s["before"] for s in esptool] == ["no_reset"] * 3
+    assert [s["after"] for s in esptool] == ["no_reset", "no_reset", "watchdog_reset"]
+
+
+def test_default_stages_non_native_unchanged() -> None:
+    stages = default_stages_for({"model": "Feather HUZZAH32", "flasher": "esptool"})
+    assert stages[0] == {"type": "enter_bootloader"}
+    assert all("watchdog_reset" != s.get("after") for s in stages)
+
+
+def test_live_topology_metro_s2_uses_native_usb_cycle() -> None:
+    topo = yaml.safe_load(Path("run/topology.yaml").read_text(encoding="utf-8"))
+    metro = next(d for d in topo["devices"] if d["id"] == "mcu-metro-lcd-16x2")
+    assert metro["flasher"] == "esptool"
+    assert enu.native_usb_family(metro) == "esp32s2"
+    assert default_stages_for(metro)[1]["erase_all"] is True
+
+
+def test_reset_after_erase_is_refused_on_native_usb() -> None:
+    bad = [{"type": "erase", "before": "no_reset"}, {"type": "flash", "before": "default_reset"}]
+    with pytest.raises(ValueError, match="needs manual BOOT\\+RESET"):
+        enu.check_no_reset_after_erase(bad, "esp32s2")
+    with pytest.raises(ValueError, match="stage 1"):
+        enu.check_no_reset_after_erase(
+            [{"type": "flash", "erase_all": True}, {"type": "verify", "before": "usb_reset"}],
+            "esp32s3",
+        )
+    enu.check_no_reset_after_erase(bad, None)  # non-native: allowed
+    bad[1]["allow_reset_after_erase"] = True
+    enu.check_no_reset_after_erase(bad, "esp32s2")  # explicit opt-out
+    enu.check_no_reset_after_erase([{"type": "flash", "before": "default_reset"}], "esp32s2")
+
+
+# --------------------------------------------------------------------------- #
+# USB mode detection
+# --------------------------------------------------------------------------- #
+
+
+def test_classify_usb() -> None:
+    assert enu.classify_usb(*ROM_OTG) == enu.ROM
+    assert enu.classify_usb(*JTAG) == enu.USB_JTAG
+    assert enu.classify_usb(*TINYUF2) == enu.UF2
+    assert enu.classify_usb(*APP) == enu.APP
+    assert enu.classify_usb("", "", []) == enu.ABSENT
+
+
+async def test_usb_mode_reads_sysfs() -> None:
+    assert (await enu.usb_mode(BenchPi(APP), BUSID)).kind == enu.APP
+    mode = await enu.usb_mode(BenchPi(ROM_OTG), BUSID)
+    assert (mode.kind, mode.vid, mode.pid) == (enu.ROM, "303a", "0002")
+    assert (await enu.usb_mode(BenchPi(None), BUSID)).kind == enu.ABSENT
+    assert (await enu.usb_mode(BenchPi(APP), None)).kind == enu.UNKNOWN
+
+
+# --------------------------------------------------------------------------- #
+# entry: touch -> ROM / TinyUF2 / still app / blank
+# --------------------------------------------------------------------------- #
+
+
+async def _touch_into(pi: BenchPi):
+    async def touch(port: str) -> None:
+        await pi.exec(["stty", "-F", port, "1200"])
+
+    return touch
+
+
+async def test_entry_touch_lands_in_rom_and_resolves_tty_without_by_path() -> None:
+    pi = BenchPi(APP, after_touch=ROM_OTG, by_path=False)
+    mode, port = await enu.enter_rom_download(
+        pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi)
+    )
+    assert mode.kind == enu.ROM
+    assert port == "/dev/ttyACM0"  # by USB location: the by-path link is not there yet
+    assert pi.esptool() == []  # no esptool session during entry
+    # the touch, too, found the tty by USB location
+    assert [c for c in pi.calls if c[0] == "stty"] == [["stty", "-F", "/dev/ttyACM0", "1200"]]
+
+
+async def test_entry_already_in_rom_does_not_touch() -> None:
+    pi = BenchPi(ROM_OTG)
+    mode, port = await enu.enter_rom_download(
+        pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi)
+    )
+    assert (mode.kind, port) == (enu.ROM, BY_PATH)
+    assert not any(c[0] == "stty" for c in pi.calls)
+
+
+async def test_entry_landing_in_tinyuf2_without_strap_says_what_to_do() -> None:
+    pi = BenchPi(APP, after_touch=TINYUF2)
+    with pytest.raises(enu.NativeUsbEntryError, match="TinyUF2") as info:
+        await enu.enter_rom_download(pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi))
+    assert "uf2-msc" in str(info.value) and not info.value.blank
+
+
+async def test_entry_tinyuf2_with_boot_strap_cold_boots_into_rom() -> None:
+    pi = BenchPi(APP, after_touch=TINYUF2)
+    strapped: list[bool] = []
+
+    async def strap() -> None:
+        strapped.append(True)
+        pi.state = ROM_OTG
+
+    mode, _ = await enu.enter_rom_download(
+        pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi), strap=strap
+    )
+    assert strapped == [True] and mode.kind == enu.ROM
+
+
+async def test_blank_board_fails_with_manual_boot_reset() -> None:
+    pi = BenchPi(None)
+    with pytest.raises(enu.NativeUsbEntryError, match="needs manual BOOT\\+RESET") as info:
+        await enu.enter_rom_download(pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi))
+    assert info.value.blank
+    assert not any(c[0] == "stty" for c in pi.calls)  # a touch cannot work without an app
+
+
+async def test_app_that_ignores_the_touch_fails_after_attempts() -> None:
+    pi = BenchPi(APP, after_touch=APP)
+    with pytest.raises(enu.NativeUsbEntryError, match="still app"):
+        await enu.enter_rom_download(
+            pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi), attempts=2,
+            touch_settle_s=0,
+        )
+    assert sum(c[0] == "stty" for c in pi.calls) == 2
+
+
+# --------------------------------------------------------------------------- #
+# whole pipelines: the exact esptool command lines
+# --------------------------------------------------------------------------- #
+
+
+async def test_s2_default_pipeline_is_one_session_no_default_reset_v5_spelling() -> None:
+    pi = BenchPi(APP, after_touch=ROM_OTG)
+    ctx = _ctx(pi, METRO, esptool_cli="auto")
+    stages = [s for s in default_stages_for(METRO) if s["type"] != "power_cycle"]
+    await run_stages(stages, ctx)
+    esptool = pi.esptool()
+    assert len(esptool) == 1, esptool  # no probe, no separate erase / verify session
+    argv = esptool[0]
+    assert argv[argv.index("--before") + 1] == "no-reset"
+    assert argv[argv.index("--after") + 1] == "watchdog-reset"
+    assert argv[-4:] == ["write-flash", "--erase-all", "0x0", "/tmp/hil/j/firmware.bin"]
+    assert argv[argv.index("--port") + 1] == BY_PATH
+    assert not any("default" in a for c in pi.calls for a in c)
+
+
+async def test_s2_pipeline_legacy_spelling_on_esptool_v4() -> None:
+    pi = BenchPi(ROM_OTG, esptool_version="esptool.py v4.8.1\n4.8.1")
+    ctx = _ctx(pi, METRO, esptool_cli="auto")
+    await run_stages([s for s in default_stages_for(METRO) if s["type"] != "power_cycle"], ctx)
+    argv = pi.esptool()[0]
+    assert argv[argv.index("--before") + 1] == "no_reset"
+    assert argv[argv.index("--after") + 1] == "watchdog_reset"
+    assert "write_flash" in argv
+
+
+async def test_s3_pipeline_command_lines() -> None:
+    s3 = {"id": "qtpy", "model": "QT Py ESP32-S3", "flasher": "esptool", "hub_port_path": BUSID,
+          "serial_port": BY_PATH}
+    pi = BenchPi(JTAG)
+    ctx = _ctx(pi, s3, esptool_cli="legacy")
+    await run_stages([s for s in default_stages_for(s3) if s["type"] != "power_cycle"], ctx)
+    steps = [c for c in pi.esptool() if c[-1] != "flash_id"]  # drop the JTAG probe
+    flags = [(c[c.index("--before") + 1], c[c.index("--after") + 1]) for c in steps]
+    assert [c[-1] if c[-1] == "erase_flash" else c[-3] for c in steps] == [
+        "erase_flash", "write_flash", "verify_flash"
+    ]
+    assert flags == [
+        ("no_reset", "no_reset"),
+        ("no_reset", "no_reset"),
+        ("no_reset", "watchdog_reset"),  # the ONE watchdog reset is the last command
+    ]
+
+
+async def test_s2_blank_board_fails_clearly_and_is_not_a_host_wedge() -> None:
+    pi = BenchPi(None)
+    ctx = _ctx(pi, METRO)
+    with pytest.raises(StageError, match="needs manual BOOT\\+RESET") as info:
+        await run_stages([{"type": "enter_bootloader", "entry": "native_usb"}], ctx)
+    assert not isinstance(info.value, HostUsbWedgedError)
+    assert pi.esptool() == []
+    assert not any("solenoid" in " ".join(c) for c in pi.calls)
+
+
+async def test_s2_recovery_never_issues_default_reset() -> None:
+    pi = BenchPi(None)
+    ctx = _ctx(pi, METRO)
+    with pytest.raises(StageError, match="BOOT\\+RESET"):
+        await _recover_download_via_hub({}, ctx, reason="flash write wedged")
+    assert not any("default_reset" in c or "default-reset" in c for c in sum(pi.calls, []))
+
+
+async def test_s2_probe_ladder_is_rom_only_without_busid() -> None:
+    dev = {k: v for k, v in METRO.items() if k != "hub_port_path"}
+    pi = BenchPi(ROM_OTG)
+    ctx = _ctx(pi, dev)
+    await run_stages([{"type": "enter_bootloader"}], ctx)
+    probe = pi.esptool()[0]
+    assert "--no-stub" in probe and probe[-1] == "flash_id"
+
+
+# --------------------------------------------------------------------------- #
+# esptool spelling
+# --------------------------------------------------------------------------- #
+
+
+def test_esptool_cli_style() -> None:
+    assert esptool_cli_style("esptool v5.7.0\n5.7.0") == "v5"
+    assert esptool_cli_style("esptool.py v4.8.1") == "legacy"
+    assert esptool_cli_style("") == "legacy"
+    argv = ["python3", "-m", "esptool", "--before", "no_reset", "--after", "watchdog_reset",
+            "write_flash", "--erase-all", "0x0", "fw.bin"]
+    assert spell_esptool_argv(argv, "v5")[3:8] == [
+        "--before", "no-reset", "--after", "watchdog-reset", "write-flash"
+    ]
+    assert spell_esptool_argv(argv, "legacy") == argv
+
+
+async def test_auto_spelling_probes_the_version_once_per_job() -> None:
+    pi = BenchPi(ROM_OTG)
+    cache: dict[str, str] = {}
+    for _ in range(2):
+        f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="auto", cli_cache=cache)
+        await f.erase(before="no_reset", after="no_reset")
+    versions = [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
+    assert len(versions) == 1 and cache == {"style": "v5"}
+    assert all("erase-flash" in c for c in pi.esptool())
+
+
+# --------------------------------------------------------------------------- #
+# host-local flashing (arduino-ws jobs): esptool on the Pi, not over USB/IP
+# --------------------------------------------------------------------------- #
+
+
+def _arduino(
+    controller: Any, dut: Any, device: dict[str, Any], **plan: Any
+) -> ArduinoWsExecAdapter:
+    return ArduinoWsExecAdapter(
+        controller_transport=controller,
+        dut_transport=dut,
+        job_id="job-1",
+        source={"repo": "https://example.invalid/ws.git", "ref": "main", "setup": ["true"]},
+        params={},
+        exec_plan={"build_host": "controller", "pio_env": "metro_s2", **plan},
+        device=device,
+        server_addr="192.168.1.180",
+        work_dir=PurePosixPath("/tmp/hil/job-1"),
+    )
+
+
+def test_flash_mode_selection_native_usb_goes_host_local() -> None:
+    c, d = AsyncMock(), AsyncMock()
+    assert _arduino(c, d, METRO).effective_flash_mode() == "host-local"
+    assert _arduino(c, d, METRO, flash_mode="usbip").effective_flash_mode() == "host-local"
+    # fallback: explicit opt-in keeps USB/IP; non-native boards keep the plan's mode
+    assert (
+        _arduino(c, d, METRO, native_usb_usbip=True).effective_flash_mode() == "usbip"
+    )
+    huzzah = {"id": "mcu-huzzah32", "model": "Feather HUZZAH32", "hub_port_path": "1-1.3"}
+    assert _arduino(c, d, huzzah).effective_flash_mode() == "usbip"
+
+
+async def test_host_local_flash_runs_on_the_pi_with_s2_layout() -> None:
+    controller = AsyncMock()
+    controller.exec = AsyncMock(return_value=_r(0))
+    controller.copy_from = AsyncMock(return_value=None)
+    pi = BenchPi(APP, after_touch=ROM_OTG)
+    adapter = _arduino(controller, pi, METRO)
+    await adapter._flash()
+    # never attached over USB/IP, never flashed from the controller
+    assert not any("usbip" in " ".join(c.args[0]) for c in controller.exec.call_args_list)
+    assert not any("usbip" in " ".join(c) for c in pi.calls)
+    writes = pi.esptool()
+    assert len(writes) == 1
+    argv = writes[0]
+    assert argv[argv.index("--chip") + 1] == "esp32s2"
+    assert argv[argv.index("--before") + 1] == "no-reset"
+    assert argv[argv.index("--after") + 1] == "watchdog-reset"
+    tail = argv[argv.index("write-flash") + 1:]
+    assert tail[:2] == ["0x1000", "/tmp/hil/job-1-fw/bootloader.bin"]  # S2 bootloader offset
+    assert ["stty", "-F", BY_PATH, "1200"] in pi.calls
+
+
+async def test_host_local_flash_blank_board_reports_boot_reset() -> None:
+    controller = AsyncMock()
+    controller.copy_from = AsyncMock(return_value=None)
+    pi = BenchPi(None)
+    with pytest.raises(RuntimeError, match="needs manual BOOT\\+RESET"):
+        await _arduino(controller, pi, METRO)._flash()
+    assert pi.esptool() == []

@@ -57,6 +57,48 @@ ESPTOOL_AFTER_MODES = frozenset(
 )
 ESPTOOL_BEFORE_MODES = frozenset({"default_reset", "usb_reset", "no_reset", "no_reset_no_sync"})
 
+#: esptool v5 renamed every reset mode and command from underscores to hyphens
+#: (``no_reset`` -> ``no-reset``, ``write_flash`` -> ``write-flash``). v5 still
+#: accepts the old names with a deprecation warning; v4 only knows the old ones.
+#: The flasher keeps the underscore spelling internally and rewrites these
+#: tokens on the way out when the host runs v5 (see :class:`EsptoolFlasher` ``cli``).
+_V5_RENAMES: dict[str, str] = {
+    name: name.replace("_", "-")
+    for name in (
+        *ESPTOOL_AFTER_MODES,
+        *ESPTOOL_BEFORE_MODES,
+        "erase_flash",
+        "write_flash",
+        "verify_flash",
+        "read_flash",
+        "flash_id",
+        "chip_id",
+        "read_mac",
+        "erase_region",
+    )
+}
+_ESPTOOL_VERSION_RE = re.compile(r"\bv?(\d+)\.\d+(?:\.\d+)?")
+
+
+def esptool_cli_style(version_output: str) -> str:
+    """``"v5"`` for esptool >= 5 (hyphen spellings), else ``"legacy"``.
+
+    Parses ``python3 -m esptool version`` output (``esptool v5.7.0`` /
+    ``esptool.py v4.8.1``); anything unparseable is ``"legacy"``, which v4 and
+    v5 both accept.
+    """
+    m = _ESPTOOL_VERSION_RE.search(version_output or "")
+    if not m:
+        return "legacy"
+    return "v5" if int(m.group(1)) >= 5 else "legacy"
+
+
+def spell_esptool_argv(argv: list[str], style: str) -> list[str]:
+    """Rewrite reset modes / command names to the ``style`` the host's esptool wants."""
+    if style != "v5":
+        return list(argv)
+    return [_V5_RENAMES.get(a, a) for a in argv]
+
 
 def stty_1200_touch_argv(port: str) -> list[str]:
     """Build the argv for a 1200-baud bootloader touch on *port*.
@@ -223,6 +265,10 @@ class EsptoolFlasher(CliFlasher):
         connect_retries: int = 3,
         connect_backoff_s: float = 3.0,
         python: str = "python3",
+        cli: str = "legacy",
+        cli_cache: dict[str, str] | None = None,
+        no_stub: bool = False,
+        probe_no_stub: bool = False,
     ) -> None:
         super().__init__(transport=transport, port=port, sudo=sudo)
         self.chip = chip
@@ -233,6 +279,45 @@ class EsptoolFlasher(CliFlasher):
         # script: the latter is deprecated in esptool v5 (noisy warnings) and the
         # wrapper can truncate captured output; ``-m`` runs the module directly.
         self.python = python
+        #: Spelling of reset modes / commands: ``"legacy"`` (underscores; v4 and
+        #: v5 both accept them), ``"v5"`` (hyphens) or ``"auto"`` (ask the host's
+        #: esptool once via ``esptool version`` and use what it expects).
+        self.cli = cli
+        #: Shared across the flashers of one job so ``auto`` probes only once.
+        self._cli_cache = cli_cache if cli_cache is not None else {}
+        #: ``--no-stub``: talk to the ROM loader only. A session that ran the stub
+        #: and ends with ``--after no_reset`` exits the stub back to the ROM,
+        #: which on a USB-OTG ROM (ESP32-S2) re-enumerates and loses download mode.
+        self.no_stub = no_stub
+        #: ``--no-stub`` on the download-mode probes only (``is_in_download_mode``,
+        #: ``force_download_via_reset``): a ROM-only ``flash_id`` leaves a USB-OTG
+        #: ROM (ESP32-S2) in download mode, a stub session does not.
+        self.probe_no_stub = probe_no_stub
+
+    def _probe_argv(self, *, before: str, after: str) -> list[str]:
+        argv = self._base_argv(before=before, after=after)
+        if self.probe_no_stub and "--no-stub" not in argv:
+            argv.append("--no-stub")
+        return argv
+
+    async def _cli_style(self) -> str:
+        if self.cli in ("legacy", "v5"):
+            return self.cli
+        style = self._cli_cache.get("style")
+        if style is None:
+            try:
+                res = await super()._run([self.python, "-m", "esptool", "version"], check=False)
+                style = esptool_cli_style((res.stdout or "") + (res.stderr or ""))
+            except Exception:  # noqa: BLE001 — unknown version = the spelling both accept
+                style = "legacy"
+            self._cli_cache["style"] = style
+        return style
+
+    async def _run(self, argv: list[str], **kw: Any) -> Any:
+        """``CliFlasher._run`` with esptool argv spelled for the host's esptool."""
+        if argv[1:3] == ["-m", "esptool"] and argv[3:4] != ["version"]:
+            argv = spell_esptool_argv(argv, await self._cli_style())
+        return await super()._run(argv, **kw)
 
     async def _run_esptool(self, argv: list[str], **kw: Any) -> Any:
         """Run esptool, retrying transient connect/port glitches.
@@ -270,6 +355,8 @@ class EsptoolFlasher(CliFlasher):
             "--baud",
             str(self.baud),
         ]
+        if self.no_stub:
+            argv.append("--no-stub")
         if before is not None:
             if before not in ESPTOOL_BEFORE_MODES:
                 raise ValueError(
@@ -317,7 +404,7 @@ class EsptoolFlasher(CliFlasher):
         """
         try:
             result = await self._run(
-                self._base_argv(before="no_reset", after="no_reset") + ["flash_id"],
+                self._probe_argv(before="no_reset", after="no_reset") + ["flash_id"],
                 check=False,
                 timeout=timeout,
             )
@@ -426,7 +513,7 @@ class EsptoolFlasher(CliFlasher):
             result = None
             try:
                 result = await self._run(
-                    self._base_argv(before="default_reset", after="no_reset")
+                    self._probe_argv(before="default_reset", after="no_reset")
                     + ["--connect-attempts", "1", "flash_id"],
                     check=False,
                     timeout=timeout,
@@ -495,7 +582,12 @@ class EsptoolFlasher(CliFlasher):
         await self._run_esptool(self._base_argv(before=before, after=after) + ["erase_flash"])
 
     async def flash(
-        self, artifact: Artifact, *, before: str | None = None, after: str | None = None
+        self,
+        artifact: Artifact,
+        *,
+        before: str | None = None,
+        after: str | None = None,
+        erase_all: bool = False,
     ) -> FlashResult:
         """Write ``artifact.path`` to flash at ``artifact.offset`` (default 0x0).
 
@@ -507,12 +599,31 @@ class EsptoolFlasher(CliFlasher):
         chip in the bootloader for a subsequent ``verify()``.
         """
         offset = artifact.offset if artifact.offset is not None else 0x0
-        offset_hex = f"0x{offset:X}"
-        argv = self._base_argv(before=before, after=after) + [
-            "write_flash",
-            offset_hex,
-            artifact.path,
-        ]
+        return await self.write_segments(
+            [(offset, artifact.path)], before=before, after=after, erase_all=erase_all
+        )
+
+    async def write_segments(
+        self,
+        segments: list[tuple[int, str]],
+        *,
+        before: str | None = None,
+        after: str | None = None,
+        erase_all: bool = False,
+    ) -> FlashResult:
+        """One ``write_flash`` of every ``(offset, path)`` segment.
+
+        ``erase_all`` adds ``--erase-all`` (erase the whole chip first, in the
+        same esptool session). With ``before="no_reset"`` and
+        ``after="watchdog_reset"`` that is the whole native-USB flash in ONE
+        session: erase, write, esptool's own per-segment hash check ("Hash of
+        data verified."), then an RTC-watchdog reboot into the new firmware.
+        """
+        argv = self._base_argv(before=before, after=after) + ["write_flash"]
+        if erase_all:
+            argv.append("--erase-all")
+        for offset, path in segments:
+            argv += [f"0x{offset:X}", path]
         t0 = time.monotonic()
         result = await self._run_esptool(argv)
         elapsed = time.monotonic() - t0
