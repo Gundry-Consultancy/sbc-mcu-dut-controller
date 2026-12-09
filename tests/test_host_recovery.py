@@ -197,17 +197,18 @@ async def test_reboot_host_command_sequence(tmp_path, monkeypatch):
             return _R(0)
 
     tp = FakeTransport()
-    ok = await hr.reboot_host(tp, wait_back_s=4, poll_s=2)
+    ok = await hr.reboot_host(
+        tp, channel_nodes=[(2, "/dev/serial/by-path/s2")], wait_back_s=4, poll_s=2
+    )
     assert ok is True
     flat = [" ".join(c) for c in tp.calls]
-    assert any("all_off" in c for c in flat)
+    # No blind all_off / all_on any more: only the device's own channel is pressed.
+    assert not any("all_off" in c or "all_on" in c for c in flat)
     assert any(c == "sudo reboot" for c in flat)
     assert any(c == "true" for c in flat)  # waited for it back
-    assert any("all_on" in c for c in flat)
-    # ordering: all_off and reboot before all_on
-    assert flat.index(next(c for c in flat if "all_off" in c)) < flat.index(
-        next(c for c in flat if "all_on" in c)
-    )
+    # ordering: device channel off -> reboot -> bring-up turn_on
+    off = flat.index("bash -lc ~/turn_off.sh 2")
+    assert off < flat.index("sudo reboot") < flat.index("bash -lc ~/turn_on.sh 2")
 
 
 @pytest.mark.asyncio

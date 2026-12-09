@@ -56,8 +56,29 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
             from hil_controller.hosts.esp_bridge import bridge_client_of
 
             # Reboot fn for wedged-host recovery: build the host's transport from
-            # the registry and run the all_off → reboot → all_on sequence. Gated
-            # by HIL_AUTO_HOST_REBOOT inside recover_wedged_hosts.
+            # the registry and run reboot_host (device channels off -> reboot ->
+            # bring-up; hub-feed channels never touched). Gated by
+            # HIL_AUTO_HOST_REBOOT inside recover_wedged_hosts.
+            async def _always_on_nodes(host_id: str, feeds: frozenset[int]) -> list[str]:
+                """Nodes of the host's devices with no switchable channel of their own
+                (always powered, or behind a hub-feed channel): checked passively
+                after a cascade bring-up."""
+                from hil_controller.db.connection import get_db
+
+                async with get_db(_db_path) as db:
+                    cur = await db.execute(
+                        "SELECT solenoid_channel, serial_port FROM devices "
+                        "WHERE (host_id=? OR hub_host_id=?) AND serial_port IS NOT NULL "
+                        "AND serial_port != ''",
+                        (host_id, host_id),
+                    )
+                    rows = await cur.fetchall()
+                return sorted(
+                    r["serial_port"]
+                    for r in rows
+                    if r["solenoid_channel"] is None or int(r["solenoid_channel"]) in feeds
+                )
+
             async def _channel_nodes(host_id: str) -> list[tuple[int, str]]:
                 """(solenoid_channel, by-path node) for the host's devices, channel-sorted.
 
@@ -92,9 +113,19 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
                     # flagged for an operator (power-cycle the bridge itself).
                     log.warning("host %s is an esp-usbip-bridge: no automatic reboot", host_id)
                     return False
-                channel_nodes = await _channel_nodes(host_id)
+                # Only device-record channels are ever switched, never a channel
+                # that feeds a whole hub (host hub_feed_channels, e.g. rpi-hil003
+                # ch0); the host's power_up picks sequential vs cascade bring-up.
+                feeds, power_up = await host_recovery.host_power_layout(_db_path, host_id)
+                channel_nodes = [
+                    (ch, node) for ch, node in await _channel_nodes(host_id) if ch not in feeds
+                ]
                 return await host_recovery.reboot_host(
-                    transport, channel_nodes=channel_nodes or None
+                    transport,
+                    channel_nodes=channel_nodes,
+                    hub_feed_channels=sorted(feeds),
+                    power_up=power_up,
+                    device_nodes=await _always_on_nodes(host_id, feeds),
                 )
 
             # Presence probe: is the device actually back on its host? Lets the

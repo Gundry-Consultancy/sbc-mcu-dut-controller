@@ -304,6 +304,10 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         ("bridge_caps_at", "TEXT"),
         ("bridge_caps_checked_at", "TEXT"),
         ("bridge_caps_error", "TEXT"),
+        # USB power layout: hub-feed solenoid channels + post-reboot power-up
+        # mode (see host_recovery.py). Seeded from the topology.
+        ("hub_feed_channels_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("power_up_json", "TEXT"),
     ]:
         try:
             await db.execute(f"ALTER TABLE hosts ADD COLUMN {col} {defn}")

@@ -32,6 +32,8 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
         "capabilities": [],
         "api_url": None,
         "token_env": None,
+        "hub_feed_channels": [],
+        "power_up": None,
     },
     "devices": {
         "host_id": None,

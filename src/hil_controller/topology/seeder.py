@@ -40,6 +40,20 @@ def _addr(value: Any) -> int | None:
     return int(str(value).strip(), 0)
 
 
+def hub_feed_channels(host: dict[str, Any]) -> list[int]:
+    """The host's ``hub_feed_channels`` as sorted unique ints (``[]`` when unset).
+
+    A hub-feed channel powers a whole downstream hub (e.g. rpi-hil003 ch0 feeds
+    the CH334 hub at 1-1.1.1), so the controller must never switch it.
+    """
+    raw = host.get("hub_feed_channels")
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, (int, str)):
+        raw = [raw]
+    return sorted({int(str(ch).strip(), 0) for ch in raw})
+
+
 async def seed_topology(db_path: str, topology_file: str) -> None:
     if not topology_file:
         return
@@ -65,15 +79,18 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                 """
                 INSERT INTO hosts
                     (id, role, addr, transport, ssh_user, ssh_key_path,
-                     max_concurrent_jobs, capabilities_json, status, api_url, token_env)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     max_concurrent_jobs, capabilities_json, status, api_url, token_env,
+                     hub_feed_channels_json, power_up_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     role=excluded.role, addr=excluded.addr,
                     transport=excluded.transport, ssh_user=excluded.ssh_user,
                     ssh_key_path=excluded.ssh_key_path,
                     max_concurrent_jobs=excluded.max_concurrent_jobs,
                     capabilities_json=excluded.capabilities_json,
-                    api_url=excluded.api_url, token_env=excluded.token_env
+                    api_url=excluded.api_url, token_env=excluded.token_env,
+                    hub_feed_channels_json=excluded.hub_feed_channels_json,
+                    power_up_json=excluded.power_up_json
                 """,
                 (
                     h["id"],
@@ -88,6 +105,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     # esp-usbip-bridge hosts only (see hosts/esp_bridge.py).
                     h.get("api_url"),
                     h.get("token_env"),
+                    json.dumps(hub_feed_channels(h)),
+                    json.dumps(h["power_up"]) if h.get("power_up") else None,
                 ),
             )
 

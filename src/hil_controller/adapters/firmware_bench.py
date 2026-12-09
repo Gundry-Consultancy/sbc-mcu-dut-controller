@@ -35,6 +35,7 @@ from typing import Any, Optional
 
 from hil_controller.adapters.bench_stages import (
     BenchContext,
+    DutLostError,
     HostUsbWedgedError,
     default_stages_for,
     run_stages,
@@ -144,6 +145,11 @@ class FirmwareBenchAdapter:
         self.usbip_server_addr = usbip_server_addr
         self._usbip_keeper: Any | None = None
         self._usbip_tty: str = ""
+        # The DUT host's hub-feed solenoid channels (never switched) and the nodes
+        # of its always-on peer devices (wedge evidence). Loaded from the DB at the
+        # start of the run; empty when there is no DB (unit tests, headless).
+        self._hub_feeds: frozenset[int] = frozenset()
+        self._peer_nodes: list[str] = []
 
         fw = self.params.get("firmware") or self.payload.get("firmware") or {}
         self._fw: dict = dict(fw)
@@ -260,6 +266,7 @@ class FirmwareBenchAdapter:
         # On-demand power: energise ONLY this DUT's channel and wait for it to
         # enumerate. Idle DUTs (incl. a flaky/bad board) stay off the bus, so a
         # single misbehaving device can't storm dwc_otg and wedge the whole hub.
+        await self._load_host_power_context()
         await self._power_on_dut()
         # No explicit stages: the device's own flash cycle (esptool / UF2-MSC /
         # bossac / picotool), not the ESP32 one for everything (issue #19).
@@ -360,9 +367,17 @@ class FirmwareBenchAdapter:
             # (NOTABLE_LIVE_LINES allow-list). flash.log asset is always full.
             stream_log_level=str(self.params.get("log_level", "all")).lower(),
             local_firmware_path=self._fw_local_path,
+            hub_feed_channels=self._hub_feeds,
+            host_peer_nodes=list(self._peer_nodes),
+            usb_on_dut_host=not self.usbip_server_addr,
         )
         try:
             await run_stages(stages, ctx)
+        except DutLostError as exc:
+            # One board gone, host healthy (e.g. a native-USB S2 this job erased):
+            # flag only this device, never the host, so no auto-reboot follows.
+            await self._flag_device_lost(str(exc))
+            raise
         except HostUsbWedgedError as exc:
             # The DUT never appeared even after full recovery → the host's USB
             # stack (dwc_otg) is wedged, not just this board. Flag the whole host
@@ -408,6 +423,38 @@ class FirmwareBenchAdapter:
             )
         except Exception:  # noqa: BLE001 — flagging must never mask the original error
             log.warning("failed to flag host %s wedged", host_id, exc_info=True)
+
+    async def _load_host_power_context(self) -> None:
+        """Read the DUT host's hub-feed channels and always-on peer nodes (best effort)."""
+        host_id = self.device.get("hub_host_id") or self.device.get("host_id")
+        if self._db_path is None or not host_id:
+            return
+        try:
+            from hil_controller.host_recovery import always_on_peer_nodes, host_power_layout
+
+            self._hub_feeds, _power_up = await host_power_layout(self._db_path, str(host_id))
+            if not self.usbip_server_addr:
+                self._peer_nodes = await always_on_peer_nodes(
+                    self._db_path, str(host_id), exclude_id=str(self.device.get("id") or ""),
+                    hub_feeds=self._hub_feeds,
+                )
+        except Exception:  # noqa: BLE001 — context only; never fail the job on it
+            log.warning("could not load host power layout for %s", host_id, exc_info=True)
+
+    async def _flag_device_lost(self, detail: str) -> None:
+        """Mark only this DUT unavailable after a DutLostError (best effort)."""
+        dev_id = self.device.get("id")
+        if self._db_path is None or not dev_id:
+            return
+        try:
+            from hil_controller.host_recovery import mark_device_lost
+
+            reason = await mark_device_lost(self._db_path, str(dev_id), detail)
+            self._sink(
+                "bench", f"DUT LOST: flagged {dev_id} unavailable (host not flagged) — {reason}"
+            )
+        except Exception:  # noqa: BLE001 — flagging must never mask the original error
+            log.warning("failed to flag device %s lost", dev_id, exc_info=True)
 
     async def _flag_host_unreachable(self, detail: str) -> None:
         """Flag the DUT's host devices temporary after a network-unreachable stage error."""
@@ -537,6 +584,22 @@ class FirmwareBenchAdapter:
             log.warning("usbip keeper stop/detach timed out during teardown")
         self._usbip_keeper = None
 
+    def _own_channel(self) -> int | None:
+        """This DUT's solenoid channel for job power, or None. A channel that
+        feeds a whole hub (host ``hub_feed_channels``) is never switched by a
+        job: the DUT is treated as always-powered."""
+        channel = self.device.get("solenoid_channel")
+        if channel is None:
+            return None
+        if int(channel) in self._hub_feeds:
+            self._sink(
+                "bench",
+                f"on-demand power: solenoid ch {channel} feeds a whole hub on this host; "
+                "not switched (DUT treated as always-powered)",
+            )
+            return None
+        return int(channel)
+
     async def _power_on_dut(self) -> None:
         """On-demand power: energise this DUT's solenoid channel and wait for its
         by-path node to enumerate (handles the transient ``-32`` retry). No-op for a
@@ -561,7 +624,7 @@ class FirmwareBenchAdapter:
                     "bench", f"WARNING: DUT did not enumerate at {bridge.port} ~30s after power-on"
                 )
             return
-        channel = self.device.get("solenoid_channel")
+        channel = self._own_channel()
         if channel is None or self.hub_transport is None:
             return
         node = self.device.get("serial_port") or ""
@@ -602,7 +665,7 @@ class FirmwareBenchAdapter:
             except Exception as exc:  # noqa: BLE001 — teardown best-effort
                 log.warning("%s power off at teardown failed: %s", bridge.label, exc)
             return
-        channel = self.device.get("solenoid_channel")
+        channel = self._own_channel()
         if channel is None or self.hub_transport is None:
             return
         try:

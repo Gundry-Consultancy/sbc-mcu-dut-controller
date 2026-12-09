@@ -29,6 +29,20 @@ class HostSummary(BaseModel):
     device_count: int
     # Merged detected+override hardware, live load, and work-speed score.
     hardware: dict[str, Any] | None = None
+    # Solenoid channels feeding a whole hub (never switched by the controller)
+    # and the post-reboot power-up mode; see host_recovery.py.
+    hub_feed_channels: list[int] = []
+    power_up: dict[str, Any] | None = None
+
+
+def _power_fields(row: Any) -> dict[str, Any]:
+    keys = row.keys()
+    feeds = row["hub_feed_channels_json"] if "hub_feed_channels_json" in keys else None
+    power_up = row["power_up_json"] if "power_up_json" in keys else None
+    return {
+        "hub_feed_channels": json.loads(feeds or "[]"),
+        "power_up": json.loads(power_up) if power_up else None,
+    }
 
 
 class HostDetail(HostSummary):
@@ -63,6 +77,7 @@ async def list_hosts(request: Request, _auth: Auth) -> list[HostSummary]:
             capabilities=json.loads(r["capabilities_json"]),
             device_count=r["device_count"],
             hardware=host_hardware.host_hw_view(dict(r)),
+            **_power_fields(r),
         )
         for r in rows
     ]
@@ -102,6 +117,7 @@ async def get_host(request: Request, host_id: str, _auth: Auth) -> HostDetail:
         capabilities=json.loads(row["capabilities_json"]),
         device_count=len(device_rows),
         hardware=host_hardware.host_hw_view(dict(row)),
+        **_power_fields(row),
         ssh_user=row["ssh_user"],
         devices=[dict(d) for d in device_rows],
         recent_jobs=[dict(j) for j in job_rows],

@@ -191,9 +191,47 @@ DUT's bridge** on `/ui/tools`, or a bare job with `bridge_rescue` stages
   dwc_otg wedge). `HIL_AUTO_HOST_REBOOT` (default false) gates automatic
   reboots; when it's off, recovery is: fix/reboot the host, then un-freeze
   flags as above.
-- **USB wedge** (dmesg storms: `error -110`, `Timed out waiting for FSM`,
-  `device not accepting address`): the recovery sequence is all-channels-off →
-  reboot → gentle one-channel-at-a-time bring-up (avoids re-wedging dwc_otg).
+- **USB wedge vs one lost DUT.** A DUT that never comes back after full
+  recovery is only called a host wedge (`HostUsbWedgedError` → host
+  `reboot_required`) with **host-level evidence**: host-controller errors in
+  dmesg (dwc2 / dwc_otg / xhci: `HC died`, `Timed out waiting for FSM`,
+  `ChHltd ... error`), the DUT's parent hub missing from
+  `/sys/bus/usb/devices`, or an always-on peer (a device with no on-demand
+  channel of its own) missing too. Per-device lines (`error -71`, `unable to
+  enumerate`) do not count: a blank board produces those by itself. Without
+  evidence the job fails with `DutLostError`: only that device is flagged
+  unavailable (`DUT lost from USB ...`), the host is NOT flagged, and no
+  auto-reboot follows. The reason names what the job last did to the board
+  ("right after this job's erase"). The classic case is a native-USB
+  ESP32-S2 erased by the job: with no app its ROM does not enumerate until
+  BOOT (GPIO0) is held during RESET, so it needs manual BOOT+RESET.
+- **Hub-feed channels.** A solenoid channel can feed a whole downstream hub
+  (rpi-hil003 ch0 powers the 10-port Maker S3 CH334 hub at 1-1.1.1). List it on
+  the host: `hub_feed_channels: [0]` in the topology (round-trips through
+  seed / export / `POST /v1/topology/save`; shown on `GET /v1/hosts/{id}`). The
+  controller then never switches it: not before a reboot, not in the bring-up,
+  not in the presence probe (even with `force_power_probe`), not as job power,
+  not in a stage's power-cycle recovery (an `esptool` reset is used instead).
+  Devices behind it count as always-on peers for wedge evidence.
+- **Host reboot sequence** (`host_recovery.reboot_host`; automatic only with
+  `HIL_AUTO_HOST_REBOOT=true`): turn off each **device-record** channel (never
+  a hub feed; there is no blind `all_off` any more) → `sudo reboot` → wait →
+  bring-up per the host's `power_up`:
+  - `sequential` (default): one channel at a time, on → wait for its node →
+    dmesg check → off again (on-demand idle state; avoids re-wedging dwc_otg).
+  - `cascade`: for cascaded hubs whose downstream section only enumerates once
+    every upstream port is on (rpi-hil003: two Genesys hubs 1-1 + 1-1.1, then
+    the CH334 behind 1-1.1.1). Every port in `order` is turned on, in order,
+    then again: at least `min_passes` (2) full passes, repeating until
+    `ls /sys/bus/usb/devices` stops changing (cap `max_passes`, 4), then each
+    device node is checked passively. Ports are **left on**. Optional `uhubctl:
+    [{hub: 1-1.1.1, ports: [1..7]}]` adds per-port hub power once that hub has
+    enumerated (needs `uhubctl` on the host). Example:
+    `power_up: {mode: cascade, order: [4, 5, 6, 1, 2, 3]}`.
+- **Permanent flags survive a wedge.** Flagging a host's devices for a wedge or
+  an unreachable host skips rows already `unavailable_kind: permanent`, so the
+  post-reboot "clear wedge-flagged devices" never turns a human's flag back to
+  `available`.
 - The controller's SSH uses per-host keys from the topology's `ssh_key_path`
   (e.g. `/etc/hil/keys/rpi-hil-fleet`) with known_hosts **disabled** — "I can
   ssh from my shell" and "the service can" are independent facts; test with
