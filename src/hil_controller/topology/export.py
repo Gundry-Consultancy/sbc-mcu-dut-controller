@@ -46,6 +46,8 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                     h["hub_feed_channels"] = _jlist(r["hub_feed_channels_json"])
                 if r.get("power_up_json"):
                     h["power_up"] = json.loads(r["power_up_json"])
+                if _jlist(r.get("protected_usb_paths_json")):
+                    h["protected_usb_paths"] = _jlist(r["protected_usb_paths_json"])
                 hosts.append(h)
 
         dp: dict[str, list[str]] = {}

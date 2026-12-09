@@ -105,9 +105,8 @@ async def test_reboot_never_switches_hub_feed_channel_sequential(no_sleep) -> No
     presses = host.presses()
     assert not any("all_off" in c or "all_on" in c for c in presses)
     assert not any(c.endswith(".sh 0") for c in presses), presses
+    # nothing pressed before the reboot (pre_off is opt-in, default off)
     assert presses == [
-        "bash -lc ~/turn_off.sh 1",
-        "bash -lc ~/turn_off.sh 2",
         "bash -lc ~/turn_on.sh 1",
         "bash -lc ~/turn_off.sh 1",
         "bash -lc ~/turn_on.sh 2",
@@ -178,7 +177,7 @@ async def test_cascade_uhubctl_only_once_hub_enumerated(no_sleep) -> None:
         max_passes=4,
     )
     uh = [c for c in host.calls if "uhubctl" in c]
-    assert uh and all(c.startswith("sudo uhubctl -l 1-1.1.1 -p ") for c in uh)
+    assert uh and all(c.startswith("sudo -n uhubctl -l 1-1.1.1 -p ") for c in uh)
     assert all(c.endswith("-a on") for c in uh)
     # the first pass saw no 1-1.1.1, so no uhubctl before the hub enumerated
     first_ls = host.calls.index("ls -1 /sys/bus/usb/devices")
@@ -474,10 +473,34 @@ async def test_incident_replay_erased_s2_is_dut_lost_not_host_wedge(no_sleep) ->
 
 
 async def test_missing_always_on_peer_is_wedge_evidence(no_sleep) -> None:
+    """A peer gone TOGETHER with its parent hub (1-1.1.1 off the bus) is evidence."""
     revtft = "/dev/serial/by-path/revtft"
-    ctx, _ = _incident_ctx(present={"/sys/bus/usb/devices/1-1.1"}, peers=[revtft])
+    ctx, _ = _incident_ctx(
+        present={"/sys/bus/usb/devices/1-1.1"}, peers=[(revtft, "1-1.1.1")]
+    )
     ctx.dut_disturbed = "erase"
     with pytest.raises(HostUsbWedgedError, match="always-on peer"):
+        await _recover_download_via_hub({}, ctx, reason="flash write wedged")
+
+
+async def test_maker_hub_ports_dark_under_present_hub_is_not_a_wedge(no_sleep) -> None:
+    """The Maker hub controller reset: all six DUT ports dark, hub 1-1.1.1 still
+    enumerated. A Pi reboot would not bring them back: never a host wedge."""
+    peers = [(f"/dev/serial/by-path/maker{n}", "1-1.1.1") for n in range(2, 8)]
+    ctx, _ = _incident_ctx(
+        present={"/sys/bus/usb/devices/1-1.1", "/sys/bus/usb/devices/1-1.1.1"}, peers=peers
+    )
+    with pytest.raises(DutLostError, match="downstream hub ports off") as info:
+        await _recover_download_via_hub({}, ctx, reason="flash write wedged")
+    assert not isinstance(info.value, HostUsbWedgedError)
+    assert "0/6 always-on peer(s) missing" in str(info.value)
+
+
+async def test_peer_with_unknown_parent_is_never_wedge_evidence(no_sleep) -> None:
+    ctx, _ = _incident_ctx(
+        present={"/sys/bus/usb/devices/1-1.1"}, peers=["/dev/serial/by-path/revtft"]
+    )
+    with pytest.raises(DutLostError):
         await _recover_download_via_hub({}, ctx, reason="flash write wedged")
 
 
@@ -569,7 +592,7 @@ async def test_job_power_skips_hub_feed_channel(tmp_path) -> None:
     await adapter._load_host_power_context()
     assert adapter._hub_feeds == frozenset({0})
     # always-on peers: s2tft (no channel). metro is on-demand ch2, so not a peer.
-    assert adapter._peer_nodes == ["/dev/s2tft"]
+    assert adapter._peer_nodes == [("/dev/s2tft", None)]
     await adapter._power_on_dut()
     await adapter._power_off_dut()
     assert hub.exec.await_count == 0

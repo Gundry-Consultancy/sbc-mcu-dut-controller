@@ -20,11 +20,24 @@ Channel numbering matches ``device.solenoid_channel`` from topology YAML
 (0..7). All eight channels are operational per OQ9 stakeholder
 directive — the adapter does not gate writes on a per-channel "known
 good" flag.
+
+**Hub-feed guard.** A host's ``hub_feed_channels`` (topology; rpi-hil003 ch0
+powers a whole cascaded hub) are never cut. Pass them as
+``hub_feed_channels=`` and the adapter itself refuses ``port_off`` /
+``power_cycle`` / ``samd51_uf2`` / ``bootsel_entry`` on them
+(:class:`HubFeedChannelError`), and ``all_off`` presses OFF only on the other
+bank-A channels instead of the CLI's blanket ``all_off``. The guard lives here,
+not at the call sites, so every route (web buttons, stages, recovery, learn-usb)
+gets it. ``port_on`` stays allowed: an ON pulse never cuts power (a short press
+does not toggle the latch). :func:`solenoid_hub_for_host` builds the adapter
+with the host's feeds loaded from the DB.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -37,6 +50,14 @@ DEFAULT_CLI_PATH = "/opt/hil/solenoid_hub_cli.py"
 
 class SolenoidHubError(RuntimeError):
     """The hub CLI call failed."""
+
+
+class HubFeedChannelError(SolenoidHubError):
+    """Refused: the channel feeds a whole downstream hub (host ``hub_feed_channels``)."""
+
+
+#: Bank A: the power-latch channels ``all_off`` covers.
+POWER_CHANNELS = range(0, 8)
 
 
 def _channel_arg(channel: int) -> str:
@@ -60,11 +81,21 @@ class SolenoidHubAdapter:
         cli_path: str = DEFAULT_CLI_PATH,
         python: str = "python3",
         sudo: bool = False,
+        hub_feed_channels: Iterable[int] = (),
     ) -> None:
         self.transport = transport
         self.cli_path = cli_path
         self.python = python
         self._sudo = sudo
+        #: Channels that power a whole hub: never switched OFF by this adapter.
+        self.hub_feed_channels: frozenset[int] = frozenset(int(c) for c in hub_feed_channels)
+
+    def _refuse_feed(self, channel: int, what: str) -> None:
+        if int(channel) in self.hub_feed_channels:
+            raise HubFeedChannelError(
+                f"solenoid {what} refused: ch {channel} feeds a whole hub on this host "
+                "(hub_feed_channels); the controller never cuts it"
+            )
 
     # ------------------------------------------------------------------ #
     # Internal                                                            #
@@ -92,9 +123,23 @@ class SolenoidHubAdapter:
     # Public API — matches the UsbFingerprintAdapter `hub` contract       #
     # ------------------------------------------------------------------ #
 
-    async def all_off(self) -> None:
-        """Send the OFF sequence to every hub port."""
-        await self._call("all_off", what="all_off")
+    async def all_off(self) -> list[int]:
+        """Send the OFF sequence to every hub port except hub feeds.
+
+        With no hub feeds this is the CLI's ``all_off``. With feeds, it presses
+        OFF on each other bank-A channel in turn and leaves the feeds as found.
+        Returns the channels switched off.
+        """
+        if not self.hub_feed_channels:
+            await self._call("all_off", what="all_off")
+            return list(POWER_CHANNELS)
+        switched = [c for c in POWER_CHANNELS if c not in self.hub_feed_channels]
+        log.warning(
+            "solenoid all_off: skipping hub-feed channel(s) %s", sorted(self.hub_feed_channels)
+        )
+        for ch in switched:
+            await self.port_off(ch)
+        return switched
 
     async def port_on(self, channel: int) -> None:
         """Pulse the channel's button to bring the hub port up."""
@@ -120,6 +165,7 @@ class SolenoidHubAdapter:
         """
         import asyncio
 
+        self._refuse_feed(channel, "port_off")
         n = max(1, presses)
         for i in range(n):
             if i:
@@ -131,6 +177,7 @@ class SolenoidHubAdapter:
 
     async def samd51_uf2(self, channel: int) -> None:
         """SAMD51 double-tap: short ON, ~100 ms gap, ~300 ms OFF pulse."""
+        self._refuse_feed(channel, "samd51_uf2")
         await self._call(
             "samd51_uf2",
             _channel_arg(channel),
@@ -157,6 +204,7 @@ class SolenoidHubAdapter:
         Shared by the web BOOTSEL route and the ``enter_bootsel`` bench stage —
         this is the single place the hold/cycle/release choreography lives.
         """
+        self._refuse_feed(power_channel, "bootsel_entry power-cycle")
         hold = self.port_off if inverted else self.port_on
         release = self.port_on if inverted else self.port_off
         await hold(bootsel_channel)  # hold BOOTSEL
@@ -184,7 +232,40 @@ class SolenoidHubAdapter:
         """
         import asyncio
 
+        self._refuse_feed(channel, "power_cycle")
         await self.port_off(channel, hold_s=off_s, post_off_s=post_off_s)
         if settle_s > 0:
             await asyncio.sleep(settle_s)
         await self.port_on(channel)
+
+
+async def host_hub_feed_channels(db_path: str | None, host_id: str | None) -> frozenset[int]:
+    """The host's ``hub_feed_channels`` from the DB (empty when unknown).
+
+    Read here rather than through :mod:`hil_controller.host_recovery` so the
+    adapter module has no heavy imports. An old DB without the column, or an
+    unknown host, reads as "no feeds".
+    """
+    if not db_path or not host_id:
+        return frozenset()
+    from hil_controller.db.connection import get_db
+
+    try:
+        async with get_db(db_path) as db:
+            cur = await db.execute(
+                "SELECT hub_feed_channels_json FROM hosts WHERE id=?", (host_id,)
+            )
+            row = await cur.fetchone()
+    except Exception:  # noqa: BLE001 — an old DB without the column
+        return frozenset()
+    if row is None:
+        return frozenset()
+    return frozenset(int(c) for c in json.loads(row["hub_feed_channels_json"] or "[]"))
+
+
+async def solenoid_hub_for_host(
+    db_path: str | None, host_id: str | None, *, transport: Any, **kwargs: Any
+) -> SolenoidHubAdapter:
+    """A :class:`SolenoidHubAdapter` for *host_id* with its hub feeds loaded from the DB."""
+    feeds = await host_hub_feed_channels(db_path, host_id)
+    return SolenoidHubAdapter(transport=transport, hub_feed_channels=feeds, **kwargs)

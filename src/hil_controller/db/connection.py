@@ -308,6 +308,8 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         # mode (see host_recovery.py). Seeded from the topology.
         ("hub_feed_channels_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("power_up_json", "TEXT"),
+        # USB busids the controller never touches (usb_protection.py).
+        ("protected_usb_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
     ]:
         try:
             await db.execute(f"ALTER TABLE hosts ADD COLUMN {col} {defn}")

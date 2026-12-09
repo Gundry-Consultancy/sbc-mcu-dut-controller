@@ -197,37 +197,84 @@ DUT's bridge** on `/ui/tools`, or a bare job with `bridge_rescue` stages
   dmesg (dwc2 / dwc_otg / xhci: `HC died`, `Timed out waiting for FSM`,
   `ChHltd ... error`), the DUT's parent hub missing from
   `/sys/bus/usb/devices`, or an always-on peer (a device with no on-demand
-  channel of its own) missing too. Per-device lines (`error -71`, `unable to
-  enumerate`) do not count: a blank board produces those by itself. Without
-  evidence the job fails with `DutLostError`: only that device is flagged
-  unavailable (`DUT lost from USB ...`), the host is NOT flagged, and no
-  auto-reboot follows. The reason names what the job last did to the board
-  ("right after this job's erase"). The classic case is a native-USB
-  ESP32-S2 erased by the job: with no app its ROM does not enumerate until
-  BOOT (GPIO0) is held during RESET, so it needs manual BOOT+RESET.
+  channel of its own) missing **together with its own parent hub**. A peer
+  that is gone while its parent hub is still enumerated is that hub's ports
+  switched off (rpi-hil003: the Maker smart hub's controller reset and booted
+  with its six DUT ports off, hub 1-1.1.1 still on the bus). A Pi reboot does
+  not bring those back, so it is reported as "downstream hub ports off", never
+  as a wedge; a peer whose parent hub is unknown never counts either.
+  Per-device lines (`error -71`, `unable to enumerate`) do not count: a blank
+  board produces those by itself. Without evidence the job fails with
+  `DutLostError`: only that device is flagged unavailable (`DUT lost from USB
+  ...`), the host is NOT flagged, and no auto-reboot follows. The reason names
+  what the job last did to the board ("right after this job's erase"). The
+  classic case is a native-USB ESP32-S2 erased by the job: with no app its ROM
+  does not enumerate until BOOT (GPIO0) is held during RESET, so it needs
+  manual BOOT+RESET.
 - **Hub-feed channels.** A solenoid channel can feed a whole downstream hub
-  (rpi-hil003 ch0 powers the 10-port Maker S3 CH334 hub at 1-1.1.1). List it on
-  the host: `hub_feed_channels: [0]` in the topology (round-trips through
-  seed / export / `POST /v1/topology/save`; shown on `GET /v1/hosts/{id}`). The
-  controller then never switches it: not before a reboot, not in the bring-up,
-  not in the presence probe (even with `force_power_probe`), not as job power,
-  not in a stage's power-cycle recovery (an `esptool` reset is used instead).
-  Devices behind it count as always-on peers for wedge evidence.
-- **Host reboot sequence** (`host_recovery.reboot_host`; automatic only with
-  `HIL_AUTO_HOST_REBOOT=true`): turn off each **device-record** channel (never
-  a hub feed; there is no blind `all_off` any more) → `sudo reboot` → wait →
-  bring-up per the host's `power_up`:
-  - `sequential` (default): one channel at a time, on → wait for its node →
-    dmesg check → off again (on-demand idle state; avoids re-wedging dwc_otg).
+  (rpi-hil003 ch0 powers the Maker smart hub at 1-1.1.1). List it on the host:
+  `hub_feed_channels: [0]` in the topology (round-trips through seed / export /
+  `POST /v1/topology/save`; shown on `GET /v1/hosts/{id}`). The guard is in
+  `SolenoidHubAdapter` itself: `port_off`, `power_cycle`, `samd51_uf2` and
+  `bootsel_entry` on a feed raise `HubFeedChannelError`, and `all_off` presses
+  OFF only on the other bank-A channels. So the web "all off" button, the
+  per-channel and per-device off/cycle buttons, BOOTSEL, stages and recovery
+  can never cut it (an ON pulse is allowed: it does not toggle the latch). The
+  controller also never switches it before a reboot, in the bring-up, in the
+  presence probe (even with `force_power_probe`), or as job power; a stage's
+  power-cycle recovery uses an `esptool` reset instead. Devices behind it
+  count as always-on peers for wedge evidence.
+- **Protected USB paths.** `protected_usb_paths: ["1-1.1.1.1"]` on a host (in
+  topology; round-trips like `hub_feed_channels`) lists USB devices that are
+  infrastructure, never DUTs: rpi-hil003's `1-1.1.1.1` is the Maker hub's own
+  ESP32-S3 controller, and an esptool reset on it drops every Maker DUT port.
+  Matching is exact on the port chain (`1-1.1.1.1` never matches
+  `1-1.1.1.10`; a by-path node matches on its `usb-0:<chain>:` segment). The
+  seeder skips (and logs) a device record at such a path; `PATCH
+  /v1/devices/{id}` and the web device form refuse one (422 / form error); the
+  job gate refuses a job whose device addresses one; `run_stages` refuses any
+  stage whose `port` (or similar) points at one; the power-up never uhubctls
+  one; and it is never a wedge-evidence peer. Never esptool, open, reset or
+  uhubctl it by hand either.
+- **Host power-up** (`host_recovery.power_up_host`): the post-reboot routine,
+  also run on demand with `POST /v1/hosts/{id}/power-up` (MCP tool
+  `power_up_host`). **After a manual reboot of a bench host, call it**: it
+  powers USB up per the host's `power_up`, verifies the tree, and, if the host
+  was `reboot_required`, clears the wedge flag when the tree is whole. It is
+  refused (409) while jobs run on the host. Modes:
+  - `sequential` (default): one device channel at a time, on → wait for its
+    node → dmesg check → off again (on-demand idle state; avoids re-wedging
+    dwc_otg).
   - `cascade`: for cascaded hubs whose downstream section only enumerates once
     every upstream port is on (rpi-hil003: two Genesys hubs 1-1 + 1-1.1, then
-    the CH334 behind 1-1.1.1). Every port in `order` is turned on, in order,
-    then again: at least `min_passes` (2) full passes, repeating until
-    `ls /sys/bus/usb/devices` stops changing (cap `max_passes`, 4), then each
-    device node is checked passively. Ports are **left on**. Optional `uhubctl:
-    [{hub: 1-1.1.1, ports: [1..7]}]` adds per-port hub power once that hub has
-    enumerated (needs `uhubctl` on the host). Example:
-    `power_up: {mode: cascade, order: [4, 5, 6, 1, 2, 3]}`.
+    the Maker hub behind 1-1.1.1). Every port in `order` is turned on, in
+    order, then each `after_channels` step runs, then again: at least
+    `min_passes` (2) full passes, repeating until `ls /sys/bus/usb/devices`
+    stops changing (cap `max_passes`, 4), then each device node is checked
+    passively. Only ON actions; ports are **left on**. Optional `uhubctl:
+    [{hub: 1-1.1, ports: [1, 2, 3, 4]}]` adds hub port power once that hub has
+    enumerated (`sudo -n uhubctl`; uhubctl only detaches logically on the
+    Maker hub, so do not list 1-1.1.1 there).
+  - Hub-feed channels are never pressed: they are **verified** ON by their hub
+    enumerating. `expect_hubs` (plus the parent hubs of always-powered devices)
+    must all be in sysfs afterwards, or the result is `ok: false` with
+    `missing_hubs`.
+  - `after_channels: [{type: <name>, ...}]` runs registered handlers
+    (`host_recovery.register_power_up_hook`) after the channel presses of every
+    pass. This is where a smart-hub power backend (the Maker hub's web API,
+    `POST /api/port?n=N&on=1`) plugs in; an unregistered type is logged and
+    reported as skipped.
+  Example: `power_up: {mode: cascade, order: [4, 5, 6, 1, 2, 3], expect_hubs:
+  ["1-1", "1-1.1", "1-1.1.1"]}`.
+- **Host reboot sequence** (`host_recovery.reboot_host`; automatic only with
+  `HIL_AUTO_HOST_REBOOT=true`): `sudo reboot` → wait → host power-up (above).
+  Nothing is switched off before the reboot (the reboot re-enumerates USB
+  anyway); `power_up: {pre_off: true}` opts in to pressing OFF on each
+  device-record channel first (never a hub feed). If the host comes back but
+  an expected hub stays dark, the host is set `available` again (a second
+  reboot cannot light that hub, so it is not retried in a loop) and its
+  wedge-flagged devices stay unavailable with a reason naming the hub (`host
+  up, hub not enumerated: ...`).
 - **Permanent flags survive a wedge.** Flagging a host's devices for a wedge or
   an unreachable host skips rows already `unavailable_kind: permanent`, so the
   post-reboot "clear wedge-flagged devices" never turns a human's flag back to

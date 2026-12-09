@@ -228,7 +228,7 @@ skipped.
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
 | `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
-| `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery reboot the host (device channels off → reboot → sequential/cascade bring-up; hub-feed channels never touched) |
+| `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery reboot the host (reboot → sequential/cascade power-up with hub verification; hub-feed channels never pressed; no pre-reboot OFF unless `power_up.pre_off`) |
 
 ## Status / scope
 
@@ -243,19 +243,24 @@ skipped.
 - **Wedged-host auto-recovery (dwc_otg):** when `enter_bootloader` exhausts all
   recovery, the by-path serial node is still absent, *and* the host shows
   host-level evidence (`host_recovery.WedgeEvidence`: host-controller errors in
-  dmesg, the DUT's parent hub missing, or an always-on peer missing), it raises
+  dmesg, the DUT's parent hub missing, or an always-on peer missing together
+  with its own parent hub), it raises
   `HostUsbWedgedError`; firmware-bench flags the host's devices
   `unavailable/temporary` (rows already `permanent` are left alone) + the host
   `reboot_required` (and the registry refuses new jobs on them). Without that
   evidence it raises `DutLostError` instead and flags only the device (a blank
   native-USB ESP32-S2 erased by the job is the 2026-12-09 example). The
   reconciler then drains in-flight jobs and — gated by `HIL_AUTO_HOST_REBOOT` —
-  reboots the host (device-record channels off, never a host
-  `hub_feed_channels` entry → `sudo reboot` → wait → `power_up` bring-up:
-  sequential on/check/off per channel, or `cascade`: every port on in order,
-  ≥2 passes until the USB tree is stable, ports left on) and clears the
-  wedge-flagged devices. See `host_recovery.py` and the hil-bench-recovery
-  skill.
+  reboots the host (`sudo reboot` → wait → `power_up_host`: sequential
+  on/check/off per device channel, or `cascade`: every port on in order, ≥2
+  passes until the USB tree is stable, ports left on; a host
+  `hub_feed_channels` entry is never pressed, only verified by its hub
+  enumerating) and clears the wedge-flagged devices. Nothing is switched off
+  before the reboot unless `power_up.pre_off: true`. A host that comes back
+  with an expected hub dark is not rebooted again; its devices stay flagged
+  with the hub named. After a **manual** reboot, run `POST
+  /v1/hosts/{id}/power-up` (MCP `power_up_host`). See `host_recovery.py` and
+  the hil-bench-recovery skill.
 - **Next** (see [`HANDOFF.md`](HANDOFF.md) for the full plan):
   1. **Tolerate a host reboot between test runs** — a CI job runs 3 firmware-bench
      jobs in sequence; an auto-reboot mid-job must not hard-fail the rest.

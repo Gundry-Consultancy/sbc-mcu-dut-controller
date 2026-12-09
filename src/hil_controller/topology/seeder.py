@@ -11,6 +11,8 @@ from typing import Any
 import aiosqlite
 import yaml
 
+from hil_controller.usb_protection import device_protected_hit, normalise_protected
+
 log = logging.getLogger(__name__)
 _RUNTIME_PRESERVED_DEVICE_FIELDS = (
     "hub_host_id",
@@ -80,8 +82,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                 INSERT INTO hosts
                     (id, role, addr, transport, ssh_user, ssh_key_path,
                      max_concurrent_jobs, capabilities_json, status, api_url, token_env,
-                     hub_feed_channels_json, power_up_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     hub_feed_channels_json, power_up_json, protected_usb_paths_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     role=excluded.role, addr=excluded.addr,
                     transport=excluded.transport, ssh_user=excluded.ssh_user,
@@ -90,7 +92,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     capabilities_json=excluded.capabilities_json,
                     api_url=excluded.api_url, token_env=excluded.token_env,
                     hub_feed_channels_json=excluded.hub_feed_channels_json,
-                    power_up_json=excluded.power_up_json
+                    power_up_json=excluded.power_up_json,
+                    protected_usb_paths_json=excluded.protected_usb_paths_json
                 """,
                 (
                     h["id"],
@@ -107,6 +110,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     h.get("token_env"),
                     json.dumps(hub_feed_channels(h)),
                     json.dumps(h["power_up"]) if h.get("power_up") else None,
+                    json.dumps(normalise_protected(h.get("protected_usb_paths"))),
                 ),
             )
 
@@ -138,7 +142,24 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                 ),
             )
 
+        protected_by_host = {
+            h["id"]: normalise_protected(h.get("protected_usb_paths")) for h in hosts
+        }
+        refused: set[str] = set()
         for d in devices:
+            # A device record pointed at a host's protected USB path (e.g. the
+            # Maker hub's own controller, 1-1.1.1.1) is never seeded: a job on it
+            # would reset the hub. Logged and skipped, never a startup crash.
+            hit = None
+            for hid in (d.get("host_id"), d.get("hub_host_id")):
+                hit = hit or device_protected_hit(d, protected_by_host.get(hid, []))
+            if hit:
+                log.error(
+                    "topology: device %s NOT seeded: %s is a protected USB path of its host",
+                    d.get("id"), hit,
+                )
+                refused.add(str(d.get("id")))
+                continue
             existing = await _existing_device_row(db, d["id"])
             runtime_values = _merge_runtime_device_fields(existing, d)
             await db.execute(
@@ -271,6 +292,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
 
         # Seed device→peripheral associations from peripheral_ids on each device.
         for d in devices:
+            if str(d.get("id")) in refused:
+                continue
             for pid in d.get("peripheral_ids", []):
                 await db.execute(
                     """

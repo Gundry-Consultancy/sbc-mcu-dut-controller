@@ -151,6 +151,19 @@ def parent_hub_busid(busid: str | None) -> str | None:
     return f"usb{bus}" if sep and bus.isdigit() else None
 
 
+#: An always-on peer for wedge evidence: its serial node and the busid of the
+#: hub it hangs off (``None`` = unknown). A bare string is a node with no
+#: known parent.
+PeerSpec = tuple[str, str | None] | str
+
+
+def _peer(spec: PeerSpec) -> tuple[str, str | None]:
+    if isinstance(spec, str):
+        return spec, None
+    node, parent = spec
+    return str(node), (str(parent) if parent else None)
+
+
 @dataclass
 class WedgeEvidence:
     """What the host looks like when one DUT has vanished from USB.
@@ -159,14 +172,25 @@ class WedgeEvidence:
     a dead board) is NOT a host wedge. A wedged host USB stack takes more than
     one device with it, so the host is only flagged for a reboot when there is
     host-level evidence: host-controller errors in dmesg, the DUT's parent hub
-    gone, or another device that should be enumerated right now missing too.
+    gone, or an always-on peer missing TOGETHER WITH its own parent hub.
+
+    A peer that is gone while its parent hub is still enumerated is a hub whose
+    downstream ports went dark (rpi-hil003: the Maker hub's controller reset and
+    booted with its six DUT ports off, while hub 1-1.1.1 stayed on the bus). A
+    Pi reboot does not bring those ports back, so it is reported
+    (``peers_ports_off``) but is never wedge evidence. A peer whose parent hub
+    is unknown never counts either.
     """
 
     host_errors: list[str] = field(default_factory=list)
     parent_hub: str | None = None
     parent_present: bool | None = None
     peers_checked: list[str] = field(default_factory=list)
+    #: Peers gone together with their parent hub: wedge evidence.
     peers_missing: list[str] = field(default_factory=list)
+    #: Peers gone while their parent hub is present (or unknown): hub ports off,
+    #: not a host wedge.
+    peers_ports_off: list[str] = field(default_factory=list)
 
     @property
     def wedged(self) -> bool:
@@ -187,6 +211,11 @@ class WedgeEvidence:
                 f"{len(self.peers_missing)}/{len(self.peers_checked)} always-on peer(s) missing"
                 + (f" ({', '.join(self.peers_missing)})" if self.peers_missing else "")
             )
+        if self.peers_ports_off:
+            parts.append(
+                f"{len(self.peers_ports_off)} always-on peer(s) gone under a present hub: "
+                f"downstream hub ports off, not a host wedge ({', '.join(self.peers_ports_off)})"
+            )
         return "; ".join(parts)
 
 
@@ -194,29 +223,33 @@ async def gather_wedge_evidence(
     transport: Any,
     *,
     busid: str | None,
-    peer_nodes: Sequence[str] = (),
+    peer_nodes: Sequence[PeerSpec] = (),
     peer_checks: int = 3,
     peer_recheck_s: float = 5.0,
 ) -> WedgeEvidence:
     """Collect :class:`WedgeEvidence` for a DUT at *busid* on the host behind
-    *transport*. ``peer_nodes`` are nodes of OTHER devices on the same host that
-    should be enumerated right now (no on-demand channel of their own, e.g.
-    boards behind an always-on hub). Idle on-demand DUTs are off by design, so
+    *transport*. ``peer_nodes`` are OTHER devices on the same host that should
+    be enumerated right now (no on-demand channel of their own, e.g. boards
+    behind an always-on hub), as ``(serial_node, parent_hub_busid)`` pairs
+    (see :func:`always_on_peers`). Idle on-demand DUTs are off by design, so
     they must not be passed: their absence says nothing about the host.
 
     A peer only counts as missing when it is absent on every one of
-    ``peer_checks`` looks, ``peer_recheck_s`` apart (default 3 over ~10 s). A
-    running board can leave USB for a few seconds on its own (WipperSnapper
-    reboots every 40-90 s while its broker is gone), and one unlucky look must
-    not get a healthy host flagged.
+    ``peer_checks`` looks, ``peer_recheck_s`` apart (default 3 over ~10 s), AND
+    its parent hub is absent from sysfs too. A running board can leave USB for a
+    few seconds on its own (WipperSnapper reboots every 40-90 s while its broker
+    is gone), and a smart hub can switch its own ports off; neither must get a
+    healthy host flagged.
     """
     ev = WedgeEvidence(host_errors=await dmesg_host_controller_errors(transport))
     ev.parent_hub = parent_hub_busid(busid)
     if ev.parent_hub:
         state, _detail = await _node_state(transport, f"/sys/bus/usb/devices/{ev.parent_hub}")
         ev.parent_present = state
+    peers = [_peer(p) for p in peer_nodes]
+    parents = dict(peers)
     missing: list[str] = []
-    for node in peer_nodes:
+    for node, _parent in peers:
         ev.peers_checked.append(node)
         state, _detail = await _node_state(transport, node)
         if state is False:
@@ -231,7 +264,17 @@ async def gather_wedge_evidence(
             if state is False:
                 still.append(node)
         missing = still
-    ev.peers_missing = missing
+    hub_state: dict[str, bool | None] = {}
+    for node in missing:
+        parent = parents.get(node)
+        if parent and parent not in hub_state:
+            hub_state[parent], _detail = await _node_state(
+                transport, f"/sys/bus/usb/devices/{parent}"
+            )
+        if parent and hub_state[parent] is False:
+            ev.peers_missing.append(node)
+        else:
+            ev.peers_ports_off.append(node)
     return ev
 
 
@@ -772,7 +815,7 @@ UNREACHABLE_REASON_PREFIX = "host unreachable"
 _ACTIVE_STATES = ("assigned", "preparing", "flashing", "running")
 
 #: A callable that actually reboots a host by id and returns True on success.
-RebootFn = Callable[[str], Awaitable[bool]]
+RebootFn = Callable[[str], Awaitable[Any]]
 
 
 async def mark_host_wedged(
@@ -837,32 +880,48 @@ async def mark_device_lost(
     return reason
 
 
-async def always_on_peer_nodes(
+async def always_on_peers(
     db_path: str, host_id: str, *, exclude_id: str = "", hub_feeds: frozenset[int] = frozenset()
-) -> list[str]:
-    """``serial_port`` nodes of *host_id*'s other available devices that should be
-    enumerated right now: no switchable channel of their own (no
+) -> list[tuple[str, str | None]]:
+    """``(serial_port, parent_hub_busid)`` of *host_id*'s other available devices
+    that should be enumerated right now: no switchable channel of their own (no
     ``solenoid_channel``, or one that is a hub feed) and no bridge port power.
     Wedge evidence for :func:`gather_wedge_evidence`. On-demand DUTs are idle-off
-    by design and are never included.
+    by design and are never included, and neither is anything at one of the
+    host's ``protected_usb_paths``. The parent hub comes from the record's
+    ``hub_port_path`` (``None`` when it has none: such a peer never counts as
+    wedge evidence).
     """
+    from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+    protected = await host_protected_usb_paths(db_path, host_id)
     async with get_db(db_path) as db:
         cur = await db.execute(
-            "SELECT id, solenoid_channel, serial_port, power_control FROM devices "
-            "WHERE (host_id=? OR hub_host_id=?) AND id != ? AND status='available' "
-            "AND serial_port IS NOT NULL AND serial_port != ''",
+            "SELECT id, solenoid_channel, serial_port, hub_port_path, power_control "
+            "FROM devices WHERE (host_id=? OR hub_host_id=?) AND id != ? "
+            "AND status='available' AND serial_port IS NOT NULL AND serial_port != ''",
             (host_id, host_id, exclude_id),
         )
-        rows = await cur.fetchall()
-    out = []
+        rows = [dict(r) for r in await cur.fetchall()]
+    out: dict[str, str | None] = {}
     for r in rows:
         ch = r["solenoid_channel"]
         if ch is not None and int(ch) not in hub_feeds:
             continue
         if (r["power_control"] or "").startswith("bridge-port"):
             continue
-        out.append(str(r["serial_port"]))
-    return sorted(set(out))
+        if device_protected_hit(r, protected):
+            continue
+        out[str(r["serial_port"])] = parent_hub_busid(r.get("hub_port_path"))
+    return sorted(out.items())
+
+
+async def always_on_peer_nodes(
+    db_path: str, host_id: str, *, exclude_id: str = "", hub_feeds: frozenset[int] = frozenset()
+) -> list[str]:
+    """The serial nodes of :func:`always_on_peers`."""
+    peers = await always_on_peers(db_path, host_id, exclude_id=exclude_id, hub_feeds=hub_feeds)
+    return [node for node, _parent in peers]
 
 
 async def mark_host_unreachable(
@@ -975,28 +1034,157 @@ CASCADE_DEFAULTS: dict[str, Any] = {
 }
 
 
+#: A power-up ``after_channels`` step handler: ``await hook(transport, step,
+#: host_id=..., pass_no=...)``. ``step`` is the host's config dict for it
+#: (``{"type": "<name>", ...}``). It runs after the channel presses of every
+#: cascade pass, before the settle and the USB-tree snapshot. It may only switch
+#: power ON (never off), and must leave ``protected_usb_paths`` alone.
+PowerUpHook = Callable[..., Awaitable[Any]]
+
+#: ``after_channels`` step types -> handler. Empty here on purpose: a smart-hub
+#: power backend (e.g. the Unexpected Maker hub's ``POST /api/port?n=N&on=1``,
+#: n = USB port - 1) registers itself with :func:`register_power_up_hook`, and a
+#: host enables it in topology::
+#:
+#:     power_up:
+#:       mode: cascade
+#:       after_channels:
+#:         - {type: <registered name>, ...step config...}
+#:
+#: An unknown type is logged and reported as skipped; it never fails the pass.
+POWER_UP_HOOKS: dict[str, PowerUpHook] = {}
+
+
+def register_power_up_hook(step_type: str, hook: PowerUpHook) -> None:
+    """Register the handler for ``power_up.after_channels`` steps of *step_type*."""
+    POWER_UP_HOOKS[str(step_type)] = hook
+
+
+@dataclass
+class PowerUpResult:
+    """Outcome of :func:`power_up_host` (and of :func:`reboot_host` once the host
+    is back). ``ok`` = every expected hub enumerated. Truthy iff ``ok``.
+
+    ``came_back`` is False only for a reboot whose host never answered again;
+    a host that came back with a hub dark is ``came_back=True, ok=False``: a
+    reboot cannot light that hub (e.g. its feed channel is off, or a smart hub
+    booted with its ports off), so it must not be retried as a reboot.
+    """
+
+    came_back: bool = True
+    mode: str = "sequential"
+    channels: list[int] = field(default_factory=list)
+    passes: int = 0
+    expected_hubs: list[str] = field(default_factory=list)
+    missing_hubs: list[str] = field(default_factory=list)
+    hooks: list[dict[str, Any]] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)
+    nodes: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.came_back and not self.missing_hubs
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def describe(self) -> str:
+        if not self.came_back:
+            return "host did not come back"
+        parts = [f"{self.mode} power-up over channels {self.channels}"]
+        if self.passes:
+            parts.append(f"{self.passes} pass(es)")
+        if self.expected_hubs:
+            if self.missing_hubs:
+                parts.append(
+                    f"hub(s) {', '.join(self.missing_hubs)} NOT enumerated "
+                    f"(expected {', '.join(self.expected_hubs)})"
+                )
+            else:
+                parts.append(f"hubs {', '.join(self.expected_hubs)} enumerated")
+        skipped = [h["type"] for h in self.hooks if h.get("status") != "ok"]
+        if skipped:
+            parts.append(f"after_channels step(s) not run: {', '.join(skipped)}")
+        if self.refused:
+            parts.append(f"refused: {'; '.join(self.refused)}")
+        return "; ".join(parts)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "came_back": self.came_back,
+            "mode": self.mode,
+            "channels": self.channels,
+            "passes": self.passes,
+            "expected_hubs": self.expected_hubs,
+            "missing_hubs": self.missing_hubs,
+            "hooks": self.hooks,
+            "refused": self.refused,
+            "nodes": self.nodes,
+            "summary": self.describe(),
+        }
+
+
+async def _run_after_channels(
+    transport: Any,
+    steps: Sequence[dict[str, Any]],
+    *,
+    host_id: str | None,
+    pass_no: int,
+    report: list[dict[str, Any]] | None,
+) -> None:
+    for step in steps:
+        stype = str((step or {}).get("type") or "")
+        hook = POWER_UP_HOOKS.get(stype)
+        entry: dict[str, Any] = {"type": stype, "pass": pass_no}
+        if hook is None:
+            log.warning(
+                "power-up pass %d: after_channels step %r has no registered handler; skipped",
+                pass_no, stype,
+            )
+            entry["status"] = "skipped: no handler registered"
+        else:
+            try:
+                await hook(transport, dict(step), host_id=host_id, pass_no=pass_no)
+                entry["status"] = "ok"
+            except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
+                log.warning("power-up pass %d: after_channels %s failed: %s", pass_no, stype, exc)
+                entry["status"] = f"failed: {exc}"
+        if report is not None:
+            report.append(entry)
+
+
 async def cascade_power_up(
     transport: Any,
     *,
     channels: Sequence[int],
     uhubctl: Sequence[dict[str, Any]] = (),
+    after_channels: Sequence[dict[str, Any]] = (),
     min_passes: int = 2,
     max_passes: int = 4,
     settle_s: float = 3.0,
     turn_on_cmd: str = "~/turn_on.sh",
+    host_id: str | None = None,
+    protected_usb_paths: Sequence[str] = (),
+    report: list[dict[str, Any]] | None = None,
+    refused: list[str] | None = None,
 ) -> list[frozenset[str]]:
     """Bring a cascaded hub tree up: enable every hub port in order, then again.
 
     A downstream hub section only enumerates once every port of the hub above it
     is enabled (rpi-hil003: the 7-port hub is two Genesys hubs, 1-1 and 1-1.1,
-    and the Maker S3 CH334 hub hangs off 1-1.1.1). So one pass is never enough.
-    Each pass turns on every channel in ``channels`` in the given order (then
-    every ``uhubctl`` hub port, ``{"hub": "1-1.1.1", "ports": [1, 2, ...]}``, for
-    hubs that have enumerated), waits ``settle_s`` and snapshots the USB tree.
+    and the Maker smart hub hangs off 1-1.1.1). So one pass is never enough.
+    Each pass turns on every channel in ``channels`` in the given order, then
+    runs every ``after_channels`` step (see :data:`POWER_UP_HOOKS`), then every
+    ``uhubctl`` hub port (``{"hub": "1-1.1", "ports": [1, 2, ...]}``) for hubs
+    that have enumerated, waits ``settle_s`` and snapshots the USB tree. A
+    ``uhubctl`` port that is one of ``protected_usb_paths`` is never switched.
     It runs at least ``min_passes`` passes and keeps going until a pass leaves
-    the tree unchanged, up to ``max_passes``. Ports are left ON: devices are
-    probed after this, and nothing is switched off. Returns the snapshots.
+    the tree unchanged, up to ``max_passes``. Only ON actions: nothing is
+    switched off. Returns the snapshots.
     """
+    from hil_controller.usb_protection import protected_hit
+
     snapshots: list[frozenset[str]] = []
     for n in range(1, max(1, int(max_passes)) + 1):
         for ch in channels:
@@ -1004,6 +1192,9 @@ async def cascade_power_up(
                 await transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(ch)}"])
             except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
                 log.warning("power-up pass %d: turn_on ch %s failed: %s", n, ch, exc)
+        await _run_after_channels(
+            transport, after_channels, host_id=host_id, pass_no=n, report=report
+        )
         tree: frozenset[str] = frozenset()
         if uhubctl:
             tree = snapshots[-1] if snapshots else await usb_tree_snapshot(transport)
@@ -1013,9 +1204,16 @@ async def cascade_power_up(
                 log.info("power-up pass %d: hub %s not enumerated yet; next pass", n, hub_id)
                 continue
             for port in hub.get("ports") or []:
+                target = f"{hub_id}.{int(port)}"
+                if protected_hit(target, protected_usb_paths):
+                    msg = f"uhubctl {target}: protected USB path, never switched"
+                    log.warning("power-up pass %d: %s", n, msg)
+                    if refused is not None and msg not in refused:
+                        refused.append(msg)
+                    continue
                 try:
                     await transport.exec(
-                        ["sudo", "uhubctl", "-l", hub_id, "-p", str(int(port)), "-a", "on"]
+                        ["sudo", "-n", "uhubctl", "-l", hub_id, "-p", str(int(port)), "-a", "on"]
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("power-up pass %d: uhubctl %s port %s failed: %s",
@@ -1032,6 +1230,130 @@ async def cascade_power_up(
     return snapshots
 
 
+def expected_hubs_for(power_up: dict[str, Any], derived: Sequence[str] = ()) -> list[str]:
+    """Hubs that must be enumerated after a power-up: ``power_up.expect_hubs``
+    plus *derived* (the parent hubs of always-on devices), de-duplicated."""
+    explicit = power_up.get("expect_hubs") or []
+    if isinstance(explicit, str):
+        explicit = [explicit]
+    return list(dict.fromkeys(str(h) for h in [*explicit, *derived] if h))
+
+
+async def power_up_host(
+    transport: Any,
+    *,
+    channel_nodes: Sequence[tuple[int, str]] = (),
+    hub_feed_channels: Sequence[int] = (),
+    power_up: dict[str, Any] | None = None,
+    device_nodes: Sequence[str] = (),
+    expect_hubs: Sequence[str] = (),
+    protected_usb_paths: Sequence[str] = (),
+    host_id: str | None = None,
+    turn_on_cmd: str = "~/turn_on.sh",
+    turn_off_cmd: str = "~/turn_off.sh",
+    poll_s: int = 5,
+    channel_settle_s: int = 20,
+) -> PowerUpResult:
+    """Bring a host's USB tree up and verify it: after a reboot (auto or manual)
+    or on demand (``POST /v1/hosts/{id}/power-up``, MCP ``power_up_host``).
+
+    Never switches a hub-feed channel and never switches anything OFF in
+    cascade mode. ``power_up`` picks the mode:
+
+    * ``{"mode": "sequential"}`` (default): one device channel at a time, on ->
+      wait for its node + dmesg check -> off again (the on-demand idle state).
+    * ``{"mode": "cascade", "order": [...], "after_channels": [...],
+      "uhubctl": [...], "expect_hubs": [...], "min_passes": 2, "max_passes": 4,
+      "settle_s": 3}``: :func:`cascade_power_up` over ``order`` (default: the
+      device channels sorted; hub feeds dropped even if listed), then a passive
+      presence check of ``device_nodes`` and the channel nodes. Ports stay on.
+
+    Then every expected hub (``power_up.expect_hubs`` plus *expect_hubs*, e.g.
+    rpi-hil003's ``1-1``, ``1-1.1`` and the ch0-fed ``1-1.1.1``) is checked in
+    sysfs. A dark hub is a failed power-up (``ok=False``), listed in
+    ``missing_hubs``: a hub-feed channel is only ever *verified* ON by its hub
+    enumerating, never pressed.
+    """
+    feeds = {int(c) for c in hub_feed_channels}
+    power_up = dict(power_up or {})
+    mode = str(power_up.get("mode") or "sequential").lower()
+    device_channels = [(int(ch), node) for ch, node in channel_nodes if int(ch) not in feeds]
+    result = PowerUpResult(mode=mode)
+    result.expected_hubs = expected_hubs_for(power_up, expect_hubs)
+
+    async def _exec(argv: list[str]) -> Any:
+        return await transport.exec(argv)
+
+    if mode == "cascade":
+        order = power_up.get("order")
+        channels = (
+            [int(c) for c in order] if order else sorted({c for c, _ in device_channels})
+        )
+        dropped = [c for c in channels if c in feeds]
+        if dropped:
+            log.warning("power-up: cascade skips hub-feed channel(s) %s", dropped)
+        channels = [c for c in channels if c not in feeds]
+        result.channels = channels
+        opts = {**CASCADE_DEFAULTS, **power_up}
+        log.warning("power-up: cascade over channels %s", channels)
+        snaps = await cascade_power_up(
+            transport,
+            channels=channels,
+            uhubctl=list(power_up.get("uhubctl") or []),
+            after_channels=list(power_up.get("after_channels") or []),
+            min_passes=int(opts["min_passes"]),
+            max_passes=int(opts["max_passes"]),
+            settle_s=float(opts["settle_s"]),
+            turn_on_cmd=turn_on_cmd,
+            host_id=host_id,
+            protected_usb_paths=protected_usb_paths,
+            report=result.hooks,
+            refused=result.refused,
+        )
+        result.passes = len(snaps)
+        nodes = list(dict.fromkeys([*(n for _, n in device_channels if n), *device_nodes]))
+        for node in nodes:
+            found = await _node_present(transport, node)
+            result.nodes[node] = found
+            log.warning("power-up (cascade): %s present=%s", node, found)
+    else:
+        result.channels = [c for c, _ in device_channels]
+        log.warning(
+            "power-up: sequential per-channel bring-up (%d channels)", len(device_channels)
+        )
+        for ch, node in device_channels:
+            try:
+                await _exec(["bash", "-lc", f"{turn_on_cmd} {ch}"])
+            except Exception as exc:  # noqa: BLE001 — keep going; report what we can
+                log.warning("recovery: turn_on ch %s failed: %s", ch, exc)
+                continue
+            present = False
+            for _ in range(max(1, channel_settle_s // poll_s)):
+                await asyncio.sleep(poll_s)
+                if await _node_present(transport, node):
+                    present = True
+                    break
+            errs = await dmesg_usb_error_count(transport)
+            result.nodes[node] = present
+            log.warning("recovery ch %s: present=%s dmesg_usb_errors=%s", ch, present, errs)
+            # On-demand: leave the channel OFF again; a job powers its own channel.
+            try:
+                await _exec(["bash", "-lc", f"{turn_off_cmd} {ch}"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("recovery: turn_off ch %s failed: %s", ch, exc)
+
+    for hub in result.expected_hubs:
+        state, detail = await _node_state(transport, f"/sys/bus/usb/devices/{hub}")
+        if state is not True:
+            result.missing_hubs.append(hub)
+            log.error(
+                "power-up: expected hub %s is NOT enumerated%s", hub,
+                f" ({detail})" if detail else "",
+            )
+    log.warning("power-up result: %s", result.describe())
+    return result
+
+
 async def reboot_host(
     transport: Any,
     *,
@@ -1039,39 +1361,32 @@ async def reboot_host(
     hub_feed_channels: Sequence[int] = (),
     power_up: dict[str, Any] | None = None,
     device_nodes: Sequence[str] = (),
+    expect_hubs: Sequence[str] = (),
+    protected_usb_paths: Sequence[str] = (),
+    host_id: str | None = None,
     turn_on_cmd: str = "~/turn_on.sh",
     turn_off_cmd: str = "~/turn_off.sh",
     wait_back_s: int = 240,
     poll_s: int = 5,
     channel_settle_s: int = 20,  # upper bound of the per-channel appearance window (polled)
-) -> bool:
-    """Cold-reboot a DUT host, switching only device channels, never hub feeds.
+) -> PowerUpResult | bool:
+    """Cold-reboot a DUT host, then :func:`power_up_host`. Never touches hub feeds.
 
     ``channel_nodes`` is ``[(solenoid_channel, by_path_node), ...]`` for the
-    host's device records. There is no blind ``all_off``/``all_on`` any more:
-    a host's channels can feed whole hubs (rpi-hil003 ch0 powers a 10-port hub),
-    so the controller only presses channels that belong to device records, and
-    never one listed in ``hub_feed_channels``. Hub-feed channels are left exactly
-    as found, before and after the reboot.
+    host's device records. There is no blind ``all_off``/``all_on``: a host's
+    channels can feed whole hubs (rpi-hil003 ch0 powers a 10-port hub), so the
+    controller only presses channels that belong to device records, and never
+    one listed in ``hub_feed_channels``.
 
-    Sequence: turn off each device channel (quiet bus for the boot), ``sudo
-    reboot``, wait for the host, then bring USB up according to ``power_up``:
+    Nothing is switched off before the reboot: the reboot re-enumerates USB by
+    itself. ``power_up: {pre_off: true}`` opts in to pressing OFF on each device
+    channel (never a feed) first, for a quiet bus during boot. Default off.
 
-    * ``{"mode": "sequential"}`` (default): one channel at a time, on -> wait for
-      its node + dmesg check -> off again (the on-demand idle state).
-    * ``{"mode": "cascade", "order": [...], "uhubctl": [...], "min_passes": 2,
-      "max_passes": 4, "settle_s": 3}``: :func:`cascade_power_up` over the
-      channels (``order``, default: the device channels sorted), at least two
-      passes and until the USB tree stops changing, THEN a passive presence
-      check of every node in ``device_nodes`` (and the channel nodes). Ports stay
-      on. Hub-feed channels are dropped from ``order`` even if listed.
-
-    Returns True iff the host came back and the bring-up ran. ``transport`` must
-    expose an async ``exec(argv)`` returning an object with ``exit_status``.
+    Returns False when the host never came back, else the :class:`PowerUpResult`
+    (truthy iff every expected hub enumerated).
     """
     feeds = {int(c) for c in hub_feed_channels}
     power_up = dict(power_up or {})
-    mode = str(power_up.get("mode") or "sequential").lower()
     device_channels: list[tuple[int, str]] = []
     for ch, node in channel_nodes or []:
         if int(ch) in feeds:
@@ -1082,15 +1397,16 @@ async def reboot_host(
     async def _exec(argv: list[str]) -> Any:
         return await transport.exec(argv)
 
-    log.warning(
-        "host reboot: powering off %d device channel(s) %s (hub feeds %s untouched)",
-        len(device_channels), [c for c, _ in device_channels], sorted(feeds),
-    )
-    for ch, _node in device_channels:
-        try:
-            await _exec(["bash", "-lc", f"{turn_off_cmd} {ch}"])
-        except Exception as exc:  # noqa: BLE001 — best effort; reboot is what matters
-            log.warning("turn_off ch %s before reboot failed (continuing): %s", ch, exc)
+    if power_up.get("pre_off"):
+        log.warning(
+            "host reboot: pre_off: powering off %d device channel(s) %s (hub feeds %s untouched)",
+            len(device_channels), [c for c, _ in device_channels], sorted(feeds),
+        )
+        for ch, _node in device_channels:
+            try:
+                await _exec(["bash", "-lc", f"{turn_off_cmd} {ch}"])
+            except Exception as exc:  # noqa: BLE001 — best effort; reboot is what matters
+                log.warning("turn_off ch %s before reboot failed (continuing): %s", ch, exc)
 
     log.warning("host reboot: issuing sudo reboot (connection will drop)")
     try:
@@ -1113,55 +1429,71 @@ async def reboot_host(
         log.error("host reboot: host did not come back within %ds", wait_back_s)
         return False
 
-    if mode == "cascade":
-        order = power_up.get("order")
-        channels = (
-            [int(c) for c in order] if order else sorted({c for c, _ in device_channels})
-        )
-        dropped = [c for c in channels if c in feeds]
-        if dropped:
-            log.warning("host reboot: cascade skips hub-feed channel(s) %s", dropped)
-        channels = [c for c in channels if c not in feeds]
-        opts = {**CASCADE_DEFAULTS, **power_up}
-        log.warning("host reboot: back up; cascade power-up over channels %s", channels)
-        await cascade_power_up(
-            transport,
-            channels=channels,
-            uhubctl=list(power_up.get("uhubctl") or []),
-            min_passes=int(opts["min_passes"]),
-            max_passes=int(opts["max_passes"]),
-            settle_s=float(opts["settle_s"]),
-            turn_on_cmd=turn_on_cmd,
-        )
-        nodes = list(dict.fromkeys([*(n for _, n in device_channels if n), *device_nodes]))
-        for node in nodes:
-            found = await _node_present(transport, node)
-            log.warning("recovery (cascade): %s present=%s", node, found)
-        return True
-
-    log.warning(
-        "host reboot: back up; sequential per-channel bring-up (%d channels)",
-        len(device_channels),
+    log.warning("host reboot: back up; powering up USB")
+    return await power_up_host(
+        transport,
+        channel_nodes=device_channels,
+        hub_feed_channels=sorted(feeds),
+        power_up=power_up,
+        device_nodes=device_nodes,
+        expect_hubs=expect_hubs,
+        protected_usb_paths=protected_usb_paths,
+        host_id=host_id,
+        turn_on_cmd=turn_on_cmd,
+        turn_off_cmd=turn_off_cmd,
+        poll_s=poll_s,
+        channel_settle_s=channel_settle_s,
     )
-    for ch, node in device_channels:
-        try:
-            await _exec(["bash", "-lc", f"{turn_on_cmd} {ch}"])
-        except Exception as exc:  # noqa: BLE001 — keep going; report what we can
-            log.warning("recovery: turn_on ch %s failed: %s", ch, exc)
-            continue
-        # Poll for the node over a window (a board can take seconds to enumerate),
-        # not a single check after a fixed settle.
-        present = (
-            await _await_node_present(transport, node, timeout_s=channel_settle_s) if node else None
+
+
+#: Prefix of the device ``unavailable_reason`` written when a host came back but
+#: a hub it needs stayed dark.
+HUB_DARK_REASON_PREFIX = "host up, hub not enumerated"
+
+
+async def mark_host_up_hubs_dark(
+    db_path: str, host_id: str, result: PowerUpResult, *, retry_s: int = 300
+) -> str:
+    """The host answered again but its power-up left a hub dark.
+
+    Another reboot cannot light that hub (its feed channel is off, or a smart
+    hub booted with its ports off), so the host is NOT left ``reboot_required``:
+    that would reboot it in a loop. The host goes back to ``available``; its
+    wedge-flagged devices stay ``unavailable``/``temporary`` with a reason
+    naming the dark hub(s), and the reconciler's presence probe clears each one
+    once it enumerates again. ``permanent`` flags are left alone.
+    """
+    reason = f"{HUB_DARK_REASON_PREFIX}: {', '.join(result.missing_hubs)} — {result.describe()}"
+    now = now_iso()
+    retry_after = (datetime.now(UTC) + timedelta(seconds=retry_s)).isoformat()
+    async with get_db(db_path) as db:
+        await db.execute(
+            "UPDATE devices SET unavailable_reason=?, retry_after=?, retry_attempts=0, "
+            "last_checked_at=? WHERE (host_id=? OR hub_host_id=?) AND unavailable_reason LIKE ? "
+            "AND COALESCE(unavailable_kind, '') != 'permanent'",
+            (reason[:600], retry_after, now, host_id, host_id, WEDGED_REASON_PREFIX + "%"),
         )
-        errs = await dmesg_usb_error_count(transport)
-        log.warning("recovery ch %s: present=%s dmesg_usb_errors=%s", ch, present, errs)
-        # On-demand: leave the channel OFF again; a job powers its own channel.
-        try:
-            await _exec(["bash", "-lc", f"{turn_off_cmd} {ch}"])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("recovery: turn_off ch %s failed: %s", ch, exc)
-    return True
+        await db.execute(
+            "UPDATE hosts SET status='available', last_seen_at=? WHERE id=?", (now, host_id)
+        )
+        await db.commit()
+    log.error("host %s is back, but %s", host_id, reason)
+    return reason
+
+
+async def apply_power_up_result(db_path: str, host_id: str, result: PowerUpResult) -> str:
+    """Record a power-up outcome for a host that is (or was) ``reboot_required``.
+
+    ``ok`` -> :func:`clear_host_recovered` (wedge-flagged devices back to
+    available). Came back with a hub dark -> :func:`mark_host_up_hubs_dark`.
+    Returns a one-line summary.
+    """
+    if result.ok:
+        await clear_host_recovered(db_path, host_id)
+        return f"host {host_id} recovered: {result.describe()}"
+    if result.came_back:
+        return await mark_host_up_hubs_dark(db_path, host_id, result)
+    return f"host {host_id}: {result.describe()}"
 
 
 async def recover_wedged_hosts(
@@ -1171,6 +1503,11 @@ async def recover_wedged_hosts(
     enabled: bool,
 ) -> list[str]:
     """For each ``reboot_required`` host: drain → (if enabled) reboot → clear.
+
+    ``reboot_fn`` returns False (never came back: left flagged for the next
+    pass), True (back and up), or a :class:`PowerUpResult`. A result that came
+    back with a hub dark is NOT retried as a reboot (that would loop): see
+    :func:`mark_host_up_hubs_dark`.
 
     Returns the list of host ids actually recovered this pass. When *enabled* is
     False, logs loudly that a manual reboot is required and recovers nothing.
@@ -1188,19 +1525,99 @@ async def recover_wedged_hosts(
         if not enabled:
             log.warning(
                 "host %s needs a reboot to clear a wedged USB stack, but "
-                "HIL_AUTO_HOST_REBOOT is off — reboot it manually, then clear it",
+                "HIL_AUTO_HOST_REBOOT is off — reboot it manually, then run "
+                "POST /v1/hosts/%s/power-up (it powers USB up and clears the flag)",
+                host_id,
                 host_id,
             )
             continue
         log.warning("host %s: auto-rebooting to clear wedged USB stack", host_id)
-        ok = False
+        outcome: PowerUpResult | bool = False
         try:
-            ok = await reboot_fn(host_id)
+            outcome = await reboot_fn(host_id)
         except Exception:  # noqa: BLE001
             log.exception("auto host reboot failed for %s", host_id)
-        if ok:
+        if isinstance(outcome, PowerUpResult):
+            await apply_power_up_result(db_path, host_id, outcome)
+            if outcome.ok:
+                recovered.append(host_id)
+        elif outcome:
             await clear_host_recovered(db_path, host_id)
             recovered.append(host_id)
         else:
             log.error("host %s reboot did not complete; left flagged for next pass", host_id)
     return recovered
+
+
+@dataclass
+class HostPowerPlan:
+    """Everything :func:`power_up_host` / :func:`reboot_host` need for one host,
+    read from the DB (see :func:`host_power_plan`)."""
+
+    host_id: str
+    hub_feed_channels: list[int] = field(default_factory=list)
+    power_up: dict[str, Any] = field(default_factory=dict)
+    #: ``(solenoid_channel, serial_node)`` of device records, hub feeds excluded.
+    channel_nodes: list[tuple[int, str]] = field(default_factory=list)
+    #: Serial nodes of always-powered devices (no own channel, or a hub-feed one).
+    device_nodes: list[str] = field(default_factory=list)
+    #: Parent hubs of those always-powered devices: must enumerate after power-up.
+    derived_hubs: list[str] = field(default_factory=list)
+    protected_usb_paths: list[str] = field(default_factory=list)
+
+    def kwargs(self) -> dict[str, Any]:
+        return {
+            "channel_nodes": list(self.channel_nodes),
+            "hub_feed_channels": list(self.hub_feed_channels),
+            "power_up": dict(self.power_up),
+            "device_nodes": list(self.device_nodes),
+            "expect_hubs": list(self.derived_hubs),
+            "protected_usb_paths": list(self.protected_usb_paths),
+            "host_id": self.host_id,
+        }
+
+
+async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
+    """Build the :class:`HostPowerPlan` for *host_id* from its host + device rows.
+
+    Device channels exclude hub feeds. Devices addressing a protected USB path
+    are left out entirely (never probed, never a hub to expect).
+    """
+    from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+    feeds, power_up = await host_power_layout(db_path, host_id)
+    protected = await host_protected_usb_paths(db_path, host_id)
+    async with get_db(db_path) as db:
+        cur = await db.execute(
+            "SELECT id, solenoid_channel, serial_port, hub_port_path, power_control "
+            "FROM devices WHERE host_id=? OR hub_host_id=?",
+            (host_id, host_id),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    channels: dict[int, str] = {}
+    nodes: list[str] = []
+    hubs: list[str] = []
+    for r in sorted(rows, key=lambda r: str(r["id"])):
+        if device_protected_hit(r, protected):
+            continue
+        if (r.get("power_control") or "").startswith("bridge-port"):
+            continue
+        ch = r["solenoid_channel"]
+        node = r["serial_port"] or ""
+        if ch is not None and int(ch) not in feeds:
+            channels.setdefault(int(ch), node)  # several records can share a channel
+            continue
+        if node:
+            nodes.append(node)
+        parent = parent_hub_busid(r.get("hub_port_path"))
+        if parent and not parent.startswith("usb"):
+            hubs.append(parent)
+    return HostPowerPlan(
+        host_id=host_id,
+        hub_feed_channels=sorted(feeds),
+        power_up=power_up,
+        channel_nodes=sorted(channels.items()),
+        device_nodes=sorted(set(nodes)),
+        derived_hubs=sorted(set(hubs)),
+        protected_usb_paths=protected,
+    )

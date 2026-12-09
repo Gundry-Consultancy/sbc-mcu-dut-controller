@@ -77,7 +77,11 @@ CREATE TABLE IF NOT EXISTS hosts (
     hub_feed_channels_json TEXT NOT NULL DEFAULT '[]',
     -- JSON object: how to bring the host's USB tree up after a reboot
     -- ({"mode": "sequential"|"cascade", ...}); NULL = sequential.
-    power_up_json       TEXT
+    power_up_json       TEXT,
+    -- JSON list of USB busids (e.g. ["1-1.1.1.1"], a smart hub's own
+    -- controller) that no stage, route or recovery step may reset, flash, open
+    -- or power-switch (see usb_protection.py).
+    protected_usb_paths_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS devices (

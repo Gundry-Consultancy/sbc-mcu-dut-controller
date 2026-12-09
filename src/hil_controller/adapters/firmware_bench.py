@@ -149,7 +149,8 @@ class FirmwareBenchAdapter:
         # of its always-on peer devices (wedge evidence). Loaded from the DB at the
         # start of the run; empty when there is no DB (unit tests, headless).
         self._hub_feeds: frozenset[int] = frozenset()
-        self._peer_nodes: list[str] = []
+        self._peer_nodes: list[tuple[str, str | None]] = []
+        self._protected_usb_paths: list[str] = []
 
         fw = self.params.get("firmware") or self.payload.get("firmware") or {}
         self._fw: dict = dict(fw)
@@ -370,6 +371,7 @@ class FirmwareBenchAdapter:
             hub_feed_channels=self._hub_feeds,
             host_peer_nodes=list(self._peer_nodes),
             usb_on_dut_host=not self.usbip_server_addr,
+            protected_usb_paths=list(self._protected_usb_paths),
         )
         try:
             await run_stages(stages, ctx)
@@ -430,11 +432,15 @@ class FirmwareBenchAdapter:
         if self._db_path is None or not host_id:
             return
         try:
-            from hil_controller.host_recovery import always_on_peer_nodes, host_power_layout
+            from hil_controller.host_recovery import always_on_peers, host_power_layout
+            from hil_controller.usb_protection import host_protected_usb_paths
 
             self._hub_feeds, _power_up = await host_power_layout(self._db_path, str(host_id))
+            self._protected_usb_paths = await host_protected_usb_paths(
+                self._db_path, str(host_id)
+            )
             if not self.usbip_server_addr:
-                self._peer_nodes = await always_on_peer_nodes(
+                self._peer_nodes = await always_on_peers(
                     self._db_path, str(host_id), exclude_id=str(self.device.get("id") or ""),
                     hub_feeds=self._hub_feeds,
                 )
@@ -478,7 +484,9 @@ class FirmwareBenchAdapter:
         from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter
 
         return SolenoidHubAdapter(
-            transport=self.hub_transport, sudo=bool(self.params.get("sudo", False))
+            transport=self.hub_transport,
+            sudo=bool(self.params.get("sudo", False)),
+            hub_feed_channels=self._hub_feeds,
         )
 
     def _bridge_power(self) -> Any:

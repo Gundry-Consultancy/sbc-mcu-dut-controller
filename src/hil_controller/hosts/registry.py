@@ -359,6 +359,15 @@ class RealHostRegistry(HostRegistry):
                     )
                     return _UnmatchedAdapter(f"device {device['id']} unavailable: {reason}")
                 device = {**device, **{k: v for k, v in d.items() if v is not None}}
+            # Gate: never start a job on a device that addresses one of its
+            # host's protected_usb_paths (e.g. a smart hub's own controller):
+            # flashing, opening or resetting it takes the whole hub down.
+            from hil_controller.usb_protection import device_record_refusal
+
+            refused = await device_record_refusal(db, device)
+            if refused:
+                log.error("job %s rejected: %s", job_id, refused)
+                return _UnmatchedAdapter(refused)
             await update_job_state(
                 db,
                 job_id,

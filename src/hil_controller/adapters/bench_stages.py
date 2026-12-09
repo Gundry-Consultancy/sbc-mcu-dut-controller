@@ -308,11 +308,13 @@ class BenchContext:
     #: ``hub_feed_channels``). Stages never switch them, even when the device
     #: record names one as its ``solenoid_channel``.
     hub_feed_channels: frozenset[int] = frozenset()
-    #: Nodes of OTHER devices on the DUT's host that should be enumerated right
-    #: now (no on-demand channel of their own). Wedge evidence: if one of these
-    #: is gone too, the host USB stack is suspect. Idle on-demand DUTs are off
-    #: by design and are never listed.
-    host_peer_nodes: list[str] = field(default_factory=list)
+    #: OTHER devices on the DUT's host that should be enumerated right now (no
+    #: on-demand channel of their own), as ``(serial_node, parent_hub_busid)``
+    #: (a bare node string = parent unknown). Wedge evidence: a peer gone
+    #: together with its parent hub points at the host USB stack; a peer gone
+    #: under a present hub is that hub's ports switched off, not a wedge. Idle
+    #: on-demand DUTs are off by design and are never listed.
+    host_peer_nodes: list[Any] = field(default_factory=list)
     #: False when the DUT's USB lives on another box (esp-usbip-bridge DUTs
     #: attached over USB/IP): the local sysfs/dmesg then say nothing about it.
     usb_on_dut_host: bool = True
@@ -320,6 +322,10 @@ class BenchContext:
     #: "flash write", "reset", "blank flash" ...). A DUT that disappears after
     #: one of these is reported as lost, never as a host wedge.
     dut_disturbed: str = ""
+    #: USB busids of the DUT's host that are infrastructure, never a DUT (host
+    #: ``protected_usb_paths``, e.g. a smart hub's own controller). No stage may
+    #: address them: :func:`run_stages` refuses the pipeline up front.
+    protected_usb_paths: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Route both transports through the recorder so every command — esptool,
@@ -623,6 +629,14 @@ def _switchable_channel(ctx: BenchContext) -> int | None:
     return int(channel)
 
 
+def _solenoid(ctx: BenchContext) -> SolenoidHubAdapter:
+    """The DUT host's solenoid hub, carrying its hub feeds: the adapter itself
+    refuses to cut a hub-feed channel, whatever the stage asked for."""
+    return SolenoidHubAdapter(
+        transport=ctx.hub_transport, sudo=ctx.sudo, hub_feed_channels=ctx.hub_feed_channels
+    )
+
+
 def _feed_note(ctx: BenchContext) -> str:
     channel = ctx.device.get("solenoid_channel")
     if channel is not None and int(channel) in ctx.hub_feed_channels:
@@ -660,7 +674,7 @@ async def _hub_power_cycle(
             raise StageError(
                 "no solenoid channel or bridge hub port to power-cycle" + _feed_note(ctx)
             )
-        hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+        hub = _solenoid(ctx)
         try:
             await hub.power_cycle(
                 int(channel), off_s=off_s, settle_s=settle_s, post_off_s=post_off_s
@@ -1110,7 +1124,7 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
     post_off_s = float(stage.get("post_off_s", 0.0))
     port = ctx.log_serial_port or ctx.flash_serial_port
     detect = bool(stage.get("await_enumeration", True)) and bool(port)
-    hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+    hub = _solenoid(ctx)
 
     if not detect:
         ctx.log_line(f"power-cycle solenoid channel {channel} (off {off_s}s, settle {settle_s}s)")
@@ -1604,7 +1618,7 @@ async def _stage_enter_bootsel(stage: dict[str, Any], ctx: BenchContext) -> None
             "solenoid_channel to power-cycle while BOOTSEL is held"
         )
     inverted = bool(stage.get("bootsel_inverted", ctx.device.get("bootsel_inverted") or False))
-    hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+    hub = _solenoid(ctx)
     ctx.log_line(
         f"enter_bootsel: hold ch {bootsel_ch}{' (inverted)' if inverted else ''}, "
         f"power-cycle ch {power_ch}"
@@ -3984,10 +3998,40 @@ def validate_stages(stages: list[dict[str, Any]]) -> None:
 
 
 async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
-    """Run each stage in order, logging progress. Aborts on the first failure."""
+    """Run each stage in order, logging progress. Aborts on the first failure.
+
+    Refuses up front (before any stage touches the bench) when the DUT or any
+    stage port parameter addresses one of the host's ``protected_usb_paths``.
+    """
     validate_stages(stages)
+    _refuse_protected_usb_paths(stages, ctx)
     total = len(stages)
     for i, stage in enumerate(stages, start=1):
         stype = stage["type"]
         ctx.log_line(f"── stage {i}/{total}: {stype} ──")
         await STAGE_HANDLERS[stype](stage, ctx)
+
+
+def _refuse_protected_usb_paths(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
+    from hil_controller.usb_protection import (
+        device_protected_hit,
+        protected_hit,
+        refusal,
+        stage_protected_hit,
+    )
+
+    protected = list(ctx.protected_usb_paths)
+    if not protected:
+        return
+    hit = device_protected_hit(ctx.device, protected)
+    for port in (ctx.flash_serial_port, ctx.log_serial_port):
+        hit = hit or (
+            f"port {port} (protected {p})" if (p := protected_hit(port, protected)) else None
+        )
+    if hit:
+        raise StageError(refusal("job", hit) + " (infra error, not a test verdict)")
+    for i, stage in enumerate(stages, start=1):
+        hit = stage_protected_hit(stage, protected)
+        if hit:
+            what = f"stage {i} ({stage.get('type')})"
+            raise StageError(refusal(what, hit) + " (infra error, not a test verdict)")

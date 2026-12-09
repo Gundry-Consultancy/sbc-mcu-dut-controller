@@ -1054,6 +1054,15 @@ async def create_device(
     hub_host_val = hub_host_id or host_id  # default to device host
     async with get_db(db_path) as db:
         try:
+            from hil_controller.usb_protection import device_record_refusal
+
+            refused = await device_record_refusal(
+                db,
+                {"id": id, "host_id": host_id, "hub_host_id": hub_host_val,
+                 "hub_port_path": hub_port_path, "serial_port": serial_port},
+            )
+            if refused:
+                raise ValueError(refused)
             await db.execute(
                 """INSERT INTO devices
                    (id, host_id, kind, model, capabilities_json, usb_json,
@@ -1192,6 +1201,29 @@ async def update_device(
         async with db.execute("SELECT id FROM devices WHERE id = ?", (device_id,)) as cur:
             if await cur.fetchone() is None:
                 return HTMLResponse("Device not found", status_code=404)
+        from hil_controller.usb_protection import device_record_refusal
+
+        refused = await device_record_refusal(
+            db,
+            {"id": device_id, "host_id": host_id, "hub_host_id": hub_host_val,
+             "hub_port_path": hub_port_path, "serial_port": serial_port},
+        )
+        if refused:
+            async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
+                row = await cur.fetchone()
+            d = dict(row)
+            d["capabilities"] = json.loads(d.pop("capabilities_json", "[]") or "[]")
+            return _tr(
+                request,
+                "devices_form.html",
+                {
+                    "device": d,
+                    "hosts": await _hosts(db_path),
+                    "cameras": await _cameras(db_path),
+                    "token": hil_token,
+                    "error": refused,
+                },
+            )
         await db.execute(
             """UPDATE devices SET host_id=?, kind=?, model=?, capabilities_json=?,
                usb_json=?, pool=?, status=?, serial_port=?, flasher=?,
@@ -4786,9 +4818,11 @@ async def _solenoid_for_device(request: Request, device_id: str):
         return None, _bench_result_panel(
             ok=False, title="Unknown hub host", body_html=html.escape(str(hub_host_id))
         )
-    from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter
+    from hil_controller.adapters.solenoid_hub import solenoid_hub_for_host
 
-    return (SolenoidHubAdapter(transport=transport), int(channel), hub_host_id), None
+    # The adapter refuses to cut a hub-feed channel (host hub_feed_channels).
+    hub = await solenoid_hub_for_host(db_path, hub_host_id, transport=transport)
+    return (hub, int(channel), hub_host_id), None
 
 
 async def _solenoid_action(request, device_id, hil_token, verb):
@@ -4852,8 +4886,12 @@ SOLENOID_BANK_A = range(0, 8)
 SOLENOID_BANK_B = range(8, 16)
 
 
-def _solenoid_hub_for_host(request: Request, host_id: str):
-    """Return ``(hub, None)`` for a host's solenoid, or ``(None, panel)`` on error."""
+async def _solenoid_hub_for_host(request: Request, host_id: str):
+    """Return ``(hub, None)`` for a host's solenoid, or ``(None, panel)`` on error.
+
+    The hub carries the host's ``hub_feed_channels``: the adapter refuses to cut
+    them, whatever button was pressed.
+    """
     registry = getattr(request.app.state, "host_registry", None)
     if registry is None:
         return None, _bench_result_panel(
@@ -4865,9 +4903,12 @@ def _solenoid_hub_for_host(request: Request, host_id: str):
         return None, _bench_result_panel(
             ok=False, title="Unknown host", body_html=html.escape(host_id)
         )
-    from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter
+    from hil_controller.adapters.solenoid_hub import solenoid_hub_for_host
 
-    return SolenoidHubAdapter(transport=transport), None
+    hub = await solenoid_hub_for_host(
+        getattr(request.app.state, "db_path", None), host_id, transport=transport
+    )
+    return hub, None
 
 
 @router.post(
@@ -4892,7 +4933,7 @@ async def host_solenoid_channel_ui(
         return _bench_result_panel(
             ok=False, title="Bad channel", body_html="channel must be 0..15"
         )
-    hub, err = _solenoid_hub_for_host(request, host_id)
+    hub, err = await _solenoid_hub_for_host(request, host_id)
     if err is not None:
         return err
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
@@ -4932,16 +4973,25 @@ async def host_solenoid_all_off_ui(
     """Send OFF to every solenoid channel on a host (mass switch)."""
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
-    hub, err = _solenoid_hub_for_host(request, host_id)
+    hub, err = await _solenoid_hub_for_host(request, host_id)
     if err is not None:
         return err
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
 
     try:
-        await hub.all_off()
+        switched = await hub.all_off()
     except (SolenoidHubError, ValueError) as exc:
         return _bench_result_panel(
             ok=False, title="All-off failed", body_html=html.escape(str(exc))
+        )
+    feeds = sorted(hub.hub_feed_channels)
+    if feeds:
+        return _bench_result_panel(
+            ok=True,
+            title=f"Channels {switched} OFF on {host_id}",
+            body_html=html.escape(
+                f"Hub-feed channel(s) {feeds} left as found: they power a whole hub."
+            ),
         )
     return _bench_result_panel(ok=True, title=f"All channels OFF on {host_id}", body_html="")
 
@@ -4983,7 +5033,7 @@ async def host_solenoid_bootsel_ui(
         if row["bootsel_channel"] is not None:
             bootsel_ch = int(row["bootsel_channel"])
         inverted = bool(row["bootsel_inverted"])
-    hub, err = _solenoid_hub_for_host(request, host_id)
+    hub, err = await _solenoid_hub_for_host(request, host_id)
     if err is not None:
         return err
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
