@@ -10,7 +10,7 @@ optional explicit credentials select Adafruit IO production, staging, or dev-LAN
 ### ESP32 USB/IP bridge hosts
 
 DUTs can also hang off an ESP32 running the
-[esp-usbip-bridge](https://github.com/tyeth-ai-assisted/esp-usbip-bridge/tree/s31-function-coreboard-ethernet)
+[esp-usbip-bridge](https://github.com/tyeth/esp-usbip-bridge)
 firmware (`transport: esp-usbip-bridge`): the controller attaches them over
 USB/IP (no bind step), inventories them, power-cycles them through the bridge's
 per-port switched hub (`power_control: bridge-port`) and drives the bridge's

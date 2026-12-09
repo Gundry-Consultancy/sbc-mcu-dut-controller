@@ -350,8 +350,8 @@ git submodule update --init --recursive
 The script is idempotent. It does two things:
 
 1. **`vendor/protomq`** — sets *two* push URLs on `origin`
-   (`tyeth-ai-assisted/protomq` and `tyeth/protomq`), so any push
-   from inside that submodule reaches both forks. User explicitly
+   (`adafruit/protomq` and `tyeth/protomq`), so any push
+   from inside that submodule reaches both. User explicitly
    asked for this: "always ensure it's pushed to the tyeth fork".
 2. **`vendor/wippersnapper-arduino`** — adds an `upstream` remote
    pointing at `adafruit/Adafruit_Wippersnapper_Arduino` (fetch

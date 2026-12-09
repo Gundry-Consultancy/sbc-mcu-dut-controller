@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Configure per-submodule remotes that .gitmodules can't express:
 #
-#   vendor/protomq           dual-push: origin -> ai-assisted fork AND tyeth/protomq
+#   vendor/protomq           dual-push: origin -> adafruit/protomq AND tyeth/protomq
 #   vendor/wippersnapper-arduino  fetch-only `upstream` remote -> adafruit
 #
 # Run once after `git submodule update --init`. Safe to re-run.
@@ -45,7 +45,7 @@ ensure_remote() {
 echo "vendor/protomq"
 require_initialised vendor/protomq
 set_origin_dual_push vendor/protomq \
-    https://github.com/tyeth-ai-assisted/protomq.git \
+    https://github.com/adafruit/protomq.git \
     https://github.com/tyeth/protomq.git
 
 # ── vendor/wippersnapper-arduino: add upstream remote ────────────────────────

@@ -113,11 +113,11 @@ docs/
   API.md                   # to follow once endpoints firm up
   DEPLOY.md                # systemd unit, user creation, udev rules
 vendor/                    # git submodules — see vendor/README.md
-  protomq/                 # tyeth-ai-assisted/protomq @ displays-v2-testing
+  protomq/                 # adafruit/protomq @ main
                            #   (dual-push to tyeth/protomq)
   usbip-autoattach/        # Gundry-Consultancy/sbc-mcu-dut-autoattach @ main
   hil-detection/           # Gundry-Consultancy/sbc-mcu-dut-detection @ main
-  wippersnapper-arduino/   # tyeth-ai-assisted/adafruit-Adafruit_Wippersnapper_Arduino @ migrate-api-v2
+  wippersnapper-arduino/   # adafruit/Adafruit_Wippersnapper_Arduino @ migrate-api-v2
                            #   (fetch-only upstream remote to adafruit/...)
                            # Python WS variant is private/unreleased — not vendored;
                            # wiring info for SBC targets comes from vendor/protomq/scripts.
@@ -872,7 +872,7 @@ drop, sandboxing). See §15 OQ11.
 #### 10.1.1 esp-usbip-bridge hosts (`transport: esp-usbip-bridge`)
 
 An **ESP32 USB/IP bridge** — an ESP32 running the
-[esp-usbip-bridge](https://github.com/tyeth-ai-assisted/esp-usbip-bridge/tree/s31-function-coreboard-ethernet)
+[esp-usbip-bridge](https://github.com/tyeth/esp-usbip-bridge)
 firmware (README, "Controller API"), e.g. an ESP32-S31-Function-CoreBoard-1
 on Ethernet with a USB hub on its host port — is a first-class USB-server
 host. It serves standard USB/IP on TCP 3240 and an HTTP controller API on

@@ -1,7 +1,7 @@
 [submodule "vendor/protomq"]
 	path = vendor/protomq
 	url = https://github.com/adafruit/protomq.git
-	branch = displays-v2-testing
+	branch = main
 [submodule "vendor/usbip-autoattach"]
 	path = vendor/usbip-autoattach
 	url = https://github.com/Gundry-Consultancy/sbc-mcu-dut-autoattach.git
@@ -12,5 +12,5 @@
 	branch = main
 [submodule "vendor/wippersnapper-arduino"]
 	path = vendor/wippersnapper-arduino
-	url = https://github.com/tyeth-ai-assisted/adafruit-Adafruit_Wippersnapper_Arduino.git
+	url = https://github.com/adafruit/Adafruit_Wippersnapper_Arduino.git
 	branch = migrate-api-v2
