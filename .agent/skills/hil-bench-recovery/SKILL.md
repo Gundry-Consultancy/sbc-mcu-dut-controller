@@ -69,15 +69,22 @@ With `HIL_AVAIL_ACTIVE_PROBE` unset/true:
    device that is already there (you powered it by hand, a job left it on) is
    **never switched**: it heals with reason `present before power probe`
    (controller log + `availability.healed` audit-log row). Present but dmesg
-   shows USB errors → unhealthy, still no power switched.
+   shows USB errors for that busid / hub port → unhealthy, still no power
+   switched. tty node missing but `/sys/bus/usb/devices/<hub_port_path>`
+   there (bootloader, crashed firmware, no CDC) → unhealthy, **not switched**.
+   A pre-check that fails (SSH error/timeout, bridge error) is not "absent":
+   nothing is switched and the reason starts `presence pre-check failed`.
 2. **Absent → active probe.** `solenoid_channel` devices: power on → await
    enumeration ≤25s → dmesg clean → power **off** again. `power_control:
    bridge-port` devices: switched on and back to their observed prior port
    state (a port already on is only observed; a port whose state can't be read
    is never switched).
-3. **Restore rule.** Only an observed state is restored. A solenoid device that
-   was absent was off (or dead), so it goes back off: a board that only shows
-   up when powered is on on-demand power, and jobs power their own channel.
+3. **Restore rule.** Only an observed state is restored. A solenoid channel is
+   switched only when neither the tty node nor the USB device
+   (`hub_port_path`) is enumerated, i.e. the board was off, dead or unplugged;
+   it goes back off afterwards (on-demand power; jobs power their own
+   channel). Without a `hub_port_path` a powered board with no tty can't be
+   told from an off one, so give every solenoid device one.
 4. **Shared solenoid channel → never switched.** If two or more device records
    share a host + `solenoid_channel`, the probe only checks passively and logs
    a warning (reason `... shared with <ids>; power not switched ...`). It can

@@ -409,3 +409,156 @@ async def test_force_power_probe_round_trips_via_patch_and_topology_save(tmp_pat
     assert rows["plain-dut"]["force_power_probe"] == 1
     assert rows["flaky-hub-dut"]["force_power_probe"] == 0
 
+
+
+# --------------------------------------------------------------------------- #
+# powered but no tty node (bootloader / crashed firmware) -> not switched
+# --------------------------------------------------------------------------- #
+
+BUSID = "1-1.2"
+SYSFS = f"/sys/bus/usb/devices/{BUSID}"
+
+
+class NoTtyTransport(RecordingTransport):
+    """Board powered and enumerated (sysfs busid present) but with no tty node,
+    e.g. a UF2/BOOTSEL bootloader or crashed firmware."""
+
+    async def exec(self, argv: list[str], **kw: Any) -> Any:
+        res = await super().exec(argv, **kw)
+        if argv[:2] == ["test", "-e"] and argv[2] != SYSFS:
+            res.exit_status = 1  # the tty never shows up
+        return res
+
+
+class FailingTestTransport(RecordingTransport):
+    """``test -e`` fails at the transport (SSH drop / timeout) or with an odd exit."""
+
+    def __init__(self, *, powered: bool, exit_status: int | None = None) -> None:
+        super().__init__(powered=powered)
+        self.exit_status = exit_status
+
+    async def exec(self, argv: list[str], **kw: Any) -> Any:
+        if argv[:2] == ["test", "-e"]:
+            self.calls.append(" ".join(argv))
+            if self.exit_status is None:
+                raise ConnectionResetError("ssh connection lost")
+            res = await super().exec(["true"])
+            res.exit_status = self.exit_status
+            return res
+        return await super().exec(argv, **kw)
+
+
+def _solenoid_with_busid() -> dict[str, Any]:
+    return dict(_solenoid_device(), hub_port_path=BUSID)
+
+
+async def test_enumerated_without_tty_is_unhealthy_and_not_switched(no_sleep) -> None:
+    ssh = NoTtyTransport(powered=True)  # powered by hand, sitting in its bootloader
+    present, reason = await host_recovery.probe_device_presence(
+        _solenoid_with_busid(), _registry(ssh, FakeBridge())
+    )
+    assert present is False
+    assert reason is not None
+    assert f"USB device {BUSID} enumerated" in reason
+    assert "not switched" in reason
+    assert ssh.power_calls() == []
+    assert ssh.powered is True  # left on
+    assert f"test -e {SYSFS}" in ssh.calls
+
+
+async def test_absent_tty_and_absent_usb_device_still_gets_the_power_probe(no_sleep) -> None:
+    ssh = RecordingTransport(powered=False)
+    present, reason = await host_recovery.probe_device_presence(
+        _solenoid_with_busid(), _registry(ssh, FakeBridge())
+    )
+    assert (present, reason) == (True, None)
+    assert ssh.power_calls() == ON_OFF
+    assert f"test -e {SYSFS}" in ssh.calls
+
+
+async def test_reconcile_keeps_enumerated_without_tty_unavailable_without_power(
+    tmp_path, no_sleep
+) -> None:
+    db_path = str(tmp_path / "r.db")
+    await _seed(db_path, [_solenoid_with_busid()])
+    ssh = NoTtyTransport(powered=True)
+    probe = host_recovery.make_presence_probe(db_path, _registry(ssh, FakeBridge()))
+    await reconcile_once(db_path, probe=probe, max_attempts=3, window_s=180)
+    assert ssh.power_calls() == []
+    row = (await _rows(db_path))["mcu-solenoid"]
+    assert row["status"] == availability.STATUS_UNAVAILABLE
+    assert f"USB device {BUSID} enumerated" in row["unavailable_reason"]
+
+
+async def test_pre_check_transport_error_is_not_absence(no_sleep) -> None:
+    for exit_status in (None, 255):
+        ssh = FailingTestTransport(powered=True, exit_status=exit_status)
+        present, reason = await host_recovery.probe_device_presence(
+            _solenoid_with_busid(), _registry(ssh, FakeBridge())
+        )
+        assert present is False
+        assert reason is not None and "pre-check failed" in reason
+        assert "not switched" in reason
+        assert ssh.power_calls() == []
+        assert ssh.powered is True
+
+
+async def test_bridge_pre_check_error_switches_nothing(no_sleep) -> None:
+    fake = _off_bridge()
+    fake.fail_status = 500  # bridge answers, but every request errors
+    present, reason = await host_recovery.probe_device_presence(
+        _bridge_device(), _registry(RecordingTransport(powered=False), fake)
+    )
+    assert present is False
+    assert reason is not None and "pre-check failed" in reason
+    assert _port_posts(fake) == []
+
+
+# --------------------------------------------------------------------------- #
+# present-first dmesg check is scoped to the device's busid
+# --------------------------------------------------------------------------- #
+
+
+class OtherBoardDmesgTransport(RecordingTransport):
+    def __init__(self, *, powered: bool, dmesg: str) -> None:
+        super().__init__(powered=powered)
+        self.dmesg = dmesg
+
+    async def exec(self, argv: list[str], **kw: Any) -> Any:
+        res = await super().exec(argv, **kw)
+        if "dmesg" in " ".join(argv):
+            res.stdout = self.dmesg
+        return res
+
+
+def test_dmesg_line_matching_by_busid() -> None:
+    match = host_recovery._dmesg_line_is_for
+    assert match("usb 1-1.2: device descriptor read/64, error -71", "1-1.2")
+    assert match("usb 1-1-port2: unable to enumerate USB device", "1-1.2")
+    assert match("usb usb1-port3: Cannot enable", "1-3")
+    assert not match("usb 1-1.2.1: device descriptor read/64, error -71", "1-1.2")
+    assert not match("usb 1-1.3: device descriptor read/64, error -71", "1-1.2")
+    assert not match("usb 1-1-port3: unable to enumerate USB device", "1-1.2")
+
+
+async def test_present_device_ignores_old_errors_from_other_boards(no_sleep) -> None:
+    ssh = OtherBoardDmesgTransport(
+        powered=True, dmesg="usb 1-1.3: device descriptor read/64, error -71\n"
+    )
+    present, reason = await host_recovery.probe_device_presence(
+        _solenoid_with_busid(), _registry(ssh, FakeBridge())
+    )
+    assert (present, reason) == (True, PRESENT)
+    assert ssh.power_calls() == []
+
+
+async def test_present_device_with_its_own_port_errors_is_unhealthy(no_sleep) -> None:
+    ssh = OtherBoardDmesgTransport(
+        powered=True, dmesg="usb 1-1-port2: unable to enumerate USB device\n"
+    )
+    present, reason = await host_recovery.probe_device_presence(
+        _solenoid_with_busid(), _registry(ssh, FakeBridge())
+    )
+    assert present is False
+    assert reason is not None and "USB errors" in reason
+    assert ssh.power_calls() == []

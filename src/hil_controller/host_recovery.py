@@ -81,6 +81,41 @@ async def _node_present(transport: Any, node: str) -> bool:
     return getattr(res, "exit_status", 1) == 0
 
 
+async def _node_state(transport: Any, node: str) -> tuple[bool | None, str]:
+    """Three-state ``test -e`` for the presence-first pre-check.
+
+    Returns ``(True, "")`` when *node* exists, ``(False, "")`` when ``test``
+    says it does not (exit 1), and ``(None, detail)`` when the check itself
+    failed (SSH error, timeout, any other exit status). The pre-check must not
+    read a failed check as "absent": that would send a present board into the
+    on/off power probe.
+    """
+    try:
+        res = await asyncio.wait_for(transport.exec(["test", "-e", node]), timeout=10)
+    except Exception as exc:  # noqa: BLE001 — reported, never read as absence
+        return None, f"{type(exc).__name__}: {exc}".rstrip(": ")
+    status = getattr(res, "exit_status", None)
+    if status == 0:
+        return True, ""
+    if status == 1:
+        return False, ""
+    err = (getattr(res, "stderr", "") or "").strip()
+    return None, f"test -e exit {status}" + (f": {err}" if err else "")
+
+
+def usb_sysfs_node(device: dict[str, Any]) -> str | None:
+    """``/sys/bus/usb/devices/<hub_port_path>`` for a device that also has a
+    ``serial_port``, else None (without a ``serial_port`` the sysfs node is
+    already what :func:`presence_node` checks)."""
+    busid = device.get("hub_port_path")
+    if not busid or not device.get("serial_port"):
+        return None
+    busid = str(busid)
+    if busid.startswith("/"):
+        return None
+    return f"/sys/bus/usb/devices/{busid}"
+
+
 async def _await_node_present(
     transport: Any, node: str, *, timeout_s: float, poll_s: float = 1.0
 ) -> bool:
@@ -280,7 +315,12 @@ async def probe_device_presence(
        powered it, a job left it on, it is always-powered) is left exactly as
        it is: no power call, result ``(True, PRESENT_BEFORE_POWER)``. On an SSH
        host a present node with a dirty dmesg is reported unhealthy, still
-       without touching power.
+       without touching power. A solenoid device whose tty node is missing
+       but whose USB device (``/sys/bus/usb/devices/<hub_port_path>``) is
+       enumerated (UF2/BOOTSEL bootloader, crashed firmware, CDC not up) is
+       powered: it is reported unhealthy and its channel is not switched.
+       A pre-check that fails (SSH error, timeout, bridge unreachable) is not
+       "absent": nothing is switched and the error is the reason.
     2. Only an absent device gets the active probe: a solenoid device via
        :func:`validate_presence_active` (channel on -> check -> off) and a
        bridge-port device via :func:`validate_bridge_presence` (an observed
@@ -300,7 +340,7 @@ async def probe_device_presence(
     switch must not cut power to a channel that feeds other boards. Neither
     override does anything when ``active_power`` is off.
     """
-    from hil_controller.adapters.esp_usbip_bridge import BridgePortPower, bridge_power_force
+    from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, bridge_power_force
     from hil_controller.hosts.esp_bridge import bridge_client_of
 
     if transport_for is None:
@@ -324,7 +364,19 @@ async def probe_device_presence(
             return False, f"presence probe: no hub_port_path on bridge {host_id}"
         would_switch = active_power and bridge_power_force(device) is not None
         if would_switch and not forced:
-            if await BridgePortPower(bridge, str(busid)).present():
+            try:
+                bridge_present = await bridge.device_present(str(busid))
+            except EspBridgeError as exc:
+                log.warning(
+                    "presence probe: %s pre-check on bridge %s port %s failed (%s); "
+                    "power not switched",
+                    dev_id, host_id, busid, exc,
+                )
+                return False, (
+                    f"presence pre-check failed on bridge {host_id} port {busid} ({exc}); "
+                    "power not switched"
+                )
+            if bridge_present:
                 log.info(
                     "presence probe: %s on bridge %s port %s %s; power not switched",
                     dev_id, host_id, busid, PRESENT_BEFORE_POWER,
@@ -351,8 +403,26 @@ async def probe_device_presence(
         shared = list(shared_channel_with)
         per_device_force = bool(device.get("force_power_probe"))
         if not forced or (shared and not per_device_force):
-            if await _node_present(transport, node):
-                errors = await dmesg_usb_error_count(transport)
+            state, detail = await _node_state(transport, node)
+            if state is None:
+                log.warning(
+                    "presence probe: %s pre-check on %s failed (%s); solenoid channel %s "
+                    "not switched",
+                    dev_id, host_id, detail, channel,
+                )
+                return False, (
+                    f"presence pre-check failed on {host_id} ({detail}); "
+                    f"solenoid channel {channel} not switched"
+                )
+            if state:
+                # Scoped to this device's busid when known: no power was
+                # switched, so no fresh kernel lines push old errors from
+                # other boards out of the tail.
+                busid = device.get("hub_port_path")
+                errors = await dmesg_usb_error_count(
+                    transport,
+                    busid=str(busid) if busid and not str(busid).startswith("/") else None,
+                )
                 if errors:
                     return False, (
                         f"{errors} recent USB errors in {host_id} dmesg "
@@ -364,6 +434,34 @@ async def probe_device_presence(
                     dev_id, node, host_id, PRESENT_BEFORE_POWER, channel,
                 )
                 return True, PRESENT_BEFORE_POWER
+            # No tty node. A board in its UF2/BOOTSEL bootloader, with crashed
+            # firmware or with CDC not up yet is still powered and enumerated:
+            # check its USB device before treating it as off.
+            sysfs = usb_sysfs_node(device)
+            if sysfs is not None and sysfs != node:
+                usb_state, usb_detail = await _node_state(transport, sysfs)
+                if usb_state is None:
+                    log.warning(
+                        "presence probe: %s pre-check of %s on %s failed (%s); solenoid "
+                        "channel %s not switched",
+                        dev_id, sysfs, host_id, usb_detail, channel,
+                    )
+                    return False, (
+                        f"presence pre-check failed on {host_id} ({usb_detail}); "
+                        f"solenoid channel {channel} not switched"
+                    )
+                if usb_state:
+                    busid = device.get("hub_port_path")
+                    log.warning(
+                        "presence probe: %s USB device %s enumerated on %s but %s missing; "
+                        "solenoid channel %s not switched",
+                        dev_id, busid, host_id, node, channel,
+                    )
+                    return False, (
+                        f"USB device {busid} enumerated on {host_id} but {node} missing "
+                        "(bootloader, crashed firmware or no CDC; "
+                        f"{PRESENT_BEFORE_POWER}; solenoid channel {channel} not switched)"
+                    )
             if shared and not per_device_force:
                 log.warning(
                     "presence probe: %s absent, but solenoid channel %s on %s is shared "
@@ -419,11 +517,28 @@ def make_presence_probe(
     return _probe
 
 
-async def dmesg_usb_error_count(transport: Any, *, tail: int = 60) -> int:
+def _dmesg_line_is_for(line: str, busid: str) -> bool:
+    """True if a kernel line names USB device *busid* (``usb 1-1.2: ...``) or the
+    hub port it sits on (``usb 1-1-port2: ...``, used for enumeration failures
+    before the device gets a busid)."""
+    if f"usb {busid}:" in line:
+        return True
+    parent, sep, port = busid.rpartition(".")
+    if not sep:  # a root-hub port: 1-3 -> "usb usb1-port3:"
+        bus, sep, port = busid.partition("-")
+        parent = f"usb{bus}"
+    return bool(sep) and port.isdigit() and f"usb {parent}-port{port}:" in line
+
+
+async def dmesg_usb_error_count(
+    transport: Any, *, tail: int = 60, busid: str | None = None
+) -> int:
     """Count recent real USB-enumeration errors in the host's dmesg tail.
 
     Benign "new … device … using dwc_otg" lines are NOT counted (see
     :data:`USB_DMESG_ERROR_RE`). 0 = a clean bus; >0 = a dwc_otg/USB error storm.
+    With *busid*, only lines for that device or its hub port count, so an old
+    error from another board on a quiet host does not mark this one unhealthy.
     """
     try:
         res = await asyncio.wait_for(
@@ -432,6 +547,8 @@ async def dmesg_usb_error_count(transport: Any, *, tail: int = 60) -> int:
     except Exception:  # noqa: BLE001 — can't read dmesg = treat as unknown/clean
         return 0
     out = getattr(res, "stdout", "") or ""
+    if busid:
+        out = "\n".join(ln for ln in out.splitlines() if _dmesg_line_is_for(ln, busid))
     return len(USB_DMESG_ERROR_RE.findall(out))
 
 

@@ -89,19 +89,38 @@ the thin async wrapper that calls it on a timer.
      heals, and the reconciler logs and writes an `availability.healed`
      audit-log row with reason `present before power probe`. On an SSH host a
      present node with USB errors in dmesg is reported unhealthy, still
-     without switching power.
+     without switching power. The dmesg check counts only lines for the
+     device's own busid (`usb <hub_port_path>:`) or its hub port
+     (`usb 1-1-port2:`) when the device has a `hub_port_path`, else the whole
+     host's tail.
+   - **Enumerated without a tty → not switched.** If a solenoid device has a
+     `serial_port` and a `hub_port_path`, and the tty node is missing but
+     `/sys/bus/usb/devices/<hub_port_path>` exists, the board is powered and
+     enumerated without a serial port (UF2/BOOTSEL bootloader, crashed
+     firmware, CDC not up). It is reported unhealthy
+     (`USB device <busid> enumerated on <host> but <node> missing ...`) and
+     its channel is not switched.
+   - **A failed pre-check is not "absent".** If the pre-check itself fails
+     (SSH error or timeout, an unexpected `test -e` exit status, a bridge that
+     answers with an error), nothing is switched; the device is recorded
+     unavailable with `presence pre-check failed on <host> (<error>) ...` and
+     the reconciler tries again on its next pass.
    - **Absent → active probe.** Solenoid channel: on → await enumeration
      (≤25 s) → dmesg clean → off. Bridge port: the probe reads the port's
      power first. Already on → observe only and leave it on. Off → on → await
      the busid → off. **Unknown** (the bridge's hub listing failed or does not
      show the port) → passive check only, no power calls.
    - **Restore rule.** The probe only puts back the power state it observed.
-     A present device was not switched, so there is nothing to restore. An
-     absent device on a solenoid channel was off (or dead) before the probe,
-     so the channel goes back off: a device that only appears when powered is
-     on on-demand power, and its idle state is off (a job powers its own
-     channel). Solenoid channels have no state readback, so this inference is
-     the only one available. A bridge port is restored to its observed state.
+     A present device was not switched, so there is nothing to restore. A
+     solenoid channel has no state readback, so the probe infers it: it only
+     switches a channel when neither the tty node nor, if `hub_port_path` is
+     set, the USB device under `/sys/bus/usb/devices/` is there. Such a board
+     is not enumerated at all: it was off, or it is dead or unplugged. The
+     channel then goes back off after the probe (on-demand power: the idle
+     state is off, and a job powers its own channel). The inference is weaker
+     for a device with no `hub_port_path`: a powered board in a bootloader
+     with no tty looks the same as an unpowered one, so give every solenoid
+     device a `hub_port_path`. A bridge port is restored to its observed state.
    - **Shared solenoid channels are never switched.** If more than one device
      record has the same solenoid channel on the same host (key:
      `hub_host_id` or `host_id`, plus `solenoid_channel`; every status counts),
@@ -202,7 +221,6 @@ skipped.
 | `HIL_AVAIL_RETRY_ATTEMPTS` | `3` | self-rectify tries per temporary outage |
 | `HIL_AVAIL_RETRY_WINDOW_S` | `180` | window the tries are spread across |
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
-| `HIL_AVAIL_PROBE_RECOVERY` | `false` | allow a power-cycle recovery on the last retry |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
 | `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
 | `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery run `all_off → reboot → all_on` |
