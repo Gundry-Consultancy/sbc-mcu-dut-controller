@@ -110,7 +110,11 @@ class DevicePower:
             elif action == "off":
                 await self.impl.off()
             else:
-                await self.impl.off()
+                try:
+                    await self.impl.off()
+                except UmHubError:
+                    await self.impl.restore_on_after_failed_off()
+                    raise
                 try:
                     await asyncio.sleep(off_s)
                 finally:

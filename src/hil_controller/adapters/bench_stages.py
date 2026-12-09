@@ -880,7 +880,12 @@ async def _hub_power_cycle(
         return
     try:
         ctx.log_line(f"{bridge.label}: power off")
-        await bridge.off()
+        try:
+            await bridge.off()
+        except UmHubError:
+            if isinstance(bridge, UmHubPortPower):
+                await bridge.restore_on_after_failed_off()
+            raise
         await asyncio.sleep(off_s + post_off_s)
         ctx.log_line(f"{bridge.label}: power on")
         await bridge.on()

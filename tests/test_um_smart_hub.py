@@ -672,3 +672,100 @@ async def test_cascade_step_for_host_uses_the_db_ports(tmp_path, hub, no_sleep):
     assert row["subject"] == "power-up:rpi-hil003"
     assert json.loads(row["detail_json"])["requested"] == "on"
     assert await umh.um_hub_cascade_step(db, "no-such-host") == []
+
+
+# --------------------------------------------------------------------------- #
+# reply lost after the hub applied the switch                                 #
+# --------------------------------------------------------------------------- #
+
+
+async def test_lost_reply_records_the_real_state(hub):
+    hub.timeout_after_apply = True
+    records: list[dict] = []
+
+    async def audit(rec):
+        records.append(rec)
+
+    power = UmHubPortPower(UmSmartHubClient(BASE_URL), 2, audit=audit)
+    with pytest.raises(UmHubError):
+        await power.off()
+    assert hub.enabled[2] is False  # the hub did apply it
+    assert records[-1]["ok"] is False and records[-1]["after"]["enabled"] is False
+
+
+async def test_failed_cycle_never_leaves_the_dut_dark(hub, no_sleep):
+    hub.timeout_after_apply = True
+    power = UmHubPortPower(UmSmartHubClient(BASE_URL), 2)
+    with pytest.raises(UmHubError):
+        await power.power_cycle(off_s=0, settle_s=0)
+    assert hub.enabled[2] is True
+    assert [q["on"] for _p, q in hub.posts()] == ["0", "1"]
+
+
+async def test_failed_stage_cycle_restores_power(hub, no_sleep):
+    from hil_controller.adapters.bench_stages import BenchContext, StageError, _stage_power_cycle
+
+    hub.timeout_after_apply = True
+    ssh = LinkedHost(hub, 3)
+    ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
+                       device=_device())
+    with pytest.raises(StageError):
+        await _stage_power_cycle({"type": "power_cycle"}, ctx)
+    assert hub.enabled[3] is True
+
+
+async def test_failed_manual_cycle_restores_power(api, hub, no_sleep):
+    c, _db = api
+    hub.timeout_after_apply = True
+    r = await c.post("/v1/devices/mcu-c5/power", json={"action": "cycle", "off_s": 0})
+    assert r.status_code == 502
+    assert hub.enabled[3] is True
+
+
+async def test_web_ui_refuses_a_job_held_device(api, hub):
+    c, db = api
+    async with get_db(db) as conn:
+        await conn.execute(
+            "INSERT INTO jobs (id, state, assigned_device, created_at, request_json) "
+            "VALUES ('job-2', 'flashing', 'mcu-c5', '2026-12-09', '{}')"
+        )
+        await conn.commit()
+    r = await c.post("/ui/devices/mcu-c5/power/off")
+    assert "job-2" in r.text and hub.posts() == []
+
+
+async def test_reseed_keeps_a_patched_hub_that_fits_the_live_path(tmp_path):
+    """PATCH moved the DUT (path + port) without a topology save: a restart must
+    not pair the old YAML port with the new live path (that would seed NULL)."""
+    db, topo = await _seed(tmp_path, TOPO.split("  - id: mcu-bad", maxsplit=1)[0])
+    async with get_db(db) as conn:
+        await conn.execute(
+            "UPDATE devices SET power_hub_json=?, hub_port_path='1-1.1.1.6' WHERE id='mcu-c5'",
+            (json.dumps({"url": BASE_URL, "port": 5}),),
+        )
+        await conn.commit()
+    await seed_topology(db, str(topo))
+    async with get_db(db) as conn:
+        row = await (await conn.execute(
+            "SELECT power_hub_json FROM devices WHERE id='mcu-c5'")).fetchone()
+    assert json.loads(row["power_hub_json"]) == {"url": BASE_URL, "port": 5}
+
+
+async def test_live_topology_maker_hub_ports(tmp_path):
+    """run/topology.yaml: the six Smart USB Hub DUTs map API port n -> 1-1.1.1.<n+1>
+    and nothing points at the hub's controller (1-1.1.1.1)."""
+    repo = Path(__file__).resolve().parents[1]
+    db = str(tmp_path / "live.db")
+    await init_db(db)
+    await seed_topology(db, str(repo / "run" / "topology.yaml"))
+    async with get_db(db) as conn:
+        rows = [dict(r) for r in await (await conn.execute(
+            "SELECT id, hub_port_path, power_hub_json FROM devices "
+            "WHERE power_control='um-hub'")).fetchall()]
+        ctrl = await (await conn.execute(
+            "SELECT id FROM devices WHERE hub_port_path='1-1.1.1.1'")).fetchall()
+    assert len(rows) == 6 and not ctrl
+    for r in rows:
+        hub = json.loads(r["power_hub_json"])
+        assert r["hub_port_path"] == f"1-1.1.1.{hub['port'] + 1}"
+    assert sorted(json.loads(r["power_hub_json"])["port"] for r in rows) == [1, 2, 3, 4, 5, 6]

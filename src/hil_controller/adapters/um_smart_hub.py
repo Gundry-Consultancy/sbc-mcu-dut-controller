@@ -484,7 +484,14 @@ class UmHubPortPower:
         try:
             after = await self.client.set_port(self.n, on)
         except UmHubError as exc:
-            record.update(ok=False, error=str(exc), after=None)
+            # The hub may have applied the switch and lost the reply (Wi-Fi):
+            # record what the port really reads now, never an assumed state.
+            actual: dict[str, Any] | None = None
+            try:
+                actual = await self.read()
+            except UmHubError:
+                pass
+            record.update(ok=False, error=str(exc), after=_summary(actual))
             log.warning(
                 "um-hub switch FAILED: %s %s (%s, device %s): %s",
                 self.label, want, self.source, self.device_id, exc,
@@ -516,6 +523,16 @@ class UmHubPortPower:
     async def on(self) -> dict[str, Any]:
         return await self.switch(True)
 
+    async def restore_on_after_failed_off(self) -> None:
+        """After an ``off()`` that raised: if the port now reads OFF (the switch
+        was applied but its reply lost), switch it back ON. Best effort, audited.
+        Used by every cycle path so a failed cycle never leaves a DUT dark."""
+        if await self.is_on() is False:
+            try:
+                await self.on()
+            except UmHubError as exc:
+                log.warning("%s: restore on after a failed off failed: %s", self.label, exc)
+
     async def off(self) -> dict[str, Any]:
         return await self.switch(False)
 
@@ -541,7 +558,11 @@ class UmHubPortPower:
         if was_present is not None:
             self._say(f"power-cycle {self.label}: device {'present' if was_present else 'absent'}")
         started = time.monotonic()
-        await self.off()
+        try:
+            await self.off()
+        except UmHubError:
+            await self.restore_on_after_failed_off()
+            raise
         gone_ok = True
         try:
             if present is not None and was_present:

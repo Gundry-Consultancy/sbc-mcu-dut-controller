@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from hil_controller.auth.principal import Principal
 from hil_controller.auth.tokens import require_auth
 from hil_controller.db.connection import get_db
+from hil_controller.queue.worker import TERMINAL_STATES
 
 router = APIRouter(tags=["power"])
 Auth = Annotated[Principal, Depends(require_auth)]
@@ -44,12 +45,13 @@ async def _device(db_path: str, device_id: str) -> dict[str, Any]:
     return dict(row)
 
 
-async def _running_job(db_path: str, device_id: str) -> str | None:
+async def running_job(db_path: str, device_id: str) -> str | None:
+    """The id of a non-terminal job assigned to the device, else None."""
     async with get_db(db_path) as db:
         async with db.execute(
-            "SELECT id FROM jobs WHERE assigned_device = ? "
-            "AND state NOT IN ('finished','error','timeout','cancelled') LIMIT 1",
-            (device_id,),
+            f"SELECT id FROM jobs WHERE assigned_device = ? "
+            f"AND state NOT IN ({','.join('?' for _ in TERMINAL_STATES)}) LIMIT 1",
+            (device_id, *sorted(TERMINAL_STATES)),
         ) as cur:
             row = await cur.fetchone()
     return row["id"] if row else None
@@ -94,7 +96,7 @@ async def post_device_power(
 
     db_path: str = request.app.state.db_path
     device = await _device(db_path, device_id)
-    job = await _running_job(db_path, device_id)
+    job = await running_job(db_path, device_id)
     if job and not body.force:
         raise HTTPException(
             status_code=409,

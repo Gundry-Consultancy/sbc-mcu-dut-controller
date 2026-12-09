@@ -316,7 +316,13 @@ port). Device record:
   read-back on every switch and detect the DUT leaving and returning.
 - **Failures** (HTTP error, timeout, or a read-back that disagrees: the hub
   answers `200` and ignores a switch it does not accept) raise an infra error
-  and claim no state change.
+  and claim no state change. The port is re-read after a failure and the audit
+  records what it really reads (a reply lost over Wi-Fi can follow an applied
+  switch); a power-cycle whose OFF failed switches the port back on if it now
+  reads off, so a failed cycle never leaves a DUT dark.
+- **Moving a DUT** (new `hub_port_path` + `power_hub` by PATCH): save the
+  topology (`POST /v1/topology/save`). Until then a restart keeps the live
+  `power_hub` when the YAML one no longer fits the live `hub_port_path`.
 - **Audit**: every switch, from any path, writes `power.um_hub.switch`
   (`{source, device_id, url, n, usb_port, requested, before, after, ok,
   error}`) to `audit_log` and a `WARNING` log line.

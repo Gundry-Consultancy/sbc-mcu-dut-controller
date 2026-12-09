@@ -4924,6 +4924,7 @@ async def _solenoid_for_device(request: Request, device_id: str):
 
 async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLResponse:
     """UI on/off/cycle for a ``power_control`` device (um-hub or bridge-port)."""
+    from hil_controller.api.power import running_job
     from hil_controller.device_power import (
         DevicePowerError,
         NoPowerControlError,
@@ -4932,6 +4933,16 @@ async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLR
     )
 
     db_path: str = request.app.state.db_path
+    job = await running_job(db_path, str(device.get("id") or ""))
+    if job:
+        return _bench_result_panel(
+            ok=False,
+            title="Device is in use",
+            body_html=html.escape(
+                f"Running job {job} holds this device; power not switched. Cancel the job "
+                "first, or use POST /v1/devices/{id}/power with force=true."
+            ),
+        )
     try:
         power = resolve_device_power(
             device,

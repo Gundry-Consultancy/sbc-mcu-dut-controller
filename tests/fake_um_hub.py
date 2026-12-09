@@ -54,6 +54,8 @@ class FakeUmHub:
         self.stuck: set[int] = set()
         self.fail_status: int | None = None
         self.timeout = False
+        #: POST /api/port applies the switch, then the reply is lost (timeout).
+        self.timeout_after_apply = False
         self.s3_usb_connected = True
         self.uptime_s = 366
         self.calls: list[tuple[str, str, dict[str, str]]] = []
@@ -148,6 +150,8 @@ class FakeUmHub:
                     except ValueError:
                         n, on = 0, False
                     self._switch(n, on)
+                if self.timeout_after_apply:
+                    raise httpx.ReadTimeout("reply lost", request=request)
                 return httpx.Response(200, json=self._status())
             if path == "/api/hub/ports":
                 for n in range(1, 7):

@@ -214,7 +214,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     d.get("power_control"),
                     runtime_values["build_target"],
                     1 if d.get("force_power_probe") else 0,
-                    _seed_power_hub(d, runtime_values["hub_port_path"]),
+                    _seed_power_hub(d, runtime_values["hub_port_path"], existing),
                 ),
             )
             if existing:
@@ -386,20 +386,42 @@ async def _existing_device_row(db: aiosqlite.Connection, device_id: str) -> dict
     return dict(row) if row else None
 
 
-def _seed_power_hub(device: dict[str, Any], hub_port_path: str | None) -> str | None:
+def _seed_power_hub(
+    device: dict[str, Any], hub_port_path: str | None, existing: dict[str, Any] | None = None
+) -> str | None:
     """``power_hub`` as stored JSON; an invalid one is logged and not seeded.
 
     The Smart USB Hub's controller port (port 0 / USB port 1) and a port that
     does not match ``hub_port_path`` are refused here as well as in the API, so
     a YAML typo can never point power at the hub's own ESP32-S3.
+
+    ``hub_port_path`` is runtime-preserved, so a DUT moved by PATCH (new path +
+    new ``power_hub``) without ``POST /v1/topology/save`` would otherwise meet
+    its old YAML port on restart. When the YAML value does not fit the live path
+    but the live ``power_hub`` does, the live one is kept (and logged).
     """
-    from hil_controller.adapters.um_smart_hub import validate_device_power
+    from hil_controller.adapters.um_smart_hub import device_power_hub, validate_device_power
 
     try:
         hub = validate_device_power(
             device.get("power_control"), device.get("power_hub"), hub_port_path=hub_port_path
         )
     except ValueError as exc:
+        live = device_power_hub(existing) if existing else None
+        if live is not None:
+            try:
+                kept = validate_device_power(
+                    device.get("power_control"), live, hub_port_path=hub_port_path
+                )
+            except ValueError:
+                kept = None
+            if kept:
+                log.warning(
+                    "topology seed: device %s YAML power_hub does not fit the live "
+                    "hub_port_path %s (%s); kept the live power_hub %s (save the topology)",
+                    device.get("id"), hub_port_path, exc, kept,
+                )
+                return json.dumps(kept)
         log.error("topology seed: device %s power_hub not seeded: %s", device.get("id"), exc)
         return None
     return json.dumps(hub) if hub else None
