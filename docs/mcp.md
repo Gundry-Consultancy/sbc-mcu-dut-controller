@@ -100,6 +100,14 @@ emitted after their actual cloud assertion, not merely a boot/Wi-Fi banner.
 6. Stop on finished/failed/cancelled/error/timeout; inspect result and verdicts
    with `list_assets` / `read_asset`. Finished or skipped tests do not prove success.
 
+To send protobufs to the DUT, call `proto_send_stage` (read-only): give either
+`message_type` + `payload` (any v2 `ws.*` / v1 `wippersnapper.*` broker->device
+message) or `display_action` + `display` builder params, plus `echo`. It returns
+an `inject_protobuf` stage for the job's `params.stages` and a `params` dict with
+the `protobuf_ref` pin to merge into the job. The message itself is validated
+against the real protos inside the job, by its protoMQ; see `docs/api.md`
+"Sending protobufs". There is no tool to poke an already-running job yet.
+
 `cancel_job` invokes normal controller cleanup. Submissions are not automatically
 retried: a connection failure may occur after acceptance. Check existing jobs
 before retrying. `upload_firmware` and `read_asset` are bounded to 2 MiB; larger

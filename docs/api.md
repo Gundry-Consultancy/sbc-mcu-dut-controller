@@ -164,7 +164,7 @@ response is the updated detail. Edits live in the DB; a restart reseeds from
 | `print_boot_log` | dump `wipper_boot_out.txt` from the MSC (auto-inserted after the last `power_cycle`) | — |
 | `verify_checkin` | wait for the DUT to check in to the broker; logs `CHECKIN_VERDICT ok=true\|false` (lightweight smoke test, no injection) | `checkin_timeout_s` |
 | `inject_pixelwrite` | the #926/#927 regression: fire a v1 pixelWrite, detect crash-vs-graceful; logs `PIXELWRITE_VERDICT rebooted=true\|false` | `pin`, `color`, `checkin_timeout_s`, `observe_s` |
-| `inject_protobuf` | publish any `ws.signal.BrokerToDevice` to the DUT over the broker (protoMQ `POST /api/echo` on `<io_user>/ws-b2d/<uid>`); logs `INJECT_VERDICT published=true`. Use a convenience `kind` builder (e.g. `display_add_i8080`) or raw `payload_hex`. `display_add_i8080` takes `params.proto` = the firmware's display proto layout: `alpha.1` (UAT `ecdf1ab`), `alpha.2` (Protobuf#235), or `alpha.5` (Protobuf#246 / firmware #1191, **default**). `alpha.6` (Protobuf#247) fails the stage: #247 comments out the i8080 interface (a later protobuf PR reintroduces parallel interfaces as a pin list). Unknown values fail the stage; the chosen layout is logged | `kind`, `params`, `payload_hex`, `uid`, `settle_s` |
+| `inject_protobuf` | send one protobuf to the checked-in DUT through the job's protoMQ (`POST /api/echo`): `message_type` + `payload_json` (any v2 `ws.*` or v1 `wippersnapper.*` broker->device message, validated against the broker's imported protos and wrapped in its envelope / v1 subtopic), a whole `BrokerToDevice` as `payload_json` or `payload_hex`, or a builder `kind`: `display_add` / `display_write` / `display_modify` / `display_remove` (SPI TFT/EPD, I2C OLED/char LCD/LED backpack; `params.proto` `alpha.6` default, `alpha.5`, `v1`) or `display_add_i8080` (`alpha.1`/`alpha.2`/`alpha.5` default; `alpha.6` refused, #247 has no i8080). `echo` captures + decodes the broker's delivery and the device replies (`PROTO_ECHO`, `PROTO_SEND_VERDICT`, `proto-echo.jsonl` asset). Logs `INJECT_VERDICT published=true`. See [Sending protobufs](#sending-protobufs-generic-sender-display-builders-echo) | `message_type`, `payload_json`, `payload_hex`, `kind`, `params`, `echo`, `protobuf_ref`, `uid`, `topic`, `settle_s` |
 | `inject_i2c_probe` | fire a v2 I2C `Probe` (bare bus or one mux channel) at a checked-in DUT and capture the reply; logs `I2C_PROBE_VERDICT scan=… found=[0x..]` per scan | `pin_scl`, `pin_sda`, `addresses`, `mux_address`, `mux_channel` |
 | `inject_i2c_scan_v1` | v1-style full I2C scan; logs `I2C_SCAN_VERDICT port=<n> found=[0x..]` per port | `port` |
 | `inject_i2c_settings` | inject a component add + settings and read back its events; logs `I2C_SETTINGS_VERDICT label=… status=ok\|error\|no_event readings={…}` | `settings`, `label` |
@@ -423,6 +423,264 @@ broker's protos).
 The `protomq_ref` default is still `displays-v2-testing`, which
 `adafruit/protomq` `main` already contains. It flips to `main` after a bench
 check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
+
+---
+
+## Sending protobufs: generic sender, display builders, echo
+
+`inject_protobuf` is the one stage for "send this message to the checked-in
+DUT". Everything goes through the job's own protoMQ, so a message is encoded
+with exactly the protos that broker imported (`protobuf_ref` for v2, protoMQ's
+bundled `protobufs-v1` for v1) and published with `POST /api/echo`. Code:
+`adapters/proto_send.py`, `adapters/ws_display_json.py`,
+`adapters/protomq_launcher.py` (`SEND_JSON_JS`, `DECODE_FRAMES_JS`).
+
+### Generic send: `message_type` + `payload_json`
+
+Give any broker→device message by fully-qualified name and its JSON. protoMQ
+validates every field first (unknown fields, wrong enum names, wrong value types
+and two members of one oneof all fail the stage with the full field path, for
+example `ws.display.B2D.add.descriptor.spi.pin_dcx: unknown field of
+ws.display.SpiDescriptor (fields: spi, pinDc, pinSramCs, pinBusy, pinRst)`),
+then wraps the message in its envelope by looking it up in the schema:
+
+| `message_type` | sent as | topic |
+|---|---|---|
+| `ws.signal.BrokerToDevice` | itself | `<user>/ws-b2d/<uid>` |
+| `ws.display.B2D`, `ws.i2c.B2D`, `ws.digital.B2D`, … | `BrokerToDevice.<field>` | `<user>/ws-b2d/<uid>` |
+| `ws.display.Write`, `ws.i2c.Add`, … (one level down) | `BrokerToDevice.display.write`, … | `<user>/ws-b2d/<uid>` |
+| `wippersnapper.signal.v1.DisplayRequest`, `…I2CRequest`, … | itself | `<user>/wprsnpr/<uid>/signals/broker/<sub>` |
+| `wippersnapper.display.v1.DisplayWrite`, `wippersnapper.i2c.v1.I2CDeviceOutputWrite`, … | inside its `signals/broker/<sub>` request | same |
+
+Field names are protobufjs camelCase (`pinSck`, `configDisplay`); snake_case
+keys are accepted and mapped. Enums are names (`"DC_TFT"`) or numbers. A v2
+send goes to the uid `verify_checkin` saw (or waits for a v2 check-in); a v1
+send uses the v1 check-in uid (`verify_checkin` with `proto: v1` or `auto`
+keeps it separately) or waits for one.
+
+```json
+{"type": "inject_protobuf",
+ "message_type": "ws.display.B2D",
+ "payload_json": {"write": {"descriptor": {"spi": {"spi": {"pinSck": "D36", "pinCs": "D42"}}},
+                            "message": "Hello from the generic sender"}},
+ "echo": true}
+```
+
+`payload_json` alone (no `message_type`) is still a whole
+`ws.signal.BrokerToDevice`, and `payload_hex` still sends raw envelope bytes.
+
+### Display builders: `kind: display_add | display_write | display_modify | display_remove`
+
+Builders produce the JSON above for the common panels, then go through the
+same encoder. `params.proto` picks the layout (`params.api: v2 | v1` is the
+short form):
+
+| `proto` | protos | Add | `DisplayProperties` field 5 | Write / Remove |
+|---|---|---|---|---|
+| `alpha.6` (**default**, `api: v2`) | `api-v2` @ `7e536f8` (#247) | `descriptor` oneof `spi` / `i2c`; `DC_*` classes | `optional hide_status_bar`, sent **only** when hiding | `{descriptor, message}` / `{descriptor}` |
+| `alpha.5` | #246 head `0b22433` | `interfaceType`; `DISPLAY_CLASS_*`; SPI `bus` | plain `status_bar`, always sent | same |
+| `v1` | protoMQ `protobufs-v1` (Wippersnapper_Protobuf `master`) | SPI TFT/EPD: `DisplayRequest.displayAdd` (driver **enum**); I2C OLED / char LCD / LED backpack: `I2CRequest.reqI2cDeviceInit` output device picked by **component name**, integer pins | n/a | by `name` (SPI) or I2C address |
+
+**v1 I2C output devices are picked by component name**, not by driver chip:
+released firmware (`WipperSnapper_I2C.cpp`) compares `i2c_device_name` with
+its own list and answers anything else with `BUS_RESPONSE_UNSUPPORTED_SENSOR`.
+For `api: v1` the builder sends one of these names and refuses others:
+
+| `display_class` | v1 component names | v2 `driver` mapped for you |
+|---|---|---|
+| `char_lcd` | `chardisplay16x2`, `chardisplay20x4` | `charlcd` -> `chardisplay<columns>x<rows>` |
+| `led_backpack` | `quadalphanum`, `7seg` | same names |
+| `oled` (`ssd1306_config`) | `oled128x64default`, `oled128x64large`, `oled128x32default`, `oled128x32large`, `oled64x32default`, `oled64x32large`, `oled32x64large`, `fthrwingoled128x32`, `fthrwingoled128x32lg`; SH1107: `fthrwingoled128x64`, `fthrwingoled128x64lg` | `SSD1306` -> `oled<width>x<height>default`; `SH1107` -> `fthrwingoled128x64` |
+
+A v1 Write is matched by I2C address only, so its `driver` is optional.
+**Give `i2c.pin_scl` / `i2c.pin_sda` on the first I2C device Add after each
+boot**: v1 firmware initialises I2C port 0 from that Add's `i2c_bus_init_req`
+whenever the port is not up yet, so an Add without pins brings the bus up on
+pins 0 / 0. The builder can't know which Add is first; giving the pins on
+every Add is harmless.
+
+`display_add_i8080` (hand-encoded i8080 for alpha.1 / alpha.2 / alpha.5) is
+unchanged. alpha.1 / alpha.2 SPI and I2C displays have no builder: send them
+with `message_type` + `payload_json`.
+
+Builder params (snake_case; unknown keys fail the stage, naming the key). The
+builder params are checked by `validate_stages`: at submit for MCP
+`prepare_job` / `submit_job` and the web form, and for a plain `POST /v1/jobs`
+when the job starts (after firmware staging, before the first stage runs):
+
+| param | for | notes |
+|---|---|---|
+| `display_class` | add / modify (v1: all) | `tft`, `epd`, `oled`, `char_lcd`, `led_backpack` |
+| `name`, `driver`, `panel` | add | `driver` passes through untouched for v2 (`ST7789`, `UC8151`, `SSD1306`, `charlcd`, `quadalphanum`, …); v1 SPI needs `ST7789` / `SSD1680` / `ILI0373`; v1 I2C needs a component name (table above) |
+| `spi` | SPI panels | `{pin_sck (required), pin_mosi, pin_miso, pin_cs, pin_dc, pin_rst, pin_sram_cs, pin_busy}`; `pin_cs` is required for write / remove / modify (the firmware finds an SPI display by CS) |
+| `i2c` | I2C panels | `{pin_scl, pin_sda, address, mux_address, mux_channel}` (v1: `{address, port, pin_scl, pin_sda, frequency}`, pins as `33` or `"D33"`) |
+| `width`, `height`, `rotation`, `text_size` | TFT / OLED / EPD add | |
+| `status_bar` / `hide_status_bar` | TFT / OLED / EPD add | default shown; alpha.6 sends `hideStatusBar: true` only to hide |
+| `mode` | EPD add | `mono`, `grayscale4`, `tricolor`, `quadcolor` (alpha.6). The protos have all four, but firmware #1197 (`adopt-protobuf-247`) rejects every mode except `mono` / `grayscale4`, so a `tricolor` / `quadcolor` Add fails on the device |
+| `rows`, `columns` | char LCD add | default 2 × 16 |
+| `brightness`, `alignment` | LED backpack add | 0–15, `left` / `right` |
+| `message` | write (required); add (optional initial write) | |
+| `previous` | modify | old `{spi}` / `{i2c}` to remove; default = the new one |
+
+Write / Remove / Modify must carry the **same** `spi` / `i2c` block as the Add:
+the firmware matches a display by its descriptor. A display builder also
+checks the broker's imported `VERSION` and fails when it does not match the
+layout (`alpha.6` needs `2.0.0-alpha.6`), so a mispinned job stops with a
+message rather than sending bytes the firmware misreads
+(`allow_layout_mismatch: true` overrides).
+
+### Echo: `echo: true`
+
+With `echo` the stage subscribes to the device's topics before publishing
+(`<user>/ws-b2d/<uid>` + `<user>/ws-d2b/<uid>`, or `<user>/wprsnpr/<uid>/#` for
+v1), waits `settle_s`, publishes, collects every frame for `timeout_s`, and
+decodes them all with the job's protoMQ `decodeByTopic`. It logs:
+
+```
+PROTO_ECHO dir=b2d t=0.012s topic=hil/ws-b2d/<uid> type=BrokerToDevice {"display":{"add":{…}}}
+PROTO_ECHO dir=d2b t=1.204s topic=hil/ws-d2b/<uid> type=DeviceToBroker {"error":{…}}
+PROTO_SEND_VERDICT label=display_add published=true echoed=true replies=1 errors=1 api=v2 topic=…
+```
+
+and appends a record (`sent_json`, `sent_hex`, `echo`, `replies`, `errors`,
+`broker_other`) to the **`proto-echo.jsonl`** job asset. The job `result` stays
+the usual string; the echo evidence is these log lines and the asset.
+
+`echo` takes `true` or `{timeout_s: 5, settle_s: 0.5, expect_reply: false,
+fail_on_error: true}`. `timeout_s` defaults to 5 s, or 20 s for an EPD
+display Add / Modify (`display_class: epd`): an e-paper init and first refresh
+can take longer than 5 s before the firmware reports a failure, and a reply
+after the window is missed (`errors=0`). An EPD Write carries no
+`display_class`, so give it `echo: {timeout_s: 20}` yourself. Replies are tied
+to the send: frames that arrive before the publish (other D2B traffic, a late
+`ws.error` from an earlier stage) are dropped and logged as
+`PROTO_ECHO ignored N frame(s) that arrived before the send`. Every frame
+after the publish still counts, so unrelated traffic in the window (telemetry,
+sensor events) can show up as a reply; read `replies` with that in mind. The
+`proto-echo.jsonl` record is masked like the logs. The stage fails when the broker never delivered the
+sent message, when `expect_reply` is set and the device said nothing, or when
+the device answered with a `ws.error` (unless `fail_on_error: false`);
+`soft: true` logs and carries on. **A v2 display Add / Write has no D2B
+acknowledgement** (`DeviceToBroker` has no display arm), so "echoed, no
+replies" is the normal v2 success; only failures come back. v1 answers with a
+`DisplayResponse` / `I2CResponse`, so `expect_reply: true` suits v1.
+
+### Smoke tests (copy-paste)
+
+Feather ESP32-S3 Reverse TFT (ST7789 240×135 on SPI) Add + Write, alpha.6:
+
+```json
+{
+  "target": {"device": {"id": "mcu-feather-esp32s3-revtft"}, "pool": "public"},
+  "script": "firmware-bench",
+  "params": {
+    "firmware": {"path": "<path from POST /v1/firmware: an alpha.6 WipperSnapper build>"},
+    "protobuf_ref": "7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8",
+    "window_minutes": 0,
+    "stages": [
+      {"type": "enter_bootloader"},
+      {"type": "erase", "before": "no_reset", "after": "no_reset"},
+      {"type": "flash", "offset": "0x0", "before": "no_reset", "after": "no_reset"},
+      {"type": "verify", "before": "no_reset", "after": "no_reset"},
+      {"type": "power_cycle"},
+      {"type": "write_secrets_msc"},
+      {"type": "power_cycle"},
+      {"type": "verify_checkin", "proto": "v2"},
+      {"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
+       "params": {"display_class": "tft", "name": "tft0", "driver": "ST7789",
+                  "panel": "adafruit-reverse-tft",
+                  "spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
+                          "pin_dc": "D40", "pin_rst": "D41"},
+                  "width": 240, "height": 135, "rotation": 1, "text_size": 2}},
+      {"type": "inject_protobuf", "kind": "display_write", "echo": true, "settle_s": 5,
+       "params": {"spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
+                          "pin_dc": "D40", "pin_rst": "D41"},
+                  "message": "HIL generic sender\nReverse TFT S3 OK"}}
+    ]
+  },
+  "secrets": {"IO_USERNAME": "hil", "IO_KEY": "hil", "WIFI_SSID": "free4all", "WIFI_PASSWORD": "password"},
+  "timeouts": {"total_s": 1200}
+}
+```
+
+Metro ESP32-S2 + 16×2 character LCD on the MCP23008 I2C backpack at `0x20`
+(SDA GPIO33, SCL GPIO34), Add + Write, alpha.6:
+
+```json
+{
+  "target": {"device": {"id": "mcu-metro-lcd-16x2"}, "pool": "public"},
+  "script": "firmware-bench",
+  "params": {
+    "firmware": {"path": "<path from POST /v1/firmware: an alpha.6 WipperSnapper build>"},
+    "protobuf_ref": "7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8",
+    "window_minutes": 0,
+    "stages": [
+      {"type": "enter_bootloader"},
+      {"type": "erase", "before": "no_reset", "after": "no_reset"},
+      {"type": "flash", "offset": "0x0", "before": "no_reset", "after": "no_reset"},
+      {"type": "verify", "before": "no_reset", "after": "no_reset"},
+      {"type": "power_cycle"},
+      {"type": "write_secrets_msc"},
+      {"type": "power_cycle"},
+      {"type": "verify_checkin", "proto": "v2"},
+      {"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
+       "params": {"display_class": "char_lcd", "name": "charlcd16x2", "driver": "charlcd",
+                  "i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+                  "rows": 2, "columns": 16}},
+      {"type": "inject_protobuf", "kind": "display_write", "echo": true, "settle_s": 5,
+       "params": {"i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+                  "message": "HIL generic send\nMetro S2 LCD OK"}}
+    ]
+  },
+  "secrets": {"IO_USERNAME": "hil", "IO_KEY": "hil", "WIFI_SSID": "free4all", "WIFI_PASSWORD": "password"},
+  "timeouts": {"total_s": 1200}
+}
+```
+
+v2 pin strings
+resolve by skipping the non-numeric prefix (`"D33"` → 33, firmware
+`ws_helper_pins.h`), so `"33"` and `"GPIO33"` mean the same pin.
+
+The controller cannot tell which layout a firmware speaks, only which protos
+the broker imported. alpha.6 firmware: draft
+adafruit/Adafruit_Wippersnapper_Arduino#1197, branch `adopt-protobuf-247`
+(base `migrate-api-v2`), has `src/protos/VERSION` = `2.0.0-alpha.6`; build it
+for the smoke jobs above. Its EPD support is `mono` / `grayscale4` only.
+Firmware that speaks **alpha.5** (Arduino #1191-era
+`display-proto-246` builds): add `"proto": "alpha.5"` to each stage's `params` and pin
+`"protobuf_ref": "0b22433bef7655042d49152670fbc0afad296e13"`. **v1** firmware
+(released WipperSnapper): `"api": "v1"` in `params`, `verify_checkin` with
+`"proto": "v1"`. v1 has no `panel` or status bar (drop them; `driver: ST7789`
+maps to the v1 enum), and its Write / Remove go by name or address, so give
+them `display_class` plus `name` (SPI) or `i2c.address` (I2C). The char LCD
+goes as an I2C output device (`I2CRequest`) named `chardisplay16x2` (the
+builder maps `driver: charlcd` with 2 rows × 16 columns to it), and its Add
+needs `i2c.pin_scl` / `i2c.pin_sda` when it is the first I2C device since
+boot (see the v1 I2C table).
+
+The `proto_send_stage` MCP tool builds these stages (and the `protobuf_ref`
+pin) for `submit_job`'s `params.stages` and checks the display params; it does
+not touch hardware.
+
+### Pinning protos per job vs syncing a persistent broker
+
+- **Per-job broker (firmware-bench, and pytest-suite with
+  `params.protomq.launch_on: controller`)**: set `params.protobuf_ref` (full
+  SHA, see the table above) and optionally `params.protomq_ref`. The job clones,
+  imports and builds that pair; `BUILD_SOURCE` / `PROTOBUF_IMPORT_VERDICT` in
+  `protomq.log` record what was used. A stage may assert it with
+  `"protobuf_ref": "7e536f8"` (prefix or ref name); a mismatch fails the stage
+  (one broker per job, so a stage cannot switch protos).
+- **Persistent broker** (a long-lived protoMQ checkout such as the Tachyon's
+  `PROTOMQ_PATH`, see `tachyon-setup-and-resume.md`): nothing re-imports it per
+  job. Sync it by hand when the firmware's layout changes: check out the
+  wanted ref in the sibling `../Wippersnapper_Protobuf`, then in the protoMQ
+  checkout run `npm run import-protos && npm run build-web` and restart the
+  broker. `cat ../Wippersnapper_Protobuf/VERSION` must match the firmware's
+  `src/protos/VERSION`.
+- The v1 protos are **not** re-imported: protoMQ ships `protobufs-v1/bundle.json`
+  (no `protobufSourceV1` in `.env.example.json`). Pick a `protomq_ref` whose
+  bundle matches the v1 firmware.
 
 ---
 

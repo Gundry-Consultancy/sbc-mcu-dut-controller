@@ -1,0 +1,20 @@
+{
+  "api-v2-alpha.6-7e536f8.desc": {
+    "repo": "https://github.com/adafruit/Wippersnapper_Protobuf",
+    "sha": "7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8",
+    "version": "2.0.0-alpha.6",
+    "what": "Protobuf#247 merge commit (api-v2 as of 2026-12-09)"
+  },
+  "api-v2-alpha.5-0b22433.desc": {
+    "repo": "https://github.com/adafruit/Wippersnapper_Protobuf",
+    "sha": "0b22433bef7655042d49152670fbc0afad296e13",
+    "version": "2.0.0-alpha.5",
+    "what": "Protobuf#246 head"
+  },
+  "v1-protomq-9e2e1bf.desc": {
+    "repo": "https://github.com/adafruit/protomq",
+    "sha": "9e2e1bf30f38e5b4cb86e8204ed20185ed7dfd99",
+    "path": "protobufs-v1",
+    "what": "protoMQ's bundled V1 protos (Wippersnapper_Protobuf master, nanopb stripped)"
+  }
+}

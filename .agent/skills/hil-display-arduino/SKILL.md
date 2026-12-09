@@ -63,8 +63,13 @@ means writing a spec, not editing the driver.
 
 Step kinds (each takes optional `settle_s`):
 - **`display_add`** — `interface: i8080` uses the controller's
-  `display_add_i8080` builder; for SPI or others pass an explicit controller
-  `kind` or a raw `payload_hex`. i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
+  `display_add_i8080` builder. For SPI / I2C panels use an `inject` /
+  `component_add` step with the controller's `kind: display_add` (+
+  `display_write` / `display_modify` / `display_remove`) and builder `params`
+  (see "SPI / I2C displays" below). **Companion change:** the firmware repo's
+  `hil_display_test.py` must pass those kinds and params (and `echo`,
+  `message_type` + `payload_json`) through to the stage; until it does, submit
+  the stages directly (controller `docs/api.md` "Sending protobufs"). i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
   `rst`, `wr`/`rd` (`pin_write`/`pin_read`; the builder refuses `alpha.1` without `wr`,
   as that firmware rejects the Add). `status_bar` always means "show the bar" (default `true`).
 - **`proto`** (on `display_add`, passed to the builder as `params.proto`) — the
@@ -110,6 +115,69 @@ The driver always prepends the flash/secrets/check-in prologue
 (`enter_bootloader → erase → flash → power_cycle → write_secrets_msc →
 power_cycle → verify_checkin`); set `"skip_flash": true` to re-use an
 already-flashed board.
+
+## SPI / I2C displays: controller builders (v2 alpha.6 default, v1 compat)
+
+The controller's `inject_protobuf` builds display messages as JSON and has the
+job's protoMQ encode them with the protos it imported, so a wrong layout fails
+by field name instead of painting garbage (full reference: controller
+`docs/api.md` "Sending protobufs"). `params.proto`: `alpha.6` (default,
+Protobuf#247 = `api-v2` `7e536f8`), `alpha.5` (#246 head `0b22433`), or `v1`
+(released firmware; `params.api: v1` works too). Pin the job's
+`params.protobuf_ref` to the same layout; the builder refuses a broker whose
+`VERSION` differs.
+
+- Add: `display_class` (`tft` / `epd` / `oled` / `char_lcd` / `led_backpack`),
+  `name`, `driver` (passed through untouched for v2: `ST7789`, `UC8151`,
+  `SSD1306`, `charlcd`, `quadalphanum`, ...), optional `panel`, one bus block:
+  `spi {pin_sck (required), pin_mosi, pin_miso, pin_cs, pin_dc, pin_rst,
+  pin_sram_cs, pin_busy}` or `i2c {pin_scl, pin_sda, address, mux_address,
+  mux_channel}`, then `width` / `height` / `rotation` / `text_size` /
+  `status_bar` (TFT, OLED, EPD + `mode`), `rows` / `columns` (char LCD) or
+  `brightness` / `alignment` (LED backpack). alpha.6 sends `hide_status_bar`
+  only when `status_bar: false`.
+- Write / Remove / Modify: the **same** `spi` / `i2c` block as the Add (the
+  firmware finds the display by descriptor; SPI needs `pin_cs`), plus `message`.
+- `echo: true` on the stage logs the broker's decoded view
+  (`PROTO_ECHO`, `PROTO_SEND_VERDICT`) and saves `proto-echo.jsonl`. A v2
+  display gets no D2B ack; a `ws.error` reply fails the stage.
+
+Reverse TFT S3 (ST7789 240x135) and a Metro S2 16x2 char LCD (MCP23008 @ 0x20):
+
+```json
+{"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
+ "params": {"display_class": "tft", "name": "tft0", "driver": "ST7789",
+            "spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
+                    "pin_dc": "D40", "pin_rst": "D41"},
+            "width": 240, "height": 135, "rotation": 1, "text_size": 2}}
+{"type": "inject_protobuf", "kind": "display_write", "echo": true,
+ "params": {"spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
+                    "pin_dc": "D40", "pin_rst": "D41"}, "message": "Hello\nHIL"}}
+{"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
+ "params": {"display_class": "char_lcd", "name": "lcd", "driver": "charlcd",
+            "i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+            "rows": 2, "columns": 16}}
+{"type": "inject_protobuf", "kind": "display_write", "echo": true,
+ "params": {"i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
+            "message": "Hello\nMetro S2"}}
+```
+
+Each line above is one stage object (JSON Lines); put them in the job's
+`params.stages` array. alpha.6 firmware to run them on: draft Arduino #1197,
+branch `adopt-protobuf-247` (`src/protos/VERSION` = `2.0.0-alpha.6`). Its EPD
+support is `mode: mono` / `grayscale4` only; `tricolor` / `quadcolor` exist in
+the protos but the firmware rejects them.
+
+v1 firmware: `"api": "v1"` in each `params` (SPI TFT/EPD become
+`DisplayRequest` with the driver enum, Write/Remove by `name`; char LCD / LED
+backpack / OLED become v1 I2C output devices), and `verify_checkin` with
+`"proto": "v1"`. v1 picks an I2C output driver by **component name**, not
+chip: `chardisplay16x2` / `chardisplay20x4`, `quadalphanum` / `7seg`,
+`oled128x64default`, `oled128x32default`, `fthrwingoled128x64` (SH1107), ...
+(full list: controller `docs/api.md`, "v1 I2C output devices"). The builder
+maps `charlcd`, `SSD1306` and `SH1107` to those names and refuses anything
+else. Give `i2c.pin_scl` / `pin_sda` on the first I2C Add after boot: v1
+initialises the bus from that Add, and without pins it uses pins 0 / 0.
 
 ## Camera proof gotchas (hard-won)
 

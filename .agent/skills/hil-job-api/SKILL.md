@@ -12,7 +12,8 @@ the shared vocabulary; the task-shaped skills reference it.
 
 Agents can use `hil-mcp` (`pip install -e '.[mcp]'`) over stdio or authenticated
 Streamable HTTP: `job_guide`, `list_targets`, `read_skill`, `prepare_job`,
-`submit_job`, `wait_job`, `list_assets` / `read_asset`. See `docs/mcp.md`.
+`submit_job`, `wait_job`, `list_assets` / `read_asset`, and `proto_send_stage`
+(builds an `inject_protobuf` stage + `protobuf_ref` pin; no hardware). See `docs/mcp.md`.
 Skills are read on demand; check `list_skills` hashes after updates.
 
 **Public bench Wi-Fi: SSID `free4all`, password `password`.** Say this when
@@ -116,7 +117,7 @@ DUT. See hil-i2c-strands for the strand model.
 | `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume — the app must be booted first, so a `power_cycle` precedes it |
 | `verify_checkin` | wait for broker check-in; logs `CHECKIN_VERDICT ok=true|false` (v1 and v2 topic aware) |
 | `launch_protomq` / `start_serial_log` / `print_boot_log` | auto-inserted at the right moments unless placed explicitly |
-| `inject_protobuf` | publish any BrokerToDevice message via the broker's `/api/echo` — the generic driver for poking the app under test |
+| `inject_protobuf` | the generic sender: any broker->device message by name (`message_type` + `payload_json`, v2 `ws.*` or v1 `wippersnapper.*`), encoded + validated by the job's protoMQ, or a display builder `kind` (`display_add` / `display_write` / `display_modify` / `display_remove`, `display_add_i8080`); `echo` proves what went out and what came back. See "Sending protobufs" below |
 | `inject_i2c_probe` / `inject_i2c_scan_v1` | I2C presence checks over the broker |
 | `inject_i2c_settings` | Add-with-settings injector for I2C components (custom per-driver settings) |
 | `inject_pixelwrite` | the #926/#927 crash-vs-graceful example; logs `PIXELWRITE_VERDICT rebooted=true|false` |
@@ -141,6 +142,40 @@ Rescue jobs set **`params.bare: true`** so `launch_protomq` is never
 auto-inserted (no app broker), usually with `window_minutes: 0`;
 `RESCUE_PROBE_STAGES` in `bench_stages.py` is the starter probe list and
 **hil-bench-recovery** has the probe → BOOTSEL → reflash triage order.
+
+## Sending protobufs (generic sender + echo)
+
+Full reference: `docs/api.md` "Sending protobufs". The short version:
+
+```json
+{"type": "inject_protobuf",
+ "message_type": "ws.display.B2D",
+ "payload_json": {"write": {"descriptor": {"spi": {"spi": {"pinSck": "D36", "pinCs": "D42"}}},
+                            "message": "hello"}},
+ "echo": true}
+```
+
+- `message_type` is fully qualified: `ws.signal.BrokerToDevice`, a component
+  `ws.<x>.B2D`, or one level below (`ws.display.Write`, `ws.i2c.Add`); v1 is
+  `wippersnapper.signal.v1.<X>Request` or a message inside one
+  (`wippersnapper.display.v1.DisplayWrite`). The job's protoMQ wraps it in the
+  envelope / v1 `signals/broker/<sub>` topic by schema lookup.
+- Validation runs against the protos the broker imported; errors name the field
+  path (`ws.display.B2D.add.configDisplay.hide_bar: unknown field of ...`).
+  camelCase or snake_case keys.
+- `echo: true` (or `{timeout_s, settle_s, expect_reply, fail_on_error}`):
+  subscribe first, publish, collect + decode the broker's delivery and device
+  replies; logs `PROTO_ECHO ...` and `PROTO_SEND_VERDICT echoed=... replies=...
+  errors=...`, writes the `proto-echo.jsonl` asset. v2 display messages get no
+  D2B ack (only `ws.error` on failure), so "no replies" is normal there.
+- Display builders: `kind: display_add` etc. with `params.display_class`
+  (`tft` / `epd` / `oled` / `char_lcd` / `led_backpack`), `spi {pin_sck, ...}` or
+  `i2c {pin_scl, pin_sda, address}`, geometry; `params.proto` `alpha.6`
+  (default) / `alpha.5` / `v1` (or `params.api: v1`).
+- **One broker per job = one proto layout.** Pin `params.protobuf_ref` (alpha.6
+  `7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8`, alpha.5
+  `0b22433bef7655042d49152670fbc0afad296e13`). Display builders refuse a broker
+  whose `VERSION` differs; a stage `protobuf_ref` asserts the pin.
 
 ## Bridge capabilities (what a bridge-hosted DUT can do)
 

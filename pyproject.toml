@@ -40,6 +40,9 @@ test = [
     "httpx>=0.27",
     "respx>=0.21",
     "numpy>=1.24",
+    # Display / generic-sender tests encode against real .proto descriptor sets
+    # (tests/fixtures/protos).
+    "protobuf>=4.25",
 ]
 lint = [
     "ruff>=0.4",

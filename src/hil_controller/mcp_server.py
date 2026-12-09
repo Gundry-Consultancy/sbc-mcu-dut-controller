@@ -13,7 +13,7 @@ import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -270,6 +270,37 @@ def create_server(
         request = build_job(job)
         client.secret_values.update(v.get_secret_value() for v in job.secrets.values())
         return await client.request("POST", "/v1/jobs", json=request)
+
+    @server.tool(annotations=READ_ONLY)
+    def proto_send_stage(
+        message_type: str | None = None,
+        payload: dict[str, Any] | None = None,
+        display_action: Literal["add", "write", "modify", "remove"] | None = None,
+        display: dict[str, Any] | None = None,
+        proto: str | None = None,
+        api: Literal["v1", "v2"] | None = None,
+        protobuf_ref: str | None = None,
+        echo: bool | dict[str, Any] = False,
+        settle_s: float = 0.0,
+    ) -> dict[str, Any]:
+        """Build an inject_protobuf stage to add to submit_job params.stages (no hardware).
+
+        Generic send: message_type (e.g. ws.display.B2D, ws.i2c.B2D,
+        wippersnapper.signal.v1.DisplayRequest) + payload (camelCase or snake_case
+        JSON); the job's protoMQ validates and wraps it. Display: display_action
+        add/write/modify/remove + display params (display_class tft/epd/oled/
+        char_lcd/led_backpack, name, driver, spi{pin_sck,...} or i2c{pin_scl,
+        pin_sda,address}, width/height/...); proto alpha.6 (default), alpha.5 or
+        v1. echo=true records the broker's decoded view and device replies.
+        Merge the returned params (protobuf_ref pin) into the job params.
+        """
+        from hil_controller.adapters.proto_send import build_send_stage
+
+        return build_send_stage(
+            message_type=message_type, payload=payload, display_action=display_action,
+            display=display, proto=proto, api=api, protobuf_ref=protobuf_ref, echo=echo,
+            settle_s=settle_s,
+        )
 
     @server.tool(annotations=MUTATING)
     async def upload_firmware(filename: str, content_base64: str) -> Any:
