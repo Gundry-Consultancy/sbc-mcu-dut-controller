@@ -74,7 +74,11 @@ from hil_controller.adapters.msc_secrets import (
 )
 from hil_controller.adapters.serial_capture import SerialWriteError, write_serial_bytes
 from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter, SolenoidHubError
-from hil_controller.adapters.ws_checkin_identity import CheckinExpectation, parse_boot_out
+from hil_controller.adapters.ws_checkin_identity import (
+    CheckinExpectation,
+    parse_boot_out,
+    same_mac,
+)
 from hil_controller.adapters.ws_i2c_inject import WsI2cInjectError, WsI2cProbeInjector
 from hil_controller.adapters.ws_signal_inject import WsInjectError, WsSignalInjector
 from hil_controller.redact import mask_values
@@ -247,6 +251,14 @@ class BenchContext:
     #: accept only this DUT's uid on a broker other boards also reach.
     dut_board_id: str = ""
     dut_mac: str = ""
+    #: ``time.monotonic()`` when a stage last reset the DUT (see
+    #: :func:`_stage_resets_dut`), and whether that happened while this job's
+    #: broker was up. A DUT reset on a running broker may still be listed in
+    #: protoMQ's ``state/clients`` from its old session, so check-in watchers
+    #: then require a fresh check-in (:func:`_require_fresh_checkin`).
+    #: ``launch_protomq`` clears the flag: a new broker has no old sessions.
+    last_reset_at: float = 0.0
+    reset_since_broker: bool = False
     #: Set once a 1200-baud touch has asked the DUT to reboot into its
     #: bootloader (bootloader_touch, or enter_bootsel without a BOOTSEL
     #: solenoid). An RP2 in BOOTSEL has no CDC node, so picotool_rescue then
@@ -907,6 +919,7 @@ def _checkin_expectation(ctx: BenchContext, stage: dict[str, Any]) -> CheckinExp
     if stage.get("match_identity") is False:
         return CheckinExpectation()
     dev = ctx.device or {}
+    _check_boot_identity_against_record(ctx, dev)
     board = stage.get("expect_board_id") or ctx.dut_board_id or dev.get("ws_board_id")
     mac = stage.get("expect_mac") or ctx.dut_mac or dev.get("mac_address") or dev.get("mac")
     return CheckinExpectation(
@@ -916,20 +929,117 @@ def _checkin_expectation(ctx: BenchContext, stage: dict[str, Any]) -> CheckinExp
     )
 
 
+def _check_boot_identity_against_record(ctx: BenchContext, dev: dict[str, Any]) -> None:
+    """Fail when the boot_out identity and the device record name different boards.
+
+    The boot_out is found through ``msc_filter``; a filter that points at another
+    board's drive (rpi-hil003 QT Py, fixed in #49) would otherwise make the
+    watcher adopt that board's identity, reject the real DUT and accept the
+    other one. Only fields present on both sides are compared; MACs match in
+    either byte order (WiFiNINA reports it reversed).
+    """
+    rec_board = str(dev.get("ws_board_id") or "").strip()
+    rec_mac = str(dev.get("mac_address") or dev.get("mac") or "").strip()
+    seen: list[str] = []
+    want: list[str] = []
+    if ctx.dut_board_id and rec_board and ctx.dut_board_id.strip() != rec_board:
+        seen.append(f"board={ctx.dut_board_id}")
+        want.append(f"board={rec_board}")
+    if ctx.dut_mac and rec_mac and same_mac(ctx.dut_mac, rec_mac) is False:
+        seen.append(f"mac={ctx.dut_mac}")
+        want.append(f"mac={rec_mac}")
+    if seen:
+        raise StageError(
+            f"boot_out identity {' '.join(seen)} doesn't match record {' '.join(want)} "
+            f"(check msc_filter; this job read wipper_boot_out.txt via "
+            f"msc_filter={ctx.msc_filter or '(unset)'})"
+        )
+
+
+def _flag(value: Any) -> bool:
+    """A stage boolean that may arrive as a string from a form or shell caller."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+#: Stage types that reboot (or may reboot) the DUT. Recorded in
+#: :attr:`BenchContext.last_reset_at` by :func:`_note_reset`.
+RESET_STAGE_TYPES: frozenset[str] = frozenset({
+    "power_cycle",
+    "flash",
+    "erase",
+    "verify",  # esptool --before default_reset
+    "diagnose",  # captures across reset cycles
+    "enter_bootloader",
+    "bootloader_touch",
+    "enter_bootsel",
+    "picotool_rescue",
+    "esptool_rescue",
+    "bossac_rescue",
+    "bridge_rescue",
+})
+
+
+def _stage_resets_dut(stage: dict[str, Any]) -> bool:
+    stype = stage.get("type")
+    if stype in RESET_STAGE_TYPES:
+        return True
+    if stype == "serial_probe":  # a ctrl_d poke soft-reboots the DUT
+        return any(str(p).lower() == "ctrl_d" for p in stage.get("pokes") or [])
+    return False
+
+
+def _note_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Record when a DUT-resetting stage starts (before it runs, so a check-in
+    the DUT makes during the stage's own settle is still after the mark)."""
+    if _stage_resets_dut(stage):
+        ctx.last_reset_at = time.monotonic()
+        if ctx.protomq_port:
+            ctx.reset_since_broker = True
+
+
+def _require_fresh_checkin(ctx: BenchContext, stage: dict[str, Any]) -> bool:
+    """True when only a check-in seen live by the watcher may count.
+
+    protoMQ's ``state/clients`` list has no connect time, and a broker keeps a
+    dead client listed until its keepalive expires. If the DUT was reset after
+    this job's broker started, the DUT's uid in that list may be its session
+    from before the reset, so the watcher ignores the list and waits for new
+    traffic. A reset before the broker started cannot leave a stale session on
+    it. The stage's ``fresh_checkin`` overrides either way.
+    """
+    if stage.get("fresh_checkin") is not None:
+        return _flag(stage.get("fresh_checkin"))
+    return ctx.reset_since_broker
+
+
 def _checkin_watch_kwargs(
     ctx: BenchContext,
     stage: dict[str, Any],
     label: str,
     rejected: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Injector kwargs so its ``wait_for_checkin`` accepts only this job's DUT."""
+    """Injector kwargs so its ``wait_for_checkin`` accepts only this job's DUT,
+    and (after a reset) only a check-in made since that reset."""
 
     def _on_reject(uid: str, why: str) -> None:
         if rejected is not None:
             rejected[uid] = why
         ctx.log_line(f"{label}: ignoring {uid}, not the DUT under test ({why})")
 
-    return {"expect": _checkin_expectation(ctx, stage), "on_reject": _on_reject}
+    def _on_stale(uid: str) -> None:
+        ctx.log_line(
+            f"{label}: {uid} is listed on the broker, but that session may predate "
+            "the DUT's last reset; waiting for a fresh check-in"
+        )
+
+    return {
+        "expect": _checkin_expectation(ctx, stage),
+        "on_reject": _on_reject,
+        "fresh_only": _require_fresh_checkin(ctx, stage),
+        "on_stale": _on_stale,
+    }
 
 
 def _reset_flags(stage: dict[str, Any]) -> str:
@@ -1031,6 +1141,7 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
         return
     host, port = await ctx.launch_protomq()
     ctx.protomq_host, ctx.protomq_port = host, int(port)
+    ctx.reset_since_broker = False
 
 
 async def _stage_start_serial_log(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -2488,10 +2599,14 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
             **watch,
         )
         watchers[asyncio.create_task(w2.wait_for_checkin(timeout=checkin_timeout))] = "v2"
+    fresh = (
+        "; fresh check-in only, the DUT was reset after the broker started"
+        if watch["fresh_only"] else ""
+    )
     ctx.log_line(
         f"verify_checkin: waiting <={checkin_timeout:.0f}s for DUT checkin "
         f"(proto={proto}; v1 {io_user}/wprsnpr/#, v2 {io_user}/ws-d2b/#; "
-        f"expect {expect.describe()})"
+        f"expect {expect.describe()}{fresh})"
     )
     if not expect.known:
         ctx.log_line(
@@ -3703,6 +3818,7 @@ async def _stage_io_ws_expect(stage: dict[str, Any], ctx: BenchContext) -> None:
             if step is not None:
                 ctx.log_line(f"{stype}: running guarded step {step['type']}")
                 try:
+                    _note_reset(step, ctx)
                     await STAGE_HANDLERS[step["type"]](step, ctx)
                 except Exception as exc:  # noqa: BLE001 — re-raised unchanged below
                     raise _IoStepFailed(exc) from exc
@@ -4121,6 +4237,7 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     for i, stage in enumerate(stages, start=1):
         stype = stage["type"]
         ctx.log_line(f"── stage {i}/{total}: {stype} ──")
+        _note_reset(stage, ctx)
         await STAGE_HANDLERS[stype](stage, ctx)
 
 

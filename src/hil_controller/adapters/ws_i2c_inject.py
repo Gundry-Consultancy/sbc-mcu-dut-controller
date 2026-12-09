@@ -56,6 +56,7 @@ from hil_controller.adapters.ws_checkin_identity import (
     STATE_CLIENTS_TOPIC,
     CheckinExpectation,
     RejectFn,
+    StaleFn,
     uids_from_state_clients,
 )
 
@@ -438,6 +439,8 @@ class WsI2cProbeInjector:
         io_username: str = "hil",
         expect: CheckinExpectation | None = None,
         on_reject: RejectFn | None = None,
+        fresh_only: bool = False,
+        on_stale: StaleFn | None = None,
     ) -> None:
         self.broker_host = broker_host
         self.mqtt_port = mqtt_port
@@ -446,6 +449,11 @@ class WsI2cProbeInjector:
         #: The DUT under test: a check-in from any other board/uid is ignored.
         self.expect = expect or CheckinExpectation()
         self.on_reject = on_reject
+        #: Only a check-in published while this watcher listens counts: no
+        #: ``state/clients`` pickup and no retained message. Set when the DUT was
+        #: reset after the broker started, so a listed session may be its old one.
+        self.fresh_only = fresh_only
+        self.on_stale = on_stale
 
     def b2d_topic(self, uid: str) -> str:
         return f"{self.io_username}/ws-b2d/{uid}"
@@ -483,6 +491,15 @@ class WsI2cProbeInjector:
                 self.on_reject(uid, f"{how}: {why}")
         return False
 
+    def _note_stale(self, uids: list[str], rejected: set[str], stale: set[str]) -> None:
+        """``fresh_only``: report (once) the DUT's uid listed in ``state/clients``."""
+        for uid in uids:
+            if self._accept(uid, rejected, "already-connected device") and uid not in stale:
+                stale.add(uid)
+                log.info("wait_for_checkin: %s listed but may predate the reset", uid)
+                if self.on_stale is not None:
+                    self.on_stale(uid)
+
     async def wait_for_checkin(
         self, *, timeout: float = 120.0, settle_s: float = 2.0
     ) -> str | None:
@@ -496,13 +513,18 @@ class WsI2cProbeInjector:
         match :attr:`expect` (board id / MAC / uid); a mismatch is reported
         through ``on_reject`` and ignored. Returns ``None`` on timeout, even if
         other devices checked in. After a match waits ``settle_s`` so the
-        check-in handshake finishes before the caller injects."""
+        check-in handshake finishes before the caller injects.
+
+        With :attr:`fresh_only` the ``state/clients`` list and retained messages
+        are not accepted: the list has no connect time, so after a reset it
+        cannot tell the DUT's new session from its old one."""
         if not _AIOMQTT_AVAILABLE:
             raise WsI2cInjectError("aiomqtt not installed; cannot observe checkin")
         deadline = asyncio.get_event_loop().time() + timeout
         d2b_sub = f"{self.io_username}/ws-d2b/#"
         b2d_prefix = f"{self.io_username}/ws-b2d/"
         rejected: set[str] = set()
+        stale: set[str] = set()
         try:
             async with aiomqtt.Client(hostname=self.broker_host, port=self.mqtt_port) as client:
                 await client.subscribe(STATE_CLIENTS_TOPIC)
@@ -518,6 +540,11 @@ class WsI2cProbeInjector:
                     if topic == STATE_CLIENTS_TOPIC:
                         candidates = uids_from_state_clients(message.payload, b2d_prefix)
                         how = "already-connected device"
+                        if self.fresh_only:
+                            self._note_stale(candidates, rejected, stale)
+                            continue
+                    elif self.fresh_only and getattr(message, "retain", False):
+                        continue
                     else:
                         uid = self._checkin_uid(topic)
                         candidates = [uid] if uid else []

@@ -103,9 +103,10 @@ def test_state_clients_uids() -> None:
 # Fake broker                                                                  #
 # --------------------------------------------------------------------------- #
 class _Msg:
-    def __init__(self, topic: str, payload: bytes = b"\x0a\x00") -> None:
+    def __init__(self, topic: str, payload: bytes = b"\x0a\x00", retain: bool = False) -> None:
         self.topic = topic
         self.payload = payload
+        self.retain = retain
 
 
 class _FakeBroker:
@@ -322,6 +323,8 @@ async def test_expectation_sources_and_precedence() -> None:
     lines: list[str] = []
     ctx = _ctx(lines, device={"id": "x", "ws_board_id": "qtpy-esp32s3", "mac_address": "aa"})
     assert _checkin_expectation(ctx, {}) == CheckinExpectation(board_id="qtpy-esp32s3", mac="aa")
+    # The DUT's own boot_out agrees with the record: it is used.
+    ctx = _ctx(lines, device={"id": "x", "ws_board_id": METRO_BOARD, "mac": METRO_MAC})
     ctx.dut_board_id, ctx.dut_mac = METRO_BOARD, METRO_MAC  # read from the DUT's own boot_out
     assert _checkin_expectation(ctx, {}) == METRO
     stage = {"expect_board_id": "b", "expect_mac": "m", "expect_uid": "u"}
@@ -330,6 +333,54 @@ async def test_expectation_sources_and_precedence() -> None:
     # build_target is a PIO env name, not a WipperSnapper board id: never used.
     ctx2 = _ctx(lines, device={"id": "y", "build_target": "adafruit_metro_esp32s2"})
     assert not _checkin_expectation(ctx2, {}).known
+
+
+def test_boot_out_identity_must_match_the_record() -> None:
+    # #49: the QT Py's msc_filter pointed at the eInk QT Py's drive. Its
+    # boot_out must not silently replace the record's identity.
+    lines: list[str] = []
+    ctx = _ctx(
+        lines, msc_filter="usb-0:1.2:",
+        device={"id": "metro", "ws_board_id": METRO_BOARD, "mac": METRO_MAC},
+    )
+    ctx.dut_board_id, ctx.dut_mac = REVTFT_BOARD, REVTFT_MAC
+    with pytest.raises(StageError) as err:
+        _checkin_expectation(ctx, {})
+    msg = str(err.value)
+    assert f"boot_out identity board={REVTFT_BOARD} mac={REVTFT_MAC}" in msg
+    assert f"doesn't match record board={METRO_BOARD} mac={METRO_MAC}" in msg
+    assert "(check msc_filter" in msg and "usb-0:1.2:" in msg
+    # Only the MAC on record: a different MAC still fails.
+    ctx.device = {"id": "metro", "mac_address": METRO_MAC}
+    with pytest.raises(StageError, match="doesn't match record mac="):
+        _checkin_expectation(ctx, {})
+    # A record MAC in the reversed (WiFiNINA) byte order is the same board.
+    ctx.dut_board_id, ctx.dut_mac = METRO_BOARD, METRO_MAC
+    ctx.device = {"id": "metro", "mac": ":".join(reversed(METRO_MAC.split(":")))}
+    assert _checkin_expectation(ctx, {}).mac == METRO_MAC
+    # Nothing on record: the boot_out is used as before.
+    ctx.device = {"id": "metro"}
+    assert _checkin_expectation(ctx, {}) == METRO
+
+
+async def test_verify_checkin_fails_on_a_boot_out_from_another_board(broker, monkeypatch) -> None:
+    import hil_controller.adapters.bench_stages as bs
+
+    async def _files(*_a: Any, **_k: Any) -> dict[str, str]:  # the wrong board's drive
+        return {"/mnt/wipper_boot_out.txt": METRO_BOOT_OUT}
+
+    monkeypatch.setattr(bs, "read_msc_files", _files)
+    broker([_Msg(f"hils2r/ws-d2b/{METRO_UID}")])
+    lines: list[str] = []
+    ctx = _ctx(
+        lines, msc_filter="usb-0:1.2:",
+        device={"id": "revtft", "ws_board_id": REVTFT_BOARD, "mac": REVTFT_MAC},
+    )
+    with pytest.raises(StageError, match="boot_out identity .* doesn't match record"):
+        await run_stages(
+            [{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 0.3}], ctx
+        )
+    assert ctx.protomq_uid == ""
 
 
 async def test_print_boot_log_records_the_dut_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -364,3 +415,161 @@ async def test_verify_checkin_reads_the_boot_out_itself(broker, monkeypatch) -> 
             [{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 0.3}], ctx
         )
     assert ctx.dut_board_id == METRO_BOARD
+
+
+# --------------------------------------------------------------------------- #
+# Fresh check-in after a reset (review M1)                                     #
+# --------------------------------------------------------------------------- #
+# protoMQ's state/clients list has no connect time, and the broker keeps a dead
+# client listed until its keepalive expires. After the DUT is reset on a broker
+# it was already connected to, the listed session may be the old one: it must
+# not pass verify_checkin while the board is still rebooting.
+async def test_v2_fresh_only_ignores_a_listed_session(broker) -> None:
+    broker([_clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}"))])
+    stale: list[str] = []
+    inj = WsI2cProbeInjector(
+        broker_host="b", io_username="hils2r", expect=METRO, fresh_only=True,
+        on_stale=stale.append,
+    )
+    assert await inj.wait_for_checkin(timeout=0.3, settle_s=0) is None
+    assert stale == [METRO_UID]
+
+
+async def test_v2_fresh_only_takes_new_traffic_and_skips_retained(broker) -> None:
+    broker([
+        _clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}")),
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}", retain=True),  # held by the broker, not new
+    ])
+    inj = WsI2cProbeInjector(broker_host="b", io_username="hils2r", expect=METRO, fresh_only=True)
+    assert await inj.wait_for_checkin(timeout=0.3, settle_s=0) is None
+
+    broker([
+        _clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}")),
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}"),  # the rebooted DUT's own check-in
+    ])
+    inj = WsI2cProbeInjector(broker_host="b", io_username="hils2r", expect=METRO, fresh_only=True)
+    assert await inj.wait_for_checkin(timeout=2, settle_s=0) == METRO_UID
+
+
+async def test_v1_fresh_only_never_falls_back_to_a_listed_session(broker) -> None:
+    broker([_clients((f"io-wipper-{METRO_UID}", f"hils2r/wprsnpr/io-wipper-{METRO_UID}/x/#"))])
+    stale: list[str] = []
+    inj = WsSignalInjector(
+        broker_host="b", io_username="hils2r", expect=METRO, fresh_only=True,
+        on_stale=stale.append,
+    )
+    assert await inj.wait_for_checkin(timeout=0.3, settle_s=0) is None
+    assert stale == [f"io-wipper-{METRO_UID}"]
+
+
+def _broker_ctx(lines: list[str]) -> BenchContext:
+    """A ctx whose broker is launched by a ``launch_protomq`` stage."""
+
+    async def _launch() -> tuple[str, int]:
+        return "127.0.0.1", 1884
+
+    ctx = _ctx(lines, dut_board_id=METRO_BOARD, dut_mac=METRO_MAC, launch_protomq=_launch)
+    ctx.protomq_host, ctx.protomq_port = "", 0
+    return ctx
+
+
+@pytest.fixture
+def no_op_power_cycle(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import hil_controller.adapters.bench_stages as bs
+
+    calls: list[str] = []
+
+    async def _cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
+        calls.append("power_cycle")
+
+    monkeypatch.setitem(bs.STAGE_HANDLERS, "power_cycle", _cycle)
+    return calls
+
+
+async def test_verify_checkin_after_a_reset_needs_a_fresh_checkin(
+    broker, no_op_power_cycle
+) -> None:
+    # Broker up, DUT already on it, then a power_cycle: the DUT is still listed
+    # (dead session) but publishes nothing new. That is not a check-in.
+    broker([_clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}"))])
+    lines: list[str] = []
+    ctx = _broker_ctx(lines)
+    stages = [
+        {"type": "launch_protomq"},
+        {"type": "power_cycle"},
+        {"type": "verify_checkin", "proto": "auto", "checkin_timeout_s": 0.3},
+    ]
+    with pytest.raises(StageError, match="no DUT checkin"):
+        await run_stages(stages, ctx)
+    assert no_op_power_cycle == ["power_cycle"]
+    assert ctx.last_reset_at > 0 and ctx.reset_since_broker
+    assert any("fresh check-in only" in ln for ln in lines)
+    assert any("may predate the DUT's last reset" in ln and METRO_UID in ln for ln in lines)
+    assert ctx.protomq_uid == ""
+
+    # The rebooted DUT checks in again while the watcher listens: that counts.
+    broker([
+        _clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}")),
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}"),
+    ])
+    lines.clear()
+    await run_stages([{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 2}], ctx)
+    assert any(f"CHECKIN_VERDICT ok=true uid={METRO_UID}" in ln for ln in lines)
+
+
+async def test_listed_session_counts_when_no_reset_followed_the_broker(
+    broker, no_op_power_cycle
+) -> None:
+    # A reset BEFORE the broker started cannot leave a session on it, so the
+    # state/clients pickup (a DUT that checked in before the watcher) stays.
+    broker([_clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}"))])
+    lines: list[str] = []
+    ctx = _broker_ctx(lines)
+    stages = [
+        {"type": "power_cycle"},
+        {"type": "launch_protomq"},
+        {"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 2},
+    ]
+    await run_stages(stages, ctx)
+    assert ctx.protomq_uid == METRO_UID
+
+    # With no reset in the job at all, likewise.
+    lines.clear()
+    ctx = _broker_ctx(lines)
+    await run_stages(
+        [{"type": "launch_protomq"}, {"type": "verify_checkin", "proto": "v2"}], ctx
+    )
+    assert ctx.protomq_uid == METRO_UID
+
+
+async def test_fresh_checkin_stage_override(broker, no_op_power_cycle) -> None:
+    broker([_clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}"))])
+    lines: list[str] = []
+    ctx = _broker_ctx(lines)
+    # fresh_checkin: false lets a caller who knows the session is new accept it.
+    await run_stages([
+        {"type": "launch_protomq"},
+        {"type": "power_cycle"},
+        {"type": "verify_checkin", "proto": "v2", "fresh_checkin": "false"},
+    ], ctx)
+    assert ctx.protomq_uid == METRO_UID
+    # fresh_checkin: true forces it with no reset recorded.
+    ctx = _broker_ctx(lines)
+    with pytest.raises(StageError, match="no DUT checkin"):
+        await run_stages([
+            {"type": "launch_protomq"},
+            {"type": "verify_checkin", "proto": "v2", "fresh_checkin": True,
+             "checkin_timeout_s": 0.3},
+        ], ctx)
+
+
+def test_reset_stage_classification() -> None:
+    from hil_controller.adapters.bench_stages import _stage_resets_dut
+
+    for stype in ("power_cycle", "flash", "erase", "enter_bootloader", "enter_bootsel",
+                  "picotool_rescue", "esptool_rescue", "bossac_rescue", "bridge_rescue"):
+        assert _stage_resets_dut({"type": stype}), stype
+    for stype in ("verify_checkin", "launch_protomq", "print_boot_log", "capture_display"):
+        assert not _stage_resets_dut({"type": stype}), stype
+    assert _stage_resets_dut({"type": "serial_probe", "pokes": ["enter", "ctrl_d"]})
+    assert not _stage_resets_dut({"type": "serial_probe", "pokes": ["enter"]})

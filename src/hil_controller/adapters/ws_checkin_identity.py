@@ -32,6 +32,10 @@ _MAC_RE = re.compile(r"^MAC Address:\s*([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})
 
 #: Callback a watcher uses to report a check-in it ignored: (uid, reason).
 RejectFn = Callable[[str, str], None]
+#: Callback a ``fresh_only`` watcher uses to report the DUT's uid in a
+#: ``state/clients`` list, which it may not accept (the session may predate the
+#: DUT's last reset): (uid).
+StaleFn = Callable[[str], None]
 
 
 def parse_mac(mac: str) -> tuple[int, ...] | None:
@@ -40,6 +44,18 @@ def parse_mac(mac: str) -> tuple[int, ...] | None:
     if len(hexs) != 12:
         return None
     return tuple(int(hexs[i : i + 2], 16) for i in range(0, 12, 2))
+
+
+def same_mac(a: str, b: str) -> bool | None:
+    """True if *a* and *b* are the same MAC, in either byte order; None if either is unparsable.
+
+    WiFiNINA / AirLift radios report the MAC reversed, so a MAC recorded from
+    another tool may be in the other order.
+    """
+    pa, pb = parse_mac(a), parse_mac(b)
+    if pa is None or pb is None:
+        return None
+    return pa == pb or pa == tuple(reversed(pb))
 
 
 def mac_uid_suffixes(mac: str) -> set[str]:
@@ -128,6 +144,10 @@ def uids_from_state_clients(payload: bytes | str, prefix: str) -> list[str]:
     watcher's own subscribe, so a DUT that checked in before the watcher
     started still shows up. *prefix* is ``<user>/ws-b2d/`` (v2) or
     ``<user>/wprsnpr/`` (v1); the uid is the next topic level.
+
+    The list carries no connect time. A broker keeps a dead client listed until
+    its keepalive expires, so after the DUT was reset an entry may be the DUT's
+    old session; watchers built with ``fresh_only`` therefore ignore this list.
     """
     try:
         data = json.loads(payload)
