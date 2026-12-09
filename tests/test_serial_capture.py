@@ -16,9 +16,11 @@ import pytest
 
 from hil_controller.adapters.serial_capture import (
     SerialCaptureAdapter,
+    node_watch_argv,
     parse_boot_marker,
     socat_argv,
     split_lines,
+    watched_socat_argv,
 )
 
 # --------------------------------------------------------------------------- #
@@ -160,8 +162,12 @@ async def test_start_launches_reader_with_socat_argv(tmp_path: Path) -> None:
     await cap.start()
     await asyncio.sleep(0.01)  # let the reader pick up the chunk
     await cap.stop()
-    assert tp.stream_argvs == [
-        ["socat", "-u", "OPEN:/dev/serial/by-id/usb-X,b115200,raw,echo=0,clocal=1", "-"]
+    assert tp.stream_argvs == [watched_socat_argv("/dev/serial/by-id/usb-X", 115200)]
+    argv = tp.stream_argvs[0]
+    assert argv[:2] == ["bash", "-c"]
+    assert argv[4:6] == ["/dev/serial/by-id/usb-X", "1"]  # node + poll seconds
+    assert argv[6:] == [
+        "socat", "-u", "OPEN:/dev/serial/by-id/usb-X,b115200,raw,echo=0,clocal=1", "-"
     ]
 
 
@@ -298,3 +304,77 @@ async def test_start_is_idempotent() -> None:
     await cap.start()
     await cap.start()  # second start is a no-op (already running)
     await cap.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Node watchdog (#25): the reader is killed when the by-path node goes away   #
+# --------------------------------------------------------------------------- #
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+
+_BASH = shutil.which("bash")
+_needs_posix_bash = pytest.mark.skipif(
+    _BASH is None or sys.platform == "win32",
+    reason="runs the watchdog script under a real POSIX bash",
+)
+
+
+def test_watched_socat_argv_keeps_clocal_and_wraps_socat() -> None:
+    path = "/dev/serial/by-path/platform-3f980000.usb-usb-0:1.2:1.0"
+    argv = watched_socat_argv(path, 115200, poll_s=0.5)
+    assert argv[4:6] == [path, "0.5"]
+    assert argv[6:] == socat_argv(path, 115200)
+    assert "clocal=1" in argv[-2]
+
+
+async def _run_watch(node: Path, mutate) -> float:
+    """Start the watchdog around ``sleep 30``, mutate the node, time the exit."""
+    argv = node_watch_argv(str(node), ["sleep", "30"], poll_s=0.1)
+    proc = await asyncio.create_subprocess_exec(*argv)
+    await asyncio.sleep(0.5)
+    assert proc.returncode is None  # still streaming while the node is unchanged
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    mutate()
+    await asyncio.wait_for(proc.wait(), timeout=5)
+    return loop.time() - t0
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+async def test_node_watch_kills_reader_when_node_vanishes(tmp_path: Path) -> None:
+    node = tmp_path / "ttyACM0"
+    node.write_text("x")
+    elapsed = await _run_watch(node, node.unlink)
+    assert elapsed < 3
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+async def test_node_watch_kills_reader_when_node_is_replaced(tmp_path: Path) -> None:
+    node = tmp_path / "ttyACM0"
+    node.write_text("x")
+    spare = tmp_path / "new"
+    spare.write_text("y")  # different inode
+    elapsed = await _run_watch(node, lambda: spare.replace(node))
+    assert elapsed < 3
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+async def test_node_watch_exits_when_node_absent_at_start(tmp_path: Path) -> None:
+    argv = node_watch_argv(str(tmp_path / "missing"), ["sleep", "30"], poll_s=0.1)
+    proc = await asyncio.create_subprocess_exec(*argv)
+    assert await asyncio.wait_for(proc.wait(), timeout=5) == 1
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+async def test_node_watch_passes_reader_output_through(tmp_path: Path) -> None:
+    node = tmp_path / "ttyACM0"
+    node.write_text("x")
+    argv = node_watch_argv(str(node), ["echo", "boot ok"], poll_s=0.1)
+    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE)
+    out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+    assert out.strip() == b"boot ok"

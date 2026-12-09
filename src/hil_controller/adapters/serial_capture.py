@@ -111,6 +111,45 @@ def socat_argv(serial_path: str, baud: int) -> list[str]:
     return ["socat", "-u", f"OPEN:{_socat_escape(serial_path)},b{baud},raw,echo=0,clocal=1", "-"]
 
 
+#: Host-side watchdog around a reader command (issue #25). ``socat`` opened with
+#: ``clocal=1`` ignores hangup, so when a native-USB DUT re-enumerates (sleep
+#: wake, reset) it stays blocked on the dead tty and never reaches EOF, and the
+#: capture's reconnect loop never runs. This wrapper records the node's inode,
+#: runs the reader in the background, and polls the node every ``poll_s``: when
+#: it disappears or is replaced (new inode) it kills the reader, the stream
+#: ends, and :meth:`SerialCaptureAdapter._reader` reopens the port. Runs on the
+#: DUT host inside the one existing stream, so it costs no extra SSH sessions.
+#: Arguments: ``<node> <poll_s> <reader argv...>``.
+_NODE_WATCH_SCRIPT = "\n".join(
+    [
+        'node="$1"; poll="$2"; shift 2',
+        'ino=$(stat -L -c %i "$node" 2>/dev/null) || exit 1',
+        '"$@" &',
+        "pid=$!",
+        'while kill -0 "$pid" 2>/dev/null; do',
+        '  sleep "$poll"',
+        '  cur=$(stat -L -c %i "$node" 2>/dev/null) || break',
+        '  [ "$cur" = "$ino" ] || break',
+        "done",
+        'kill "$pid" 2>/dev/null',
+        'wait "$pid" 2>/dev/null',
+        "exit 0",
+    ]
+)
+
+
+def node_watch_argv(node: str, reader_argv: list[str], *, poll_s: float = 1.0) -> list[str]:
+    """Wrap *reader_argv* so it is killed when *node* vanishes or is replaced."""
+    return [
+        "bash", "-c", _NODE_WATCH_SCRIPT, "hil-serial-watch", node, f"{poll_s:g}", *reader_argv,
+    ]
+
+
+def watched_socat_argv(serial_path: str, baud: int, *, poll_s: float = 1.0) -> list[str]:
+    """:func:`socat_argv` under the node watchdog (what the capture runs)."""
+    return node_watch_argv(serial_path, socat_argv(serial_path, baud), poll_s=poll_s)
+
+
 # --------------------------------------------------------------------------- #
 # One-shot serial WRITE (the capture above is strictly read-only)             #
 # --------------------------------------------------------------------------- #
@@ -219,6 +258,7 @@ class SerialCaptureAdapter:
         port_lock: asyncio.Lock | None = None,
         max_queue: int = 4096,
         reconnect_s: float = 1.0,
+        node_watch_s: float = 1.0,
     ) -> None:
         self.transport = transport
         self.serial_path = serial_path
@@ -227,6 +267,7 @@ class SerialCaptureAdapter:
         self.on_line = on_line
         self.port_lock = port_lock or asyncio.Lock()
         self.reconnect_s = reconnect_s
+        self.node_watch_s = node_watch_s
 
         self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=max_queue)
         self._all_lines: list[str] = []
@@ -301,8 +342,13 @@ class SerialCaptureAdapter:
         if it re-enumerates mid-session. Rather than give up on the first
         failure/EOF, retry the open every ``reconnect_s`` for as long as the
         capture is running — so logging survives reboots and boot delays.
+
+        ``clocal=1`` keeps socat passive on modem lines but also means it never
+        sees a hangup, so the reader runs under a host-side node watchdog
+        (:func:`watched_socat_argv`): if the by-path node vanishes or is
+        replaced, socat is killed, the stream ends and the loop reopens it.
         """
-        argv = socat_argv(self.serial_path, self.baud)
+        argv = watched_socat_argv(self.serial_path, self.baud, poll_s=self.node_watch_s)
         while self._running:
             try:
                 async for chunk in self.transport.stream(argv):
