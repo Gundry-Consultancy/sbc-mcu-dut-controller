@@ -136,9 +136,9 @@ no separate `verify` session is needed.
   the Metro in the smoke retry). Firmware-bench refuses such a pipeline at
   job start, before any esptool step runs: an esptool step after an erase whose
   `before` is `default_reset` / `usb_reset` **or omitted** (esptool's default is
-  `default_reset`), or a separate erase whose `after` is `hard_reset` /
-  `watchdog_reset` / `soft_reset` **or omitted** (default `hard_reset`). Write
-  `before: no_reset` / `after: no_reset` explicitly. Use
+  `default_reset`), or a separate erase whose `after` is explicitly
+  `hard_reset` / `watchdog_reset` / `soft_reset`. Write `before: no_reset` /
+  `after: no_reset` explicitly. Use
   `allow_reset_after_erase: true` on the stage only if you really mean it. The
   S2 recovery path never uses `default_reset` either.
 - **Host-local**: esptool runs on the bench Pi that physically holds the board,

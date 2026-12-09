@@ -486,10 +486,26 @@ def _caller_stage_lists() -> dict[str, list[dict[str, Any]]]:
     assert spec.loader is not None
     sys.modules.setdefault("ws_v2_suite", mod)  # dataclasses need the module registered
     spec.loader.exec_module(mod)
-    lists = {"checkin": CHECKIN_STAGES, "ws_v2": list(mod._ESP32_FLASH_STAGES)}
+    from hil_controller import bisect
+    from hil_controller.web.router import _firmware_bench_stages_from_form
+
+    form = {k: "on" for k in ("stage_enter_bootloader", "stage_erase", "stage_flash",
+                              "stage_verify", "stage_power_boot", "stage_secrets",
+                              "stage_power_final")}
+    lists = {
+        "checkin": CHECKIN_STAGES,
+        "ws_v2": list(mod._ESP32_FLASH_STAGES),
+        "bisect-esptool": bisect.default_stages("esptool"),
+        "web-form": _firmware_bench_stages_from_form(form),
+    }
     for name in ("pr1014-i2c.json", "pr1014-i2c-modify.json"):
         lists[name] = json.loads(Path("examples/mcp", name).read_text())["params"]["stages"]
     return lists
+
+
+CALLERS = [
+    "checkin", "ws_v2", "pr1014-i2c.json", "pr1014-i2c-modify.json", "bisect-esptool", "web-form"
+]
 
 
 def test_checkin_script_still_sends_the_explicit_erase() -> None:
@@ -497,7 +513,7 @@ def test_checkin_script_still_sends_the_explicit_erase() -> None:
     assert '{type:"erase",  before:"no_reset", after:"no_reset"}' in text
 
 
-@pytest.mark.parametrize("name", ["checkin", "ws_v2", "pr1014-i2c.json", "pr1014-i2c-modify.json"])
+@pytest.mark.parametrize("name", CALLERS)
 def test_caller_pipelines_fold_into_one_session_on_s2(name) -> None:
     stages, notes = enu.fold_s2_erase_into_flash(_caller_stage_lists()[name], "esp32s2")
     types = [s["type"] for s in stages]
@@ -509,7 +525,7 @@ def test_caller_pipelines_fold_into_one_session_on_s2(name) -> None:
     enu.check_no_reset_after_erase(stages, "esp32s2")  # the guard accepts the result
 
 
-@pytest.mark.parametrize("name", ["checkin", "ws_v2", "pr1014-i2c.json", "pr1014-i2c-modify.json"])
+@pytest.mark.parametrize("name", CALLERS)
 @pytest.mark.parametrize("family", ["esp32s3", None])
 def test_caller_pipelines_unchanged_and_allowed_elsewhere(name, family) -> None:
     original = _caller_stage_lists()[name]
@@ -530,13 +546,14 @@ def test_s2_erase_without_a_following_flash_is_refused() -> None:
         )
 
 
-def test_guard_treats_omitted_before_and_after_as_resets() -> None:
+def test_guard_treats_omitted_before_as_reset_and_refuses_explicit_reset_after_erase() -> None:
     with pytest.raises(ValueError, match="default_reset \\(omitted\\)"):
         enu.check_no_reset_after_erase(
             [{"type": "erase", "after": "no_reset"}, {"type": "flash"}], "esp32s3"
         )
-    with pytest.raises(ValueError, match="hard_reset \\(omitted\\)"):
-        enu.check_no_reset_after_erase([{"type": "erase", "before": "no_reset"}], "esp32s3")
+    # an omitted `after` on an erase is esptool's own default: allowed (rescue routes)
+    enu.check_no_reset_after_erase([{"type": "erase", "before": "no_reset"}], "esp32s3")
+    enu.check_no_reset_after_erase([{"type": "esptool_rescue", "action": "erase_flash"}], "esp32s2")
     for after in ("hard_reset", "watchdog_reset", "soft_reset", "hard-reset"):
         with pytest.raises(ValueError, match="reboots the blank chip"):
             enu.check_no_reset_after_erase([{"type": "erase", "after": after}], "esp32s3")

@@ -326,14 +326,13 @@ async def _await_mode(
 ) -> UsbMode:
     """Poll sysfs until the device at *busid* is one of *want* (or the window ends).
 
-    The window is counted in polls (``timeout_s / poll_s``) as well as wall time,
-    whichever ends later, so a slow SSH round trip never shortens it.
+    The window is counted in polls (``timeout_s / poll_s``), so each SSH round
+    trip only lengthens it, never shortens it.
     """
-    deadline = time.monotonic() + max(0.0, timeout_s)
     polls = int(max(0.0, timeout_s) / poll_s) if poll_s > 0 else 0
     mode = await usb_mode(transport, busid)
     n = 0
-    while mode.kind not in want and (n < polls or time.monotonic() < deadline):
+    while mode.kind not in want and n < polls:
         await asyncio.sleep(poll_s)
         mode = await usb_mode(transport, busid)
         n += 1
@@ -381,9 +380,10 @@ def native_usb_flash_stages(family: str) -> list[dict[str, Any]]:
 #: ``--before`` values that reset the chip. ``None`` (omitted) is esptool's
 #: default, ``default_reset``, so it resets too.
 _RESETTING_BEFORE = (None, "default_reset", "usb_reset")
-#: ``--after`` values that reset the chip. ``None`` is esptool's default,
-#: ``hard_reset``.
-_RESETTING_AFTER = (None, "hard_reset", "watchdog_reset", "soft_reset")
+#: Explicit ``--after`` values that reset the chip. An omitted ``after`` on an
+#: erase is NOT refused: operator rescue routes send ``erase_flash`` with
+#: esptool's own default on purpose.
+_RESETTING_AFTER = ("hard_reset", "watchdog_reset", "soft_reset")
 _ESPTOOL_STAGES = ("erase", "flash", "verify", "esptool_rescue")
 
 
@@ -487,10 +487,9 @@ def check_no_reset_after_erase(stages: list[dict[str, Any]], family: str | None)
     * an esptool step after an erase whose ``before`` resets: ``default_reset``,
       ``usb_reset``, or omitted (esptool's default is ``default_reset``);
     * a separate erase step (``erase``, ``esptool_rescue`` ``erase_flash``)
-      whose ``after`` resets: ``hard_reset``, ``watchdog_reset``,
-      ``soft_reset``, or omitted (esptool's default is ``hard_reset``). The
-      write session itself (``flash`` with ``erase_all``) may end in a reset:
-      that one boots the new firmware.
+      whose ``after`` is explicitly ``hard_reset``, ``watchdog_reset`` or
+      ``soft_reset``. The write session itself (``flash`` with ``erase_all``)
+      may end in a reset: that one boots the new firmware.
 
     Raises ValueError; ``allow_reset_after_erase: true`` on the stage opts out.
     On an ESP32-S2, run :func:`fold_s2_erase_into_flash` first.
@@ -518,7 +517,7 @@ def check_no_reset_after_erase(stages: list[dict[str, Any]], family: str | None)
             after = _reset_mode(st.get("after"))
             if after in _RESETTING_AFTER:
                 raise ValueError(
-                    f"stage {i} ({stype}): --after {after or 'hard_reset (omitted)'} on an "
+                    f"stage {i} ({stype}): --after {after} on an "
                     f"erase on a native-USB {family} reboots the blank chip off USB (needs "
                     "manual BOOT+RESET). Use after: no_reset and keep the write in download "
                     "mode, or set allow_reset_after_erase: true on the stage"

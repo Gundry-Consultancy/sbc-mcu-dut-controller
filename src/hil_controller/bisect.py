@@ -237,10 +237,14 @@ def default_stages(
     io_port: int = 8883,
     checkin_timeout_s: int = 240,
 ) -> list[dict[str, Any]]:
+    # esptool: keep the chip in the ROM between steps (no reset after the erase,
+    # which on a native-USB ESP32-S2/S3 would reboot a blank chip off USB); the
+    # power_cycle below boots the new firmware. Other flashers take no flags.
+    noreset = {"before": "no_reset", "after": "no_reset"} if flasher == "esptool" else {}
     return [
         {"type": "enter_bootloader", "flasher": flasher},
-        {"type": "erase", "flasher": flasher},
-        {"type": "flash", "flasher": flasher},
+        {"type": "erase", "flasher": flasher, **noreset},
+        {"type": "flash", "flasher": flasher, **noreset},
         {"type": "power_cycle"},
         {"type": "write_secrets_msc", "io_url": io_url, "io_port": io_port},
         {"type": "power_cycle"},
