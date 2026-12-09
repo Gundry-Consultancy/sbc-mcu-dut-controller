@@ -8,10 +8,10 @@ relevant submodule, then this repo bumps the pinned commit.
 
 | Path                            | Origin                                                                                                                                   | Upstream / mirror                                                                                          | Tracked branch        | Role |
 |---------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------|-----------------------|------|
-| `vendor/protomq`                | [`adafruit/protomq`](https://github.com/adafruit/protomq)                                                              | dual-push to [`tyeth/protomq`](https://github.com/tyeth/protomq)                                            | `main`                | ProtoMQ broker + JS frontend + per-board demo scripts in `scripts/*.json`. JSONs are the current source of truth for board↔display wiring; the controller's topology importer reads them. |
+| `vendor/protomq`                | [`adafruit/protomq`](https://github.com/adafruit/protomq)                                                              | fetch from upstream; push only to fork [`tyeth/protomq`](https://github.com/tyeth/protomq)                  | `main`                | ProtoMQ broker + JS frontend + per-board demo scripts in `scripts/*.json`. JSONs are the current source of truth for board↔display wiring; the controller's topology importer reads them. |
 | `vendor/usbip-autoattach`       | [`Gundry-Consultancy/sbc-mcu-dut-autoattach`](https://github.com/Gundry-Consultancy/sbc-mcu-dut-autoattach)                                            | —                                                                                                          | `main`                | Server-side udev autobind rule + client-side reconciliation loop that survives device resets without manual reattach. Used by the controller's USB-IP adapter. |
 | `vendor/hil-detection`          | [`Gundry-Consultancy/sbc-mcu-dut-detection`](https://github.com/Gundry-Consultancy/sbc-mcu-dut-detection)                                                  | —                                                                                                          | `main`                | The existing HIL bench scripts and pytest suites (`tests/test_circuitpython.py`, `test_micropython.py`, `test_wippersnapper.py`), plus `references/hardware.md` (the hand-maintained topology map) and `usb_hub.py` / `pico_hil_flash.sh`. The conftest's SSH-from-orchestrator-into-HIL-host pattern is the architectural prototype the controller formalises (see `docs/ARCHITECTURE.md` §11.2 and the M3.5/M4 milestones in §16). Password auth in the conftest gets dropped during the M4 cutover — the `RPI_PASSWORD` constant (value not duplicated in this repo's docs) is replaced with a `HIL_BENCH_TOKEN`-driven lookup (OQ8); key-based `pi`-user access is already set up on every HIL host. |
-| `vendor/wippersnapper-arduino`  | [`adafruit/Adafruit_Wippersnapper_Arduino`](https://github.com/adafruit/Adafruit_Wippersnapper_Arduino) | `upstream` remote → same repo (fetch only; PRs from your fork) | `migrate-api-v2`      | Microcontroller-side WS firmware (ESP32/SAMD51/RP2040). The `migrate-api-v2` branch is the active V2-line; `examples/secrets-examples/secrets-wifi.json` was the source for the bench secret template in this repo's `examples/`. |
+| `vendor/wippersnapper-arduino`  | [`adafruit/Adafruit_Wippersnapper_Arduino`](https://github.com/adafruit/Adafruit_Wippersnapper_Arduino) | fetch from upstream; push only to fork [`tyeth/adafruit-Adafruit_Wippersnapper_Arduino`](https://github.com/tyeth/adafruit-Adafruit_Wippersnapper_Arduino) | `migrate-api-v2`      | Microcontroller-side WS firmware (ESP32/SAMD51/RP2040). The `migrate-api-v2` branch is the active V2-line; `examples/secrets-examples/secrets-wifi.json` was the source for the bench secret template in this repo's `examples/`. |
 
 A fifth submodule for the **Python** Wippersnapper variant (SBC
 client, currently private/unreleased) is intentionally absent. The
@@ -34,12 +34,17 @@ git submodule update --init --recursive
 The setup script wires per-submodule remote config that `.gitmodules`
 can't express:
 
-- **`vendor/protomq`** — dual-push: a `git push` from inside the
-  submodule writes to **both** `adafruit/protomq` and `tyeth/protomq`,
-  keeping the personal fork in lockstep with upstream.
-- **`vendor/wippersnapper-arduino`** — fetch-only `upstream` remote
-  pointing at `adafruit/Adafruit_Wippersnapper_Arduino`. Upstreaming
-  goes via a normal PR, not a direct push.
+- **`vendor/protomq`** — `origin` fetches from `adafruit/protomq` but
+  has a single push URL, `tyeth/protomq`. A `git push` from inside the
+  submodule lands on the fork only; changes reach upstream via a PR
+  from the fork.
+- **`vendor/wippersnapper-arduino`** — same pattern: `origin` fetches
+  from `adafruit/Adafruit_Wippersnapper_Arduino` and pushes only to
+  `tyeth/adafruit-Adafruit_Wippersnapper_Arduino`. The script also
+  removes the `upstream` remote that older versions added (origin
+  already fetches from upstream).
+
+Neither submodule ever pushes straight to an `adafruit/*` repo.
 
 Both configs live in the submodule's local `.git/config` (not
 version-controlled), so each fresh clone needs to run the script
@@ -85,7 +90,7 @@ To work on a submodule and push the change:
 cd vendor/protomq
 git checkout main                      # submodules are checked out detached by default
 # ... make edits, commit ...
-git push                                # goes to BOTH remotes for vendor/protomq
+git push                                # goes to the tyeth/protomq fork only; open a PR upstream
 cd ../..
 git add vendor/protomq                  # bump the pin in this repo
 git commit -m "vendor: bump protomq pin"

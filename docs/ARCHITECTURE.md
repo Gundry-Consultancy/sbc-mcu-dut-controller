@@ -114,15 +114,15 @@ docs/
   DEPLOY.md                # systemd unit, user creation, udev rules
 vendor/                    # git submodules — see vendor/README.md
   protomq/                 # adafruit/protomq @ main
-                           #   (dual-push to tyeth/protomq)
+                           #   (fetch upstream; push only to tyeth/protomq)
   usbip-autoattach/        # Gundry-Consultancy/sbc-mcu-dut-autoattach @ main
   hil-detection/           # Gundry-Consultancy/sbc-mcu-dut-detection @ main
   wippersnapper-arduino/   # adafruit/Adafruit_Wippersnapper_Arduino @ migrate-api-v2
-                           #   (fetch-only upstream remote to adafruit/...)
+                           #   (fetch upstream; push only to tyeth/adafruit-Adafruit_Wippersnapper_Arduino)
                            # Python WS variant is private/unreleased — not vendored;
                            # wiring info for SBC targets comes from vendor/protomq/scripts.
 scripts/
-  setup-submodules.sh      # dual-push for vendor/protomq, upstream remote for WS Arduino
+  setup-submodules.sh      # fork-only push URLs for vendor/protomq + vendor/wippersnapper-arduino
 examples/                  # caller-side templates a downstream repo copies into its CI
   wippersnapper-arduino/secrets.example.json
   wippersnapper-python/{secrets.example.json,.env.example}
@@ -1083,8 +1083,9 @@ Two variants exist, both speaking ProtoMQ; the bench can target
 either with the same job-submission shape.
 
 - **Arduino** — `vendor/wippersnapper-arduino` (the `migrate-api-v2`
-  branch of the ai-assisted fork; `upstream` remote points at
-  `adafruit/Adafruit_Wippersnapper_Arduino` for upstreaming via PR).
+  branch of `adafruit/Adafruit_Wippersnapper_Arduino`; `origin` pushes
+  only to the `tyeth/adafruit-Adafruit_Wippersnapper_Arduino` fork, and
+  changes go upstream via PR).
   Targets microcontrollers (ESP32-S2/S3, SAMD51, RP2040). Flashed via
   esptool / uf2-msc / picotool. Consumes `secrets.json` (`io_username`,
   `io_key`, `network_type_wifi.{network_ssid,network_password}`, plus
