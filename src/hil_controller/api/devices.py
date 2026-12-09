@@ -52,6 +52,10 @@ class DeviceDetail(DeviceSummary):
     auxes: list[dict[str, Any]]
     #: Reconciler always runs the active power probe (no presence-first pre-check).
     force_power_probe: bool = False
+    #: false = a power-OFF that leaves this device enumerated is only logged (a
+    #: board powered from elsewhere); true (default) = it fails as
+    #: ``power_control_ineffective``. A stage's ``require_power_drop`` overrides it.
+    require_power_drop: bool = True
     # USB wiring + power, as PATCH sets them (so a PATCH/GET round-trips).
     hub_host_id: str | None = None
     hub_port_path: str | None = None
@@ -248,6 +252,11 @@ class DevicePatch(BaseModel):
     #: for this device and always runs the active power probe (and may switch a
     #: solenoid channel shared with other devices); null/false clears it.
     force_power_probe: bool | None = None
+    #: false = a power-OFF that leaves this device enumerated is only logged
+    #: (every path: manual/API/MCP, job stages, teardown, probe, bring-up); a
+    #: stage's own ``require_power_drop`` still wins. null/true = the default
+    #: (the miss fails as ``power_control_ineffective``).
+    require_power_drop: bool | None = None
     #: Factory MAC esptool reads from the chip ("aa:bb:cc:dd:ee:ff"; "-" / no
     #: separators accepted). Jobs compare it before any erase/flash/secrets write.
     mac: str | None = None
@@ -450,6 +459,8 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         host=dict(host_row) if host_row else None,
         auxes=[dict(a) for a in aux_rows],
         force_power_probe=bool(dict(row).get("force_power_probe")),
+        require_power_drop=dict(row).get("require_power_drop") is None
+        or bool(dict(row)["require_power_drop"]),
         **_wiring(dict(row)),
         mac=dict(row).get("mac"),
         chip=dict(row).get("chip"),
@@ -795,9 +806,6 @@ class _NoopHub:
     All methods are async no-ops; this lets the endpoint still execute
     the workflow and return whatever the (also empty) scan reports.
     """
-
-    async def all_off(self) -> None:
-        pass
 
     async def port_on(self, channel: int) -> None:
         pass

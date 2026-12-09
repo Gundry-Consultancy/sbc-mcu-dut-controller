@@ -138,7 +138,7 @@ async def post_device_power(
     source = f"api:{auth.subject or auth.kind}"
     power = await _resolve(request, device, source)
     try:
-        await power.act(body.action, off_s=body.off_s)
+        note = await power.act(body.action, off_s=body.off_s)
     except DevicePowerError as exc:
         await audit_manual(db_path, power, body.action, source=source, ok=False, error=str(exc))
         raise HTTPException(
@@ -149,6 +149,8 @@ async def post_device_power(
         "device_id": device_id,
         "action": body.action,
         "ok": True,
+        # OFF verification: "Verified: ..." / "OFF not verified (...)" / a warning.
+        "verification": note,
         "state": await power.state(),
     }
 

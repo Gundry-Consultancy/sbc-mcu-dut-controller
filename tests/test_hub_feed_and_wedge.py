@@ -107,13 +107,16 @@ async def test_reboot_never_switches_hub_feed_channel_sequential(no_sleep) -> No
     assert not any(c.endswith(".sh 0") for c in presses), presses
     # nothing pressed before the reboot (pre_off is opt-in, default off). The
     # sim's nodes never leave the bus, so each OFF had no effect: the channel is
-    # pressed back ON and the result reports it (not a failed power-up).
+    # pressed back ON (two short presses) and the result reports it (not a
+    # failed power-up).
     assert presses == [
         "bash -lc ~/turn_on.sh 1",
         "bash -lc ~/turn_off.sh 1",
         "bash -lc ~/turn_on.sh 1",
+        "bash -lc ~/turn_on.sh 1",
         "bash -lc ~/turn_on.sh 2",
         "bash -lc ~/turn_off.sh 2",
+        "bash -lc ~/turn_on.sh 2",
         "bash -lc ~/turn_on.sh 2",
     ]
     assert [m.split(" (")[0] for m in ok.power_off_ineffective] == [

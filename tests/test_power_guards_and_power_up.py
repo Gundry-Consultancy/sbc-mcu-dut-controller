@@ -104,20 +104,22 @@ async def test_adapter_refuses_to_cut_a_hub_feed(call) -> None:
 async def test_adapter_all_off_skips_hub_feeds() -> None:
     t = _transport()
     hub = SolenoidHubAdapter(transport=t, hub_feed_channels=[0])
-    switched = await hub.all_off()
-    assert switched == [1, 2, 3, 4, 5, 6, 7]
+    results = await hub.all_off()
+    assert [r.channel for r in results if r.status != "skipped"] == [1, 2, 3, 4, 5, 6, 7]
+    assert [(r.channel, r.status) for r in results if r.status == "skipped"] == [(0, "skipped")]
     calls = _cli_calls(t)
     assert ["all_off"] not in calls
     assert {c[1] for c in calls} == {"1", "2", "3", "4", "5", "6", "7"}
-    # OFF = normalising short presses then one long press: all CLI port_on pulses
-    assert all(c[0] == "port_on" for c in calls)
-    assert [c[1] for c in calls if "--on-duration" in c] == ["1", "2", "3", "4", "5", "6", "7"]
+    # bulk OFF = one long press per channel (CLI port_on pulse), no normalising ON
+    assert all(c[0] == "port_on" and "--on-duration" in c for c in calls)
+    assert [c[1] for c in calls] == ["1", "2", "3", "4", "5", "6", "7"]
 
 
 async def test_adapter_without_feeds_presses_every_channel() -> None:
     """No more CLI blanket all_off: it sends short-then-long on each channel."""
     t = _transport()
-    assert await SolenoidHubAdapter(transport=t).all_off() == list(range(8))
+    results = await SolenoidHubAdapter(transport=t).all_off()
+    assert [r.channel for r in results] == list(range(8))
     calls = _cli_calls(t)
     assert ["all_off"] not in calls
     assert [c[1] for c in calls if "--on-duration" in c] == [str(c) for c in range(8)]

@@ -6,15 +6,15 @@ synchronous driver lives in ``vendor/hil-detection/usb_hub.py``; this
 adapter calls a small CLI wrapper around it (``solenoid_hub_cli.py``
 deployed to ``/opt/hil/`` on the bench) over a :class:`HostTransport`.
 
-Public surface mirrors what :class:`UsbFingerprintAdapter` already
-expects in its ``hub`` provider slot, so wiring this in finally turns
-``/v1/devices/{id}/learn-usb`` from a no-op into a real depower/repower
-capture::
+Public surface (the ``hub`` provider slot of :class:`UsbFingerprintAdapter`
+uses ``port_on`` / ``port_off``)::
 
-    async def all_off()
     async def port_on(channel)
-    async def port_off(channel, *, hold_s=None)   # host off_hold_s, default 3.0
-    async def samd51_uf2(channel)       # double-tap timings
+    async def port_off(channel, *, hold_s=None)          # host off_hold_s, default 3.0
+    async def port_off_verified(channel, *, present=...)  # OFF that must drop the DUT
+    async def power_cycle(channel, *, present=None, ...)
+    async def all_off(*, skip=..., presence=...)          # manual web button only
+    async def samd51_uf2(channel)                         # double-tap timings
 
 **Button model.** Each bank-A solenoid presses a hub port's soft power button:
 a *short* press turns the port ON (idempotent), a *long* press turns it OFF.
@@ -27,11 +27,19 @@ deployed CLI; the CLI's own ``port_off`` always sends a leading short press
 0.5 s before the hold and is no longer used for bank A. The timings are per
 host (topology ``solenoid_timing``, see :class:`SolenoidTiming`).
 
-Bank B (8..15, BOOTSEL presses) keeps the legacy CLI ``port_off`` hold/release
-behaviour unchanged.
+A stage ``off_s`` may lengthen the hold but never shorten it below the host's
+``off_hold_s``. Bank B (8..15, BOOTSEL presses) keeps the legacy CLI
+``port_off`` hold/release behaviour and the CLI's default ON pulse.
 
-A power cycle can verify the OFF (``present=``): see
-:mod:`hil_controller.adapters.power_verify`.
+An OFF can be verified (``present=``): presence is sampled after the
+normalising presses, then the DUT must stay continuously gone (see
+:mod:`hil_controller.adapters.power_verify`). An OFF that did not take is
+followed by two short ON presses (back to the known state).
+
+**all_off** is a manual bulk action (the web "All OFF" button; nothing
+automatic calls it). It sends only the long OFF press per channel, no
+normalising ON, skips hub feeds and any channel the caller marks (devices on a
+protected USB path), and reports per channel whether the OFF was verified.
 
 Channel numbering matches ``device.solenoid_channel`` from topology YAML
 (0..7). All eight channels are operational per OQ9 stakeholder
@@ -55,15 +63,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any
 
 from hil_controller.adapters.power_verify import (
+    ABSENT_CONFIRM_S,
+    POWER_CONTROL_INEFFECTIVE,
+    PRESENCE_SAMPLE_S,
     PowerOffIneffectiveError,
     PresenceFn,
     await_absent,
-    power_off_ineffective_message,
+    presence_during,
+    restore_after_ineffective,
+    still_absent,
 )
 
 log = logging.getLogger(__name__)
@@ -84,6 +97,25 @@ class HubFeedChannelError(SolenoidHubError):
 
 #: Bank A: the power-latch channels ``all_off`` covers.
 POWER_CHANNELS = range(0, 8)
+
+#: Short presses that put a port back ON after an OFF that did not take.
+RESTORE_PRESSES = 2
+
+
+@dataclass(frozen=True)
+class ChannelOffResult:
+    """One channel's outcome in :meth:`SolenoidHubAdapter.all_off`.
+
+    ``status``: ``verified`` (its device left the bus and stayed gone),
+    ``not_verified`` (its device is still enumerated: the OFF had no effect),
+    ``unverified`` (OFF sent, but the device was absent or unknown before it),
+    ``no_device`` (OFF sent, nothing to watch), ``skipped`` (not pressed: hub
+    feed or protected), ``failed`` (the press itself failed).
+    """
+
+    channel: int
+    status: str
+    detail: str = ""
 
 async def _sleep(seconds: float) -> None:
     """Gap between presses. A module-level seam so tests can skip the real
@@ -231,39 +263,120 @@ class SolenoidHubAdapter:
     # Public API — matches the UsbFingerprintAdapter `hub` contract       #
     # ------------------------------------------------------------------ #
 
-    async def all_off(self) -> list[int]:
-        """Send the OFF sequence to every bank-A hub port except hub feeds.
+    async def all_off(
+        self,
+        *,
+        skip: Mapping[int, str] | None = None,
+        presence: Mapping[int, PresenceFn] | None = None,
+        disappear_timeout_s: float = 10.0,
+        absent_confirm_s: float = ABSENT_CONFIRM_S,
+        poll_s: float = 0.5,
+    ) -> list[ChannelOffResult]:
+        """Manual bulk OFF: ONE long press per bank-A channel, nothing else.
 
-        Round-robin, one CLI call at a time (the MCP23017 writes are
-        read-modify-write, so presses are never sent concurrently): every
-        channel gets its normalising ON presses, then after ``pre_off_wait_s``
-        each gets its single long OFF press in turn. Hub-feed channels are left
-        as found. Returns the channels switched off.
+        Only the web "All OFF" button calls this; nothing automatic does. No
+        normalising ON presses (they would power up every port that was
+        deliberately off, all at once, and on a host whose OFF does not work
+        leave everything ON). Channels go one at a time (the MCP23017 writes are
+        read-modify-write). Hub-feed channels and the channels in ``skip``
+        (``{channel: reason}``, e.g. a device on a protected USB path) are not
+        touched.
+
+        ``presence`` maps a channel to its device's presence probe: the
+        channel's result is ``verified`` only when the device was there before
+        the press and then stayed gone for ``absent_confirm_s``. Nothing is
+        pressed back ON when it did not drop (the caller asked for OFF).
         """
-        switched = [c for c in POWER_CHANNELS if c not in self.hub_feed_channels]
+        skip = dict(skip or {})
+        presence = dict(presence or {})
+        results: list[ChannelOffResult] = []
+        todo: list[int] = []
+        for ch in POWER_CHANNELS:
+            if ch in self.hub_feed_channels:
+                results.append(
+                    ChannelOffResult(ch, "skipped", "hub feed: powers a whole hub, left as found")
+                )
+            elif ch in skip:
+                results.append(ChannelOffResult(ch, "skipped", skip[ch]))
+            else:
+                todo.append(ch)
         if self.hub_feed_channels:
             log.warning(
                 "solenoid all_off: skipping hub-feed channel(s) %s",
                 sorted(self.hub_feed_channels),
             )
-        t = self.timing
-        for i in range(t.normalise_presses):
-            if i:
-                await _sleep(t.normalise_gap_s)
-            for ch in switched:
-                await self.port_on(ch)
-        if t.normalise_presses > 0:
-            await _sleep(t.pre_off_wait_s)
-        for ch in switched:
-            await self._long_press(ch, t.off_hold_s)
-        return switched
+        # Who is there before the OFF (concurrent reads; the presses stay serial).
+        probed = [ch for ch in todo if ch in presence]
+        before = dict(
+            zip(
+                probed,
+                await asyncio.gather(
+                    *(
+                        presence_during(presence[ch], window_s=PRESENCE_SAMPLE_S, poll_s=poll_s)
+                        for ch in probed
+                    )
+                ),
+                strict=True,
+            )
+        )
+        pressed: list[int] = []
+        failed: dict[int, str] = {}
+        for ch in todo:
+            try:
+                await self._long_press(ch, self.timing.off_hold_s)
+                pressed.append(ch)
+            except SolenoidHubError as exc:
+                failed[ch] = str(exc)
+
+        async def _verify(ch: int) -> ChannelOffResult:
+            if ch in failed:
+                return ChannelOffResult(ch, "failed", failed[ch])
+            if ch not in presence:
+                return ChannelOffResult(ch, "no_device", "OFF sent; no device to watch")
+            was = before.get(ch)
+            if was is None:
+                return ChannelOffResult(
+                    ch, "unverified", "OFF sent; presence unknown before it (check failed)"
+                )
+            if not was:
+                return ChannelOffResult(
+                    ch, "unverified", "OFF sent; device was not enumerated before it"
+                )
+            if await await_absent(
+                presence[ch],
+                timeout_s=disappear_timeout_s,
+                poll_s=poll_s,
+                confirm_s=absent_confirm_s,
+            ):
+                return ChannelOffResult(ch, "verified", "device left the bus")
+            return ChannelOffResult(
+                ch,
+                "not_verified",
+                f"device still enumerated {disappear_timeout_s:.0f}s after the OFF "
+                f"({POWER_CONTROL_INEFFECTIVE}); port left as is",
+            )
+
+        results.extend(await asyncio.gather(*(_verify(ch) for ch in todo)))
+        return sorted(results, key=lambda r: r.channel)
 
     async def port_on(self, channel: int) -> None:
-        """One short press: brings the hub port up (idempotent when already ON)."""
+        """One short press: brings the hub port up (idempotent when already ON).
+
+        The host's ``on_press_s`` applies to the bank-A power latches only; a
+        bank-B (BOOTSEL) press keeps the CLI default pulse.
+        """
         args = ["port_on", _channel_arg(channel)]
-        if self.timing.on_press_s != CLI_DEFAULT_ON_S:
+        if int(channel) in POWER_CHANNELS and self.timing.on_press_s != CLI_DEFAULT_ON_S:
             args += ["--on-duration", str(self.timing.on_press_s)]
         await self._call(*args, what=f"port_on({channel})")
+
+    async def restore_on(self, channel: int) -> None:
+        """Back to the known-ON state after an OFF that did not take: two short
+        presses (``normalise_gap_s`` apart), whatever ``normalise_presses`` is."""
+        for i in range(RESTORE_PRESSES):
+            if i:
+                await _sleep(self.timing.normalise_gap_s)
+            await self.port_on(channel)
 
     async def _long_press(self, channel: int, hold_s: float) -> None:
         """One isolated press held ``hold_s`` (a plain HIGH pulse via CLI ``port_on``).
@@ -281,6 +394,26 @@ class SolenoidHubAdapter:
             what=f"port_off({channel}) long press {hold_s}s",
         )
 
+    def off_hold(self, hold_s: float | None) -> float:
+        """The long-press hold for an OFF: the host's ``off_hold_s`` is the minimum.
+
+        A caller's ``hold_s`` (a stage ``off_s``) may lengthen it, never shorten
+        it: a hold below the host's calibrated value is raised to it (logged).
+        """
+        host = self.timing.off_hold_s
+        if hold_s is None:
+            return host
+        hold = float(hold_s)
+        if hold < host:
+            log.warning(
+                "solenoid OFF hold %.1fs is below this host's off_hold_s %.1fs; using %.1fs",
+                hold,
+                host,
+                host,
+            )
+            return host
+        return hold
+
     async def normalise_on(self, channel: int) -> None:
         """Short ON presses (``normalise_presses``, ``normalise_gap_s`` apart).
 
@@ -290,6 +423,38 @@ class SolenoidHubAdapter:
             if i:
                 await _sleep(self.timing.normalise_gap_s)
             await self.port_on(channel)
+
+    async def _send_off(
+        self,
+        channel: int,
+        *,
+        hold_s: float | None,
+        post_off_s: float,
+        present: PresenceFn | None = None,
+        poll_s: float = 0.5,
+    ) -> bool | None:
+        """Bank-A OFF: normalise ON, wait, ONE long press, optional settle.
+
+        With ``present`` the DUT's presence is sampled during the pre-OFF wait,
+        AFTER the normalising presses (a port that was off is now on, a board
+        mid-reset gets a few seconds to show up). Returns that sample (None =
+        not sampled / unknown).
+        """
+        hold = self.off_hold(hold_s)
+        _channel_arg(channel)  # validate before any press
+        await self.normalise_on(channel)
+        pre = self.timing.pre_off_wait_s if self.timing.normalise_presses > 0 else 0.0
+        was: bool | None = None
+        if present is not None:
+            was = await presence_during(
+                present, window_s=max(pre, PRESENCE_SAMPLE_S), poll_s=poll_s
+            )
+        elif pre > 0:
+            await _sleep(pre)
+        await self._long_press(channel, hold)
+        if post_off_s > 0:
+            await _sleep(post_off_s)
+        return was
 
     async def port_off(
         self,
@@ -302,10 +467,11 @@ class SolenoidHubAdapter:
 
         Bank A (0..7): ``normalise_presses`` short ON presses ``normalise_gap_s``
         apart, ``pre_off_wait_s``, then one long press of ``hold_s`` (default:
-        the host's ``off_hold_s``, 3.0 s). ``post_off_s`` adds a settle after the
-        long press so the port fully depowers (capacitors discharge) before it is
-        treated as off. This only *sends* the OFF: :meth:`power_cycle` with
-        ``present=`` verifies that it took effect.
+        the host's ``off_hold_s``, 3.0 s; a shorter ``hold_s`` is raised to it).
+        ``post_off_s`` adds a settle after the long press so the port fully
+        depowers (capacitors discharge) before it is treated as off. This only
+        *sends* the OFF: :meth:`port_off_verified` / :meth:`power_cycle` with
+        ``present=`` verify that it took effect.
 
         Bank B (8..15, BOOTSEL presses) keeps the legacy CLI ``port_off`` release
         (pressed twice, 120 ms apart, hold 1.0 s unless ``hold_s`` is given).
@@ -316,14 +482,74 @@ class SolenoidHubAdapter:
                 channel, hold_s=1.0 if hold_s is None else hold_s, post_off_s=post_off_s
             )
             return
-        hold = self.timing.off_hold_s if hold_s is None else float(hold_s)
-        _channel_arg(channel)  # validate before any press
-        await self.normalise_on(channel)
-        if self.timing.normalise_presses > 0:
-            await _sleep(self.timing.pre_off_wait_s)
-        await self._long_press(channel, hold)
-        if post_off_s > 0:
-            await _sleep(post_off_s)
+        await self._send_off(channel, hold_s=hold_s, post_off_s=post_off_s)
+
+    async def port_off_verified(
+        self,
+        channel: int,
+        *,
+        present: PresenceFn | None,
+        hold_s: float | None = None,
+        post_off_s: float = 0.0,
+        disappear_timeout_s: float = 10.0,
+        absent_confirm_s: float = ABSENT_CONFIRM_S,
+        require_power_drop: bool = True,
+        device: str | None = None,
+        poll_s: float = 0.5,
+        on_line: Callable[[str], None] | None = None,
+    ) -> bool | None:
+        """:meth:`port_off`, then check the DUT actually dropped.
+
+        Presence is sampled after the normalising ON presses, just before the
+        long press. A DUT that was there must then be continuously gone for
+        ``absent_confirm_s`` (starting within ``disappear_timeout_s``). If not,
+        the OFF had no effect: the port is pressed back ON (two short presses)
+        and :class:`PowerOffIneffectiveError` is raised. With
+        ``require_power_drop=False`` that is only reported, and the port is left
+        as the OFF left it.
+
+        Returns True (verified), False (not verified, not required) or None
+        (nothing to check: no probe, bank B, or the DUT was absent / unknown
+        before the OFF; reported through ``on_line``).
+        """
+        self._refuse_feed(channel, "port_off")
+        if present is None or int(channel) not in POWER_CHANNELS:
+            await self.port_off(channel, hold_s=hold_s, post_off_s=post_off_s)
+            return None
+        was = await self._send_off(
+            channel, hold_s=hold_s, post_off_s=post_off_s, present=present, poll_s=poll_s
+        )
+        label = device or f"the DUT on ch {channel}"
+        backend = f"solenoid ch {channel}"
+        if was is None:
+            _report(
+                on_line,
+                f"{label}: presence check failed before the OFF on {backend}; "
+                "the OFF cannot be verified",
+            )
+            return None
+        if not was:
+            _report(
+                on_line,
+                f"{label} absent before the OFF on {backend}; the OFF cannot be verified",
+            )
+            return None
+        if await await_absent(
+            present, timeout_s=disappear_timeout_s, poll_s=poll_s, confirm_s=absent_confirm_s
+        ):
+            return True
+        err = PowerOffIneffectiveError(
+            device=label, backend=backend, timeout_s=disappear_timeout_s
+        )
+        if require_power_drop:
+            await restore_after_ineffective(lambda: self.restore_on(channel), err)
+            raise err
+        _report(
+            on_line,
+            f"WARNING: {label} still enumerated {disappear_timeout_s:.0f}s after the OFF on "
+            f"{backend} ({POWER_CONTROL_INEFFECTIVE}; require_power_drop=false: continuing)",
+        )
+        return False
 
     async def _legacy_port_off(
         self,
@@ -361,7 +587,7 @@ class SolenoidHubAdapter:
         off_s: float | None = None,
         settle_s: float = 1.5,
         **verify: Any,
-    ) -> None:
+    ) -> bool | None:
         """Cold-boot an RP2040/RP2350 into its BOOTSEL ROM.
 
         Holds the BOOTSEL press solenoid (bank B, ``bootsel_channel``),
@@ -373,8 +599,9 @@ class SolenoidHubAdapter:
         Shared by the web BOOTSEL route and the ``enter_bootsel`` bench stage —
         this is the single place the hold/cycle/release choreography lives.
         ``verify`` (``present``, ``require_power_drop``, ``device``,
-        ``disappear_timeout_s``) goes to :meth:`power_cycle`, so an OFF that
-        leaves the DUT up fails here too (BOOTSEL still released).
+        ``disappear_timeout_s``, ``absent_confirm_s``, ``on_line``) goes to
+        :meth:`power_cycle`, so an OFF that leaves the DUT up fails here too
+        (BOOTSEL still released). Returns :meth:`power_cycle`'s result.
         """
         self._refuse_feed(power_channel, "bootsel_entry power-cycle")
         hold = self.port_off if inverted else self.port_on
@@ -382,7 +609,9 @@ class SolenoidHubAdapter:
         await hold(bootsel_channel)  # hold BOOTSEL
         try:
             # cold boot with it held
-            await self.power_cycle(power_channel, off_s=off_s, settle_s=settle_s, **verify)
+            return await self.power_cycle(
+                power_channel, off_s=off_s, settle_s=settle_s, **verify
+            )
         finally:
             await release(bootsel_channel)  # release BOOTSEL
 
@@ -395,59 +624,79 @@ class SolenoidHubAdapter:
         post_off_s: float = 0.0,
         present: PresenceFn | None = None,
         disappear_timeout_s: float = 10.0,
+        absent_confirm_s: float = ABSENT_CONFIRM_S,
         require_power_drop: bool = True,
         device: str | None = None,
         poll_s: float = 0.5,
-        was_present: bool | None = None,
+        on_line: Callable[[str], None] | None = None,
     ) -> bool | None:
-        """``port_off`` then ``port_on`` (with optional settle), optionally verified.
+        """OFF then ON (with optional settle), optionally verified.
 
-        ``off_s`` is the long-press hold (default: the host's ``off_hold_s``);
-        ``post_off_s`` waits after the OFF for the port to depower (a true cold
-        boot); ``settle_s`` waits before the ON.
+        ``off_s`` is the long-press hold (default: the host's ``off_hold_s``,
+        which is also its minimum); ``post_off_s`` waits after the OFF for the
+        port to depower (a true cold boot); ``settle_s`` waits before the ON.
 
         With ``present`` (an async "is the DUT enumerated?" probe) the OFF is
-        verified: a DUT that was present before and is still present
-        ``disappear_timeout_s`` after the OFF means the OFF had no effect. The
-        port is pressed back ON (the known state) and
-        :class:`~hil_controller.adapters.power_verify.PowerOffIneffectiveError`
-        is raised, or only logged when ``require_power_drop`` is False.
-
-        ``was_present`` passes a pre-OFF presence the caller already observed
-        (skips the adapter's own pre-check).
+        verified as in :meth:`port_off_verified` (sustained absence), and the
+        DUT must still be absent right before the ON press: back on the bus
+        while its port is off means the OFF did not hold. Either miss presses
+        the port back ON and raises
+        :class:`~hil_controller.adapters.power_verify.PowerOffIneffectiveError`,
+        or (``require_power_drop=False``) is only reported and the cycle goes on.
 
         Returns True when the OFF was verified, False when it was not (and not
         required), None when nothing could be checked (no probe, or the DUT was
-        already absent).
+        absent / unknown before the OFF).
         """
         self._refuse_feed(channel, "power_cycle")
-        if present is not None and was_present is None:
-            was_present = False
-            try:
-                was_present = bool(await present())
-            except Exception:  # noqa: BLE001 — unknown pre-state: cannot verify
-                log.warning("power_cycle ch %s: presence probe failed before OFF", channel)
-        await self.port_off(channel, hold_s=off_s, post_off_s=post_off_s)
-        verified: bool | None = None
-        if present is not None and was_present:
-            verified = await await_absent(present, timeout_s=disappear_timeout_s, poll_s=poll_s)
-            if not verified:
-                label = device or f"the DUT on ch {channel}"
-                backend = f"solenoid ch {channel}"
-                await self.port_on(channel)  # back to the known-ON state
-                if require_power_drop:
-                    raise PowerOffIneffectiveError(
-                        device=label, backend=backend, timeout_s=disappear_timeout_s
-                    )
-                log.warning(
-                    "%s (require_power_drop=false: continuing)",
-                    power_off_ineffective_message(label, backend, disappear_timeout_s),
-                )
-                return False
+        try:
+            verified = await self.port_off_verified(
+                channel,
+                present=present,
+                hold_s=off_s,
+                post_off_s=post_off_s,
+                disappear_timeout_s=disappear_timeout_s,
+                absent_confirm_s=absent_confirm_s,
+                require_power_drop=require_power_drop,
+                device=device,
+                poll_s=poll_s,
+                on_line=on_line,
+            )
+        except PowerOffIneffectiveError:
+            raise
+        except SolenoidHubError:
+            # A press failed mid-sequence: the port state is unknown. One
+            # best-effort ON (a short press never cuts power), then report.
+            if int(channel) in POWER_CHANNELS:
+                try:
+                    await self.port_on(channel)
+                except SolenoidHubError as exc:
+                    log.warning("power_cycle ch %s: best-effort ON failed: %s", channel, exc)
+            raise
         if settle_s > 0:
             await _sleep(settle_s)
+        if verified and present is not None and not await still_absent(present):
+            label = device or f"the DUT on ch {channel}"
+            err = PowerOffIneffectiveError(
+                device=label,
+                backend=f"solenoid ch {channel}",
+                timeout_s=disappear_timeout_s,
+                detail="device back on the bus before the ON press, with its port still off",
+            )
+            if require_power_drop:
+                await restore_after_ineffective(lambda: self.restore_on(channel), err)
+                raise err
+            _report(on_line, f"WARNING: {err} (require_power_drop=false: continuing)")
+            verified = False
         await self.port_on(channel)
         return verified
+
+
+def _report(on_line: Callable[[str], None] | None, msg: str) -> None:
+    """A verification note: to the caller's job log when given, and the logger."""
+    log.warning("%s", msg)
+    if on_line is not None:
+        on_line(msg)
 
 
 async def host_hub_feed_channels(db_path: str | None, host_id: str | None) -> frozenset[int]:

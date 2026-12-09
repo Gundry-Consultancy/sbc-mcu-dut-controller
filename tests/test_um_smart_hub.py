@@ -1098,11 +1098,17 @@ async def test_power_cycle_stage_fails_when_dut_survives_the_off(hub, no_sleep):
     ssh = _BackPoweredHost(hub, 3)
     ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
                        log_serial_port=NODE, device=_device())
-    with pytest.raises(PowerControlIneffectiveError, match="power-off had no effect") as info:
-        # short window: um-hub's wait is wall-clock and sleep is stubbed here
+    with pytest.raises(
+        PowerControlIneffectiveError,
+        match="um-hub port reported off but mcu-c5 still enumerated.*back-powered or "
+        "wrong port mapping",
+    ) as info:
+        # short window (sleep is stubbed here)
         await _stage_power_cycle({"type": "power_cycle", "disappear_timeout_s": 0.2}, ctx)
     assert not isinstance(info.value, HostUsbWedgedError)
-    assert "um-hub" in str(info.value)
+    # the read-back proved VBUS off: its own code, still infra
+    assert info.value.code == "power_backfeed_suspected"
+    assert "power_backfeed_suspected: infra error, not a test verdict" in str(info.value)
     assert [q["on"] for _p, q in hub.posts()] == ["0", "1"]
     assert hub.enabled[3] is True
 

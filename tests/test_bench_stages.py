@@ -585,14 +585,15 @@ async def test_power_cycle_uses_solenoid_when_channel_mapped() -> None:
     ctx = _ctx(dut, hub=hub, device={"solenoid_channel": 3})
     # await_enumeration:false → the timed power_cycle path (no presence probes).
     await run_stages(
-        [{"type": "power_cycle", "off_s": 1.0, "settle_s": 0, "await_enumeration": False}], ctx
+        [{"type": "power_cycle", "off_s": 4.0, "settle_s": 0, "await_enumeration": False}], ctx
     )
     hub_argvs = _argvs(hub)
-    # power_cycle == OFF (normalise ONs + one long press) then a short ON, channel 3
+    # power_cycle == OFF (normalise ONs + one long press) then a short ON, channel 3;
+    # off_s may lengthen the host hold (3.0 s default), never shorten it
     assert [a[2:] for a in hub_argvs] == [
         ["port_on", "3"],
         ["port_on", "3"],
-        ["port_on", "3", "--on-duration", "1.0"],
+        ["port_on", "3", "--on-duration", "4.0"],
         ["port_on", "3"],
     ]
     assert dut.exec.await_count == 0  # no esptool fallback when channel exists
@@ -603,8 +604,9 @@ async def test_power_cycle_awaits_disappear_then_reappear() -> None:
     """Default path: confirm present → power off → await the by-path node vanish
     → power on → await it re-enumerate, all via `test -e` probes on the DUT."""
     hub = _transport()
-    # test -e exit codes: present (pre-check) → absent (disappeared) → present (back)
-    seq = iter([0, 1, 0])
+    # test -e exit codes: present (pre-OFF sample) → absent, and staying absent
+    # for the 4 s confirm window + the re-check before the ON → present (back)
+    seq = iter([0] + [1] * 10 + [0])
 
     async def dut_exec(argv, **kw):
         if argv[:2] == ["test", "-e"]:

@@ -51,6 +51,8 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
         "power_hub": None,
         # Boolean; the export emits it only when true, so false == unset.
         "force_power_probe": None,
+        # Boolean defaulting to TRUE; the export emits it only when false.
+        "require_power_drop": None,
     },
     "auxes": {
         "kind": "",
@@ -92,11 +94,20 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
 #: Boolean flags whose ``false`` means the same as leaving them out.
 FLAG_FIELDS: dict[str, set[str]] = {"devices": {"force_power_probe"}}
 
+#: Boolean flags that default to TRUE: ``true`` means the same as leaving them out.
+TRUE_FLAG_FIELDS: dict[str, set[str]] = {"devices": {"require_power_drop"}}
+
 
 def flag_value(section: str, field: str, value: Any) -> Any:
-    """``True`` for a set flag, ``None`` for false / missing; other fields unchanged."""
+    """``True`` for a set flag, ``None`` for false / missing; other fields unchanged.
+
+    A default-true flag (:data:`TRUE_FLAG_FIELDS`) reads ``False`` only when
+    explicitly false, else ``None``.
+    """
     if field in FLAG_FIELDS.get(section, ()):
         return True if value else None
+    if field in TRUE_FLAG_FIELDS.get(section, ()):
+        return False if value is not None and not value else None
     return value
 
 

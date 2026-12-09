@@ -348,6 +348,13 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     except Exception:
         pass  # column already exists
 
+    # Per-device require_power_drop (adapters/power_verify.py): NULL = true.
+    try:
+        await db.execute("ALTER TABLE devices ADD COLUMN require_power_drop INTEGER")
+        await db.commit()
+    except Exception:
+        pass  # column already exists
+
     # Device/hub exclusivity leases.
     try:
         await db.execute(

@@ -256,12 +256,16 @@ async def test_host_solenoid_all_off(bench_client) -> None:
     client, app = bench_client
     r = await client.post("/ui/hosts/rpi-displays/solenoid/all-off", cookies=COOKIE)
     assert r.status_code == 200
-    assert "All channels OFF" in r.text
+    # nothing could be verified (no device records): never "All channels OFF"
+    assert "All channels OFF" not in r.text
+    assert "OFF sent to channels [0, 1, 2, 3, 4, 5, 6, 7]" in r.text
+    assert "no device" in r.text
     argvs = [c.args[0] for c in app.state.stub_transport.exec.call_args_list]
-    # one long (OFF) press per bank-A channel, never the CLI's short-long all_off
-    assert [a[3] for a in argvs if len(a) > 3 and _long_press(a, a[3])] == [
-        str(c) for c in range(8)
-    ]
+    # one long (OFF) press per bank-A channel and nothing else: no normalising
+    # ON, never the CLI's short-long all_off
+    presses = [a for a in argvs if len(a) > 3 and a[2] in ("port_on", "port_off")]
+    assert [a[3] for a in presses] == [str(c) for c in range(8)]
+    assert all(_long_press(a, a[3]) for a in presses)
     assert not any(a[-1] == "all_off" for a in argvs)
 
 

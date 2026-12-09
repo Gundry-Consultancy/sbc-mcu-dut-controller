@@ -97,17 +97,19 @@ def _record_sleeps(monkeypatch) -> list[float]:
 
 
 @pytest.mark.asyncio
-async def test_all_off_round_robin_normalise_then_one_long_press_each(monkeypatch) -> None:
+async def test_all_off_sends_one_long_press_per_channel_and_no_on(monkeypatch) -> None:
     waits = _record_sleeps(monkeypatch)
     tp = _transport()
     hub = SolenoidHubAdapter(transport=tp)
-    assert await hub.all_off() == list(range(8))
+    results = await hub.all_off()
+    assert [r.channel for r in results] == list(range(8))
+    assert {r.status for r in results} == {"no_device"}  # nothing to watch: not verified
     argvs = _argvs(tp)
-    # never the CLI's blanket all_off (its port_off sends short-then-long)
+    # never the CLI's blanket all_off, and no normalising ON (it would power up
+    # every idle-off port at once): only the long OFF press, channel by channel
     assert all(a[2] != "all_off" and a[2] != "port_off" for a in argvs)
-    chans = list(range(8))
-    assert argvs == [_short(c) for c in chans] * 2 + [_long(c) for c in chans]
-    assert waits == [3.0, 3.0]  # between the ON passes, then before the long presses
+    assert argvs == [_long(c) for c in range(8)]
+    assert waits == []
 
 
 @pytest.mark.asyncio
@@ -307,9 +309,10 @@ async def test_power_cycle_off_without_effect_restores_on_and_raises() -> None:
     )
     assert "infra error, not a test verdict" in msg
     assert ei.value.code == "power_control_ineffective"
-    # pressed back to the known-ON state after the ineffective OFF, nothing else
-    assert _argvs(tp) == [*_off_seq(2), _short(2)]
-    assert len(seen) == 1 + 21  # pre-check + polls across the 10 s window (0.5 s)
+    # pressed back to the known-ON state (two short presses), nothing else
+    assert _argvs(tp) == [*_off_seq(2), _short(2), _short(2)]
+    # pre-OFF sample (present at once) + polls across the 10 s window (0.5 s)
+    assert len(seen) == 1 + 21
 
 
 @pytest.mark.asyncio
@@ -329,5 +332,5 @@ async def test_power_cycle_absent_device_is_not_verified() -> None:
     hub = SolenoidHubAdapter(transport=tp)
     present, seen = _presence([False])
     assert await hub.power_cycle(2, present=present) is None
-    assert seen == [False]
+    assert seen == [False] * 7  # sampled over the 3 s pre-OFF wait, never seen
     assert _argvs(tp) == [*_off_seq(2), _short(2)]

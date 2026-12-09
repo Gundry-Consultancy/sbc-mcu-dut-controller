@@ -68,8 +68,10 @@ async def test_await_absent_counts_probe_errors_as_present() -> None:
     assert len(calls) == 5  # 4 intervals + the first check
 
 
-async def test_await_absent_true_once_gone() -> None:
-    states = iter([True, True, False])
+async def test_await_absent_true_once_gone_and_stays_gone() -> None:
+    # One absent poll is not enough (see test_power_off_sustained.py); a DUT
+    # that leaves and stays gone for absent_confirm_s (4 s) is.
+    states = iter([True, True] + [False] * 9)
 
     async def present() -> bool:
         return next(states)
@@ -201,7 +203,8 @@ async def test_presence_probe_off_without_effect_restores_on_and_reports(no_hr_s
     assert host.presses() == [
         "bash -lc ~/turn_on.sh 2",
         "bash -lc ~/turn_off.sh 2",
-        "bash -lc ~/turn_on.sh 2",  # back to the known-ON state
+        "bash -lc ~/turn_on.sh 2",  # back to the known-ON state: two short presses
+        "bash -lc ~/turn_on.sh 2",
     ]
 
 
@@ -294,11 +297,13 @@ async def test_power_cycle_stage_fails_infra_when_off_has_no_effect() -> None:
     assert str(info.value).startswith(
         "power-off had no effect on mcu-metro-lcd-16x2 (solenoid ch 2): device still enumerated"
     )
-    # normalise ON x2, ONE long press (host default 3.0 s), then back ON; nothing more
+    # normalise ON x2, ONE long press (host default 3.0 s), then back ON (two
+    # short presses); nothing more
     assert bench.presses() == [
         ["port_on", "2"],
         ["port_on", "2"],
         ["port_on", "2", "--on-duration", "3.0"],
+        ["port_on", "2"],
         ["port_on", "2"],
     ]
     assert any(ln.startswith("ERROR: power-off had no effect") for ln in lines)
@@ -386,6 +391,8 @@ async def test_teardown_off_without_effect_is_reported_and_restored() -> None:
     adapter.params = {}
     adapter._hub_feeds = frozenset()
     adapter._solenoid_timing = None
+    adapter._db_path = None
+    adapter._emit = None
     adapter._bridge_power = lambda: None  # type: ignore[method-assign]
     adapter._sink = lambda _k, m: sink.append(m)  # type: ignore[method-assign]
     await adapter._power_off_dut()

@@ -55,6 +55,9 @@ class _FakeHub:
     async def port_off(self, ch, **kw):
         self.offs.append(int(ch))
 
+    async def port_off_verified(self, ch, **kw):
+        self.offs.append(int(ch))
+
 
 class _FakeTransport:
     def __init__(self, present=True):

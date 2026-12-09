@@ -131,7 +131,11 @@ CREATE TABLE IF NOT EXISTS devices (
     -- esptool --chip family ("esp32s3"). NULL = not recorded (identity check
     -- off by default); a mismatch aborts the job before writing.
     mac                 TEXT,
-    chip                TEXT
+    chip                TEXT,
+    -- 0 = a power-OFF that leaves this device enumerated is only logged (a board
+    -- powered from elsewhere); NULL/1 = it fails as power_control_ineffective.
+    -- A stage's require_power_drop overrides it. See adapters/power_verify.py.
+    require_power_drop  INTEGER
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).

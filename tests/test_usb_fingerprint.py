@@ -62,25 +62,47 @@ async def client(app) -> AsyncGenerator[AsyncClient, None]:
         yield ac
 
 
+_RUNTIME = {"busid": "1-1.1.3", "vid": "239a", "pid": "8053", "description": "WipperSnapper"}
+_UF2 = {"busid": "1-1.1.3", "vid": "239a", "pid": "0035", "description": "UF2"}
+
+
 class FakeHub:
-    """Records solenoid + scan calls so tests can assert ordering."""
+    """A solenoid hub + ``usbip list`` with shared power state.
 
-    def __init__(self, sequence: list[list[dict]]):
-        self._sequence = list(sequence)
+    Each ``port_on`` brings up the next entry of *appearances* (the last one
+    repeats); ``port_off`` drops the port when that OFF is effective
+    (*effective*: one flag per OFF, the last one repeats). ``scan`` lists the
+    port only while it is powered. Calls are recorded for ordering asserts.
+    """
+
+    def __init__(
+        self, appearances: list[list[dict]], *, effective: list[bool] | None = None
+    ) -> None:
+        self._appearances = list(appearances) or [[]]
+        self._effective = list(effective or [True])
+        self._current = self._appearances[0]
+        self.powered = True
+        self.offs = 0
         self.calls: list[str] = []
-
-    async def all_off(self):
-        self.calls.append("all_off")
 
     async def port_on(self, ch: int):
         self.calls.append(f"port_on:{ch}")
+        if not self.powered:
+            self._current = self._appearances[0]
+            if len(self._appearances) > 1:
+                self._appearances.pop(0)
+        self.powered = True
 
     async def port_off(self, ch: int, **kw):
         self.calls.append(f"port_off:{ch}")
+        eff = self._effective[min(self.offs, len(self._effective) - 1)]
+        self.offs += 1
+        if eff:
+            self.powered = False
 
     def scan(self) -> list[dict]:
         self.calls.append("scan")
-        return self._sequence.pop(0) if self._sequence else []
+        return list(self._current) if self.powered else []
 
 
 # -- adapter logic --------------------------------------------------------
@@ -90,14 +112,7 @@ class FakeHub:
 async def test_fingerprint_captures_runtime_id(app):
     from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
 
-    fake_hub = FakeHub(
-        sequence=[
-            # baseline (everything off): empty
-            [],
-            # after port_on: one device appears
-            [{"busid": "1-1.1.3", "vid": "239a", "pid": "8053", "description": "WipperSnapper"}],
-        ]
-    )
+    fake_hub = FakeHub(appearances=[[_RUNTIME]])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db,
         hub=fake_hub,
@@ -110,9 +125,11 @@ async def test_fingerprint_captures_runtime_id(app):
     assert rows[0]["vid"] == "239a"
     assert rows[0]["pid"] == "8053"
     assert rows[0]["source"] == "learn-job"
-    # ordering: all_off → scan baseline → port_on → scan capture
-    assert fake_hub.calls[0] == "all_off"
+    # ordering: own channel OFF -> verified empty -> port_on -> scan capture;
+    # never a bulk all_off (that would cut every other DUT on the host)
+    assert fake_hub.calls[0] == "port_off:3"
     assert "port_on:3" in fake_hub.calls
+    assert not any(c.startswith("all_off") for c in fake_hub.calls)
 
 
 @pytest.mark.asyncio
@@ -120,23 +137,14 @@ async def test_fingerprint_classifies_bootloader_vs_runtime(app):
     """With include_reset_cycle, two distinct VIDs/PIDs get role tags."""
     from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
 
-    fake_hub = FakeHub(
-        sequence=[
-            [],  # baseline
-            [
-                {"busid": "1-1.1.3", "vid": "239a", "pid": "0035", "description": "UF2"}
-            ],  # bootloader after first power-on
-            [],  # reset-cycle OFF verified: the port left the bus
-            [
-                {"busid": "1-1.1.3", "vid": "239a", "pid": "8053", "description": "WipperSnapper"}
-            ],  # runtime after reset
-        ]
-    )
+    # first power-on: the UF2 bootloader; after the reset cycle: the runtime
+    fake_hub = FakeHub(appearances=[[_UF2], [_RUNTIME]])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db,
         hub=fake_hub,
         scan_fn=fake_hub.scan,
         settle_s=0,
+        reset_settle_s=0,
     )
     rows = await adapter.learn(device_id="dev1", job_id="learn-2", include_reset_cycle=True)
 
@@ -145,12 +153,9 @@ async def test_fingerprint_classifies_bootloader_vs_runtime(app):
     assert roles.get("8053") == "runtime"
 
 
-_UF2 = {"busid": "1-1.1.3", "vid": "239a", "pid": "0035", "description": "UF2"}
-
-
 @pytest.mark.asyncio
-async def test_fingerprint_fails_when_all_off_left_the_port_up(app):
-    """The solenoid did nothing: the port is still listed after all_off, so the
+async def test_fingerprint_fails_when_the_off_left_the_port_up(app):
+    """The solenoid did nothing: the port is still listed after the OFF, so the
     learn fails as power_control_ineffective (and the channel is pressed back ON)
     instead of recording a 'fresh' appearance that never happened."""
     from hil_controller.adapters.usb_fingerprint import (
@@ -158,14 +163,39 @@ async def test_fingerprint_fails_when_all_off_left_the_port_up(app):
         UsbFingerprintAdapter,
     )
 
-    fake_hub = FakeHub(sequence=[[_UF2]] * 50)
+    fake_hub = FakeHub(appearances=[[_UF2]], effective=[False])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
     )
     with pytest.raises(FingerprintError, match="power-off had no effect on dev1 at 1-1.1.3"):
         await adapter.learn(device_id="dev1", job_id="learn-noop")
-    assert fake_hub.calls[0] == "all_off"
+    assert fake_hub.calls[0] == "port_off:3"
     assert fake_hub.calls[-1] == "port_on:3"  # restored to the known-ON state
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_blip_is_not_a_verified_off(app):
+    """The port leaves the scan for one poll and comes back: not "off"."""
+    from hil_controller.adapters.usb_fingerprint import (
+        FingerprintError,
+        UsbFingerprintAdapter,
+    )
+
+    class _Blip(FakeHub):
+        def __init__(self) -> None:
+            super().__init__(appearances=[[_UF2]], effective=[False])
+            self.n = 0
+
+        def scan(self) -> list[dict]:
+            self.n += 1
+            return [] if self.n == 2 else super().scan()
+
+    fake_hub = _Blip()
+    adapter = UsbFingerprintAdapter(
+        db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
+    )
+    with pytest.raises(FingerprintError, match="power_control_ineffective"):
+        await adapter.learn(device_id="dev1", job_id="learn-blip")
 
 
 @pytest.mark.asyncio
@@ -175,13 +205,17 @@ async def test_fingerprint_fails_when_reset_cycle_off_had_no_effect(app):
         UsbFingerprintAdapter,
     )
 
-    fake_hub = FakeHub(sequence=[[], *([[_UF2]] * 50)])
+    fake_hub = FakeHub(appearances=[[_UF2]], effective=[True, False])
     adapter = UsbFingerprintAdapter(
-        db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
+        db_path=app.state._test_db,
+        hub=fake_hub,
+        scan_fn=fake_hub.scan,
+        settle_s=0,
+        reset_settle_s=0,
     )
     with pytest.raises(FingerprintError, match="power_control_ineffective"):
         await adapter.learn(device_id="dev1", job_id="learn-noop2", include_reset_cycle=True)
-    assert fake_hub.calls.count("port_off:3") == 1
+    assert fake_hub.calls.count("port_off:3") == 2
     assert fake_hub.calls[-1] == "port_on:3"
 
 
@@ -189,7 +223,7 @@ async def test_fingerprint_fails_when_reset_cycle_off_had_no_effect(app):
 async def test_fingerprint_tolerates_no_power_drop_when_not_required(app):
     from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
 
-    fake_hub = FakeHub(sequence=[[_UF2]] * 50)
+    fake_hub = FakeHub(appearances=[[_UF2]], effective=[False])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db,
         hub=fake_hub,
@@ -202,13 +236,30 @@ async def test_fingerprint_tolerates_no_power_drop_when_not_required(app):
 
 
 @pytest.mark.asyncio
+async def test_fingerprint_honours_the_device_require_power_drop(app):
+    import aiosqlite as _sql
+
+    from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
+
+    async with _sql.connect(app.state._test_db) as db:
+        await db.execute("UPDATE devices SET require_power_drop=0 WHERE id='dev1'")
+        await db.commit()
+    fake_hub = FakeHub(appearances=[[_UF2]], effective=[False])
+    adapter = UsbFingerprintAdapter(
+        db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
+    )
+    rows = await adapter.learn(device_id="dev1", job_id="learn-devflag")
+    assert [r["pid"] for r in rows] == ["0035"]
+
+
+@pytest.mark.asyncio
 async def test_fingerprint_requires_hub_port_path(app):
     from hil_controller.adapters.usb_fingerprint import (
         FingerprintError,
         UsbFingerprintAdapter,
     )
 
-    fake_hub = FakeHub(sequence=[])
+    fake_hub = FakeHub(appearances=[])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db,
         hub=fake_hub,
@@ -220,15 +271,15 @@ async def test_fingerprint_requires_hub_port_path(app):
 
 @pytest.mark.asyncio
 async def test_fingerprint_releases_hub_lease_on_error(app):
-    """Even if scan blows up, the exclusive_hub lease must be released."""
+    """Even if the solenoid blows up, the exclusive_hub lease must be released."""
     from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
     from hil_controller.queue.leases import list_active
 
     class BrokenHub(FakeHub):
-        async def all_off(self):
+        async def port_off(self, ch: int, **kw):
             raise RuntimeError("solenoid down")
 
-    fake_hub = BrokenHub(sequence=[])
+    fake_hub = BrokenHub(appearances=[])
     adapter = UsbFingerprintAdapter(
         db_path=app.state._test_db,
         hub=fake_hub,

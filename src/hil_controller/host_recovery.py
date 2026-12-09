@@ -368,6 +368,10 @@ TURN_OFF_TIMEOUT_S = 45.0
 #: Window for a powered-off device to leave the bus after ``turn_off.sh``.
 OFF_DISAPPEAR_TIMEOUT_S = 10.0
 
+#: Gap between the two ``turn_on.sh`` presses that restore a port after an OFF
+#: that did not take.
+RESTORE_GAP_S = 3.0
+
 #: turn_off.sh environment variables for :class:`SolenoidTiming` fields.
 _TURN_OFF_ENV = {
     "on_press_s": "HIL_SOLENOID_ON_PRESS_S",
@@ -409,7 +413,9 @@ def _turn_off_timeout(timing: Any = None) -> float:
 
 
 async def _verify_node_gone(transport: Any, node: str, *, timeout_s: float) -> bool:
-    """After an OFF: True once *node* is gone. A failed check counts as present."""
+    """After an OFF: True once *node* is gone and stays gone (sustained absence,
+    see :func:`~hil_controller.adapters.power_verify.await_absent`). A failed
+    check counts as present."""
     from hil_controller.adapters.power_verify import await_absent
 
     async def present() -> bool:
@@ -438,7 +444,10 @@ async def turn_off_verified(
     returned (and logged). Never a host wedge. Raises if turn_off.sh itself
     fails or times out.
     """
-    from hil_controller.adapters.power_verify import power_off_ineffective_message
+    from hil_controller.adapters.power_verify import (
+        PowerOffIneffectiveError,
+        restore_after_ineffective,
+    )
 
     await asyncio.wait_for(
         transport.exec(["bash", "-lc", turn_off_command(turn_off_cmd, channel, timing)]),
@@ -446,17 +455,25 @@ async def turn_off_verified(
     )
     if await _verify_node_gone(transport, node, timeout_s=disappear_timeout_s):
         return None
-    msg = power_off_ineffective_message(
-        device or node, f"solenoid ch {int(channel)}", disappear_timeout_s
+    err = PowerOffIneffectiveError(
+        device=device or node, backend=f"solenoid ch {int(channel)}", timeout_s=disappear_timeout_s
     )
-    log.error("%s", msg)
+
+    async def _restore() -> None:
+        # Back to the known-ON state: two short presses (turn_on.sh is one).
+        for i in range(2):
+            if i:
+                await asyncio.sleep(RESTORE_GAP_S)
+            await asyncio.wait_for(
+                transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(channel)}"]), timeout=10
+            )
+
     try:
-        await asyncio.wait_for(
-            transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(channel)}"]), timeout=10
-        )
-    except Exception as exc:  # noqa: BLE001 — reported below
-        log.warning("turn_on ch %s after an ineffective OFF failed: %s", channel, exc)
-    return msg
+        await restore_after_ineffective(_restore, err)
+    except PowerOffIneffectiveError:
+        pass  # err's message now names the failed restore too
+    log.error("%s", err)
+    return str(err)
 
 
 async def validate_presence_active(
@@ -469,6 +486,7 @@ async def validate_presence_active(
     turn_off_cmd: str = "~/turn_off.sh",
     timing: Any = None,
     notes: list[str] | None = None,
+    verify_off: bool = True,
 ) -> bool:
     """**Active** presence check for the on-demand power model: power the DUT's
     channel ON, wait for it to enumerate (polled over a window, not a single check),
@@ -485,7 +503,8 @@ async def validate_presence_active(
     after the OFF, the OFF had no effect (``power_control_ineffective``). The
     channel is pressed back ON (the known state), the message is appended to
     *notes*, and the presence answer stands: the device is there, its power
-    switch is what does not work.
+    switch is what does not work. ``verify_off=False`` (the device's
+    ``require_power_drop: false``) sends the OFF without checking it.
     """
     try:
         await asyncio.wait_for(
@@ -501,7 +520,7 @@ async def validate_presence_active(
         return await dmesg_usb_error_count(transport) == 0
     finally:
         try:
-            if appeared:
+            if appeared and verify_off:
                 msg = await turn_off_verified(
                     transport,
                     channel=int(channel),
@@ -976,8 +995,15 @@ async def probe_device_presence(
                     "force_power_probe to override)"
                 )
         notes: list[str] = []
+        from hil_controller.adapters.power_verify import resolve_require_power_drop
+
         if await validate_presence_active(
-            transport, channel=int(channel), node=node, timing=solenoid_timing, notes=notes
+            transport,
+            channel=int(channel),
+            node=node,
+            timing=solenoid_timing,
+            notes=notes,
+            verify_off=resolve_require_power_drop(None, device),
         ):
             return True, ("; ".join(notes) or None)
         if notes:
@@ -1154,6 +1180,41 @@ async def mark_device_lost(
         )
         await db.commit()
     log.warning("device %s flagged lost (host not flagged): %s", device_id, reason)
+    return reason
+
+
+#: Prefix of the ``unavailable_reason`` written when a job's teardown OFF left
+#: the DUT enumerated (its power switch did nothing).
+POWER_INEFFECTIVE_REASON_PREFIX = "power_control_ineffective"
+
+
+async def mark_device_power_ineffective(
+    db_path: str, device_id: str, detail: str = "", *, retry_s: int = 900
+) -> str:
+    """Flag ONE device unavailable/temporary: its power-OFF did not drop it.
+
+    Written by job teardown (on-demand power) so the broken switch is visible in
+    ``/v1/targets`` and the next job does not land on it unnoticed. The host is
+    not touched. The reconciler re-probes after ``retry_after`` and clears the
+    flag once the device answers its presence probe (the board itself is fine;
+    the flag is the notice). A ``permanent`` flag is left alone. A device with
+    ``require_power_drop: false`` is never flagged (its teardown only logs).
+    """
+    reason = f"{POWER_INEFFECTIVE_REASON_PREFIX}: power-off at job teardown had no effect"
+    if detail:
+        reason += f" ({detail[:400]})"
+    now = now_iso()
+    retry_after = (datetime.now(UTC) + timedelta(seconds=retry_s)).isoformat()
+    async with get_db(db_path) as db:
+        await db.execute(
+            "UPDATE devices SET status='unavailable', unavailable_kind='temporary', "
+            "unavailable_reason=?, unavailable_since=COALESCE(unavailable_since, ?), "
+            "retry_after=?, retry_attempts=0, last_checked_at=? "
+            "WHERE id=? AND COALESCE(unavailable_kind, '') != 'permanent'",
+            (reason, now, retry_after, now, device_id),
+        )
+        await db.commit()
+    log.warning("device %s flagged: %s", device_id, reason)
     return reason
 
 
@@ -1581,6 +1642,7 @@ async def power_up_host(
     poll_s: int = 5,
     channel_settle_s: int = 20,
     solenoid_timing: Any = None,
+    unverified_off_channels: Sequence[int] = (),
 ) -> PowerUpResult:
     """Bring a host's USB tree up and verify it: after a reboot (auto or manual)
     or on demand (``POST /v1/hosts/{id}/power-up``, MCP ``power_up_host``).
@@ -1601,8 +1663,13 @@ async def power_up_host(
     sysfs. A dark hub is a failed power-up (``ok=False``), listed in
     ``missing_hubs``: a hub-feed channel is only ever *verified* ON by its hub
     enumerating, never pressed.
+
+    In sequential mode each channel's OFF is verified (its node must leave the
+    bus and stay gone), except ``unverified_off_channels`` (a device there has
+    ``require_power_drop: false``).
     """
     feeds = {int(c) for c in hub_feed_channels}
+    unverified_off = {int(c) for c in unverified_off_channels}
     power_up = dict(power_up or {})
     mode = str(power_up.get("mode") or "sequential").lower()
     device_channels = [(int(ch), node) for ch, node in channel_nodes if int(ch) not in feeds]
@@ -1668,7 +1735,7 @@ async def power_up_host(
             # A device that enumerated must then leave the bus: if it doesn't,
             # the OFF had no effect and the channel goes back ON (reported).
             try:
-                if present and node:
+                if present and node and ch not in unverified_off:
                     msg = await turn_off_verified(
                         transport,
                         channel=ch,
@@ -1711,6 +1778,7 @@ async def reboot_host(
     turn_on_cmd: str = "~/turn_on.sh",
     turn_off_cmd: str = "~/turn_off.sh",
     solenoid_timing: Any = None,
+    unverified_off_channels: Sequence[int] = (),
     wait_back_s: int = 240,
     poll_s: int = 5,
     channel_settle_s: int = 20,  # upper bound of the per-channel appearance window (polled)
@@ -1789,6 +1857,7 @@ async def reboot_host(
         poll_s=poll_s,
         channel_settle_s=channel_settle_s,
         solenoid_timing=solenoid_timing,
+        unverified_off_channels=unverified_off_channels,
     )
 
 
@@ -1907,10 +1976,14 @@ class HostPowerPlan:
     protected_usb_paths: list[str] = field(default_factory=list)
     #: The host's solenoid press timings (None = defaults).
     solenoid_timing: Any = None
+    #: Device channels whose OFF is not verified (a device there has
+    #: ``require_power_drop: false``).
+    unverified_off_channels: list[int] = field(default_factory=list)
 
     def kwargs(self) -> dict[str, Any]:
         return {
             "solenoid_timing": self.solenoid_timing,
+            "unverified_off_channels": list(self.unverified_off_channels),
             "channel_nodes": list(self.channel_nodes),
             "hub_feed_channels": list(self.hub_feed_channels),
             "power_up": dict(self.power_up),
@@ -1935,12 +2008,13 @@ async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
     timing = await host_solenoid_timing(db_path, host_id)
     async with get_db(db_path) as db:
         cur = await db.execute(
-            "SELECT id, host_id, hub_host_id, status, solenoid_channel, serial_port, "
-            "hub_port_path, power_control FROM devices WHERE host_id=? OR hub_host_id=?",
-            (host_id, host_id),
+            "SELECT * FROM devices WHERE host_id=? OR hub_host_id=?", (host_id, host_id)
         )
         rows = [dict(r) for r in await cur.fetchall()]
+    from hil_controller.adapters.power_verify import resolve_require_power_drop
+
     channels: dict[int, str] = {}
+    unverified: set[int] = set()
     nodes: list[str] = []
     hubs: list[str] = []
     for r in sorted(rows, key=lambda r: str(r["id"])):
@@ -1952,6 +2026,8 @@ async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
         node = r["serial_port"] or ""
         if ch is not None and int(ch) not in feeds:
             channels.setdefault(int(ch), node)  # several records can share a channel
+            if not resolve_require_power_drop(None, r):
+                unverified.add(int(ch))
             continue
         if node:
             nodes.append(node)
@@ -1971,4 +2047,5 @@ async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
         derived_hubs=sorted(set(hubs)),
         protected_usb_paths=protected,
         solenoid_timing=timing,
+        unverified_off_channels=sorted(unverified),
     )

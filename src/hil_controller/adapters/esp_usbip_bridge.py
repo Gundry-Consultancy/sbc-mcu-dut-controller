@@ -38,7 +38,11 @@ from typing import Any
 
 import httpx
 
-from hil_controller.adapters.power_verify import PowerOffIneffectiveError
+from hil_controller.adapters.power_verify import (
+    ABSENT_CONFIRM_S,
+    PowerOffIneffectiveError,
+    await_absent,
+)
 
 log = logging.getLogger(__name__)
 
@@ -441,6 +445,15 @@ class BridgePortPower:
             log.debug("bridge presence probe for %s failed: %s", self.port, exc)
             return False
 
+    async def present_checked(self) -> bool:
+        """Presence for power-off verification: an unreachable bridge RAISES.
+
+        :func:`~hil_controller.adapters.power_verify.await_absent` counts a
+        raise as "still present", so a bridge that stops answering is never
+        taken as proof that the DUT lost power (``present`` would say absent).
+        """
+        return bool(await self.client.device_present(self.port))
+
     async def await_presence(self, present: bool, *, timeout_s: float) -> bool:
         """Poll for an observed presence state; transport errors are not absence."""
         deadline = time.monotonic() + timeout_s
@@ -521,7 +534,20 @@ class BridgePortPower:
         off_verified = await self._await_cycle_state(False, timeout_s=disappear_timeout_s)
         if off_verified:
             _say(f"device disappeared and port power is off (within {disappear_timeout_s:.0f}s)")
-        elif was_present and require_power_drop and await self.present():
+        elif (
+            was_present
+            and require_power_drop
+            # One absent sample is not "gone": a blipping or boot-looping board
+            # must stay off the bus for the confirm window. (A bridge that stops
+            # answering reads as absent here: with no read-back either, the
+            # cycle is reported unverified, not as an ineffective OFF.)
+            and not await await_absent(
+                self.present,
+                timeout_s=0,
+                poll_s=self.poll_s,
+                confirm_s=ABSENT_CONFIRM_S,
+            )
+        ):
             await self.on()  # back to the known-ON state
             err = PowerOffIneffectiveError(
                 device=device or f"the DUT at {self.port}",
