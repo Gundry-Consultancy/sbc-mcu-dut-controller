@@ -59,6 +59,29 @@ V1_B2D_SUBTOPICS: dict[str, str] = {
 #: Most frames one capture keeps (and decodes).
 MAX_FRAMES = 64
 
+#: JSON keys the node sender refuses outright (they name JavaScript object
+#: internals, never a protobuf field). Checked here too so a bad payload fails
+#: at submit, before any node process or hardware is involved.
+RESERVED_JSON_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def reserved_key_path(obj: Any, path: str = "payload_json") -> str | None:
+    """Path of the first :data:`RESERVED_JSON_KEYS` key anywhere in *obj*, else None."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            here = f"{path}.{key}"
+            if key in RESERVED_JSON_KEYS:
+                return here
+            found = reserved_key_path(value, here)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for i, value in enumerate(obj):
+            found = reserved_key_path(value, f"{path}[{i}]")
+            if found:
+                return found
+    return None
+
 
 class EchoError(RuntimeError):
     """The echo capture could not run (no MQTT client, broker unreachable)."""
@@ -103,11 +126,19 @@ async def publish_with_capture(
     publish: Callable[[], Awaitable[Any]],
     timeout_s: float = 5.0,
     settle_s: float = 0.5,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Subscribe to *topics*, settle, ``await publish()``, collect frames.
 
     Returns ``(publish_result, frames)``; each frame is
-    ``{"topic", "hex", "t_s"}`` (seconds after publishing).
+    ``{"topic", "hex", "t_s"}`` (seconds after the send started).
+
+    Frames are read by a task that runs from the subscription on, so each is
+    stamped as it arrives. Anything that arrives **before** the send (other
+    D2B traffic, a late ``ws.error`` from an earlier stage) is dropped, not
+    counted as a reply to this message; *stats* (if given) gets
+    ``ignored_before_send``. A reply that arrives after ``timeout_s`` is
+    missed, so give slow operations (an EPD Add) a longer window.
     """
     if not _AIOMQTT_AVAILABLE:
         raise EchoError("aiomqtt not installed; cannot capture the echo")
@@ -115,42 +146,67 @@ async def publish_with_capture(
     frames: list[dict[str, Any]] = []
     result: Any = None
     published = False
+    sent_at: float | None = None
+    ignored = 0
+
+    async def collect(client: Any) -> None:
+        nonlocal ignored
+        async for message in client.messages:
+            arrived = loop.time()
+            if sent_at is None:
+                ignored += 1
+                continue
+            data = message.payload
+            if isinstance(data, str):
+                data = data.encode("latin1")
+            if not isinstance(data, (bytes, bytearray)):
+                continue
+            frames.append(
+                {
+                    "topic": str(message.topic),
+                    "hex": bytes(data).hex(),
+                    "t_s": round(arrived - sent_at, 3),
+                }
+            )
+            if len(frames) >= MAX_FRAMES:
+                return
+
     try:
         async with aiomqtt.Client(hostname=broker_host, port=mqtt_port) as client:
             for topic in topics:
                 await client.subscribe(topic)
-            if settle_s > 0:
-                await asyncio.sleep(settle_s)
-            result = await publish()  # HTTP errors propagate unchanged
-            published = True
-            started = loop.time()
-            messages = aiter(client.messages)
-            while len(frames) < MAX_FRAMES:
-                remaining = started + timeout_s - loop.time()
-                if remaining <= 0:
-                    break
-                try:
-                    message = await asyncio.wait_for(anext(messages), timeout=remaining)
-                except (TimeoutError, StopAsyncIteration):
-                    break
-                data = message.payload
-                if isinstance(data, str):
-                    data = data.encode("latin1")
-                if not isinstance(data, (bytes, bytearray)):
-                    continue
-                frames.append(
-                    {
-                        "topic": str(message.topic),
-                        "hex": bytes(data).hex(),
-                        "t_s": round(loop.time() - started, 3),
-                    }
-                )
+            reader = asyncio.create_task(collect(client))
+            try:
+                # Let the reader drain anything already queued, then settle.
+                await asyncio.sleep(0)
+                if settle_s > 0:
+                    await asyncio.sleep(settle_s)
+                if reader.done():
+                    reader.result()  # the subscription dropped: raise it here
+                sent_at = loop.time()
+                result = await publish()  # HTTP errors propagate unchanged
+                published = True
+                remaining = sent_at + timeout_s - loop.time()
+                if remaining > 0:
+                    await asyncio.wait({reader}, timeout=remaining)
+                if reader.done():
+                    reader.result()
+            finally:
+                if not reader.done():
+                    reader.cancel()
+                    try:
+                        await reader
+                    except asyncio.CancelledError:
+                        pass
     except (aiomqtt.MqttError, OSError) as exc:
         if published:
             # Sent, but the subscriber dropped: keep what was captured.
             log.warning("echo capture ended early: %s", exc)
             return result, frames
         raise EchoError(f"echo capture could not subscribe on the broker: {exc}") from exc
+    finally:
+        if stats is not None:
+            stats["ignored_before_send"] = ignored
     return result, frames
 
 
@@ -237,6 +293,9 @@ def build_send_stage(
             )
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object for message_type")
+        bad = reserved_key_path(payload, "payload")
+        if bad:
+            raise ValueError(f"{bad}: reserved key, not a protobuf field")
         stage.update(message_type=message_type, payload_json=payload)
         preview = {"api": message_api(message_type)}
     else:

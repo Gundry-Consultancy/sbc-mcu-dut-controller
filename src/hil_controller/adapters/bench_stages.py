@@ -2576,6 +2576,20 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         await asyncio.sleep(settle)
 
 
+def _echo_default_timeout(stage: dict[str, Any]) -> float:
+    """Default echo window: 5 s, or 20 s for an EPD display Add / Modify (an
+    e-paper init and first refresh can take well over 5 s before the firmware
+    reports a failure). Override with ``echo.timeout_s`` (e.g. for an EPD
+    Write, whose params carry no ``display_class``)."""
+    params = stage.get("params") if isinstance(stage.get("params"), dict) else {}
+    if (
+        stage.get("kind") in _DISPLAY_JSON_KINDS
+        and str((params or {}).get("display_class", "")).lower() == "epd"
+    ):
+        return 20.0
+    return 5.0
+
+
 #: ``inject_protobuf`` kinds built as JSON for the job's protoMQ encoder.
 _DISPLAY_JSON_KINDS = frozenset(
     {"display_add", "display_write", "display_modify", "display_remove"}
@@ -2624,7 +2638,9 @@ async def _send_with_echo(
 
     opts = stage.get("echo")
     opts = dict(opts) if isinstance(opts, dict) else {}
-    timeout_s = float(opts.get("timeout_s", stage.get("echo_timeout_s", 5.0)))
+    timeout_s = float(
+        opts.get("timeout_s", stage.get("echo_timeout_s", _echo_default_timeout(stage)))
+    )
     settle_s = float(opts.get("settle_s", 0.5))
     expect_reply = bool(opts.get("expect_reply", stage.get("expect_reply", False)))
     fail_on_error = bool(opts.get("fail_on_error", True))
@@ -2632,6 +2648,7 @@ async def _send_with_echo(
         topics = proto_send.watch_topics(api, io_user, uid)
     else:  # explicit topic, no uid: watch it and its d2b twin
         topics = [topic] + ([topic.replace("/ws-b2d/", "/ws-d2b/")] if "/ws-b2d/" in topic else [])
+    stats: dict[str, Any] = {}
     try:
         resp, frames = await proto_send.publish_with_capture(
             broker_host=ctx.protomq_host,
@@ -2640,9 +2657,15 @@ async def _send_with_echo(
             publish=lambda: inj._echo(topic, payload),
             timeout_s=timeout_s,
             settle_s=settle_s,
+            stats=stats,
         )
     except proto_send.EchoError as exc:
         raise StageError(f"inject_protobuf echo: {exc}") from exc
+    if stats.get("ignored_before_send"):
+        ctx.log_line(
+            f"PROTO_ECHO ignored {stats['ignored_before_send']} frame(s) that arrived "
+            "before the send (not replies to it)"
+        )
     decoded: list[dict[str, Any]]
     if frames and ctx.decode_protobuf is not None:
         try:
@@ -2678,12 +2701,17 @@ async def _send_with_echo(
         "watched": topics,
         "sent_hex": payload.hex(),
         "sent_json": sent_json,
+        "timeout_s": timeout_s,
+        "ignored_before_send": stats.get("ignored_before_send", 0),
         **summary,
     }
     if ctx.proto_echo_path:
         try:
+            # Same masking as every log line (credentials never normally
+            # appear in these protobufs, but a payload can carry anything).
+            line = mask_values(json.dumps(record), ctx._secret_values())
             with open(ctx.proto_echo_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record) + "\n")
+                fh.write(line + "\n")
         except OSError as exc:
             ctx.log_line(f"PROTO_ECHO could not write {ctx.proto_echo_path}: {exc}")
     soft = bool(stage.get("soft", False))
@@ -3805,6 +3833,14 @@ def validate_stages(stages: list[dict[str, Any]]) -> None:
             step = inner.get("step")
             if step is not None and (stype != "io_ws_expect" or not isinstance(step, dict)):
                 raise StageError(f"stage {i}: 'step' is only valid as an object on io_ws_expect")
+            if stype == "inject_protobuf" and inner.get("payload_json") is not None:
+                from hil_controller.adapters.proto_send import reserved_key_path
+
+                bad = reserved_key_path(inner["payload_json"])
+                if bad:
+                    raise StageError(
+                        f"stage {i}: inject_protobuf {bad}: reserved key, not a protobuf field"
+                    )
             if stype == "inject_protobuf" and inner.get("kind") in _DISPLAY_JSON_KINDS:
                 # Display builder params are checkable before any hardware moves.
                 from hil_controller.adapters.ws_display_json import (

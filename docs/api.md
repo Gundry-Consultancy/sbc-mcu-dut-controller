@@ -467,7 +467,25 @@ short form):
 |---|---|---|---|---|
 | `alpha.6` (**default**, `api: v2`) | `api-v2` @ `7e536f8` (#247) | `descriptor` oneof `spi` / `i2c`; `DC_*` classes | `optional hide_status_bar`, sent **only** when hiding | `{descriptor, message}` / `{descriptor}` |
 | `alpha.5` | #246 head `0b22433` | `interfaceType`; `DISPLAY_CLASS_*`; SPI `bus` | plain `status_bar`, always sent | same |
-| `v1` | protoMQ `protobufs-v1` (Wippersnapper_Protobuf `master`) | SPI TFT/EPD: `DisplayRequest.displayAdd` (driver **enum**); I2C OLED (SSD1306) / char LCD / LED backpack: `I2CRequest.reqI2cDeviceInit` output device, integer pins | n/a | by `name` (SPI) or I2C address |
+| `v1` | protoMQ `protobufs-v1` (Wippersnapper_Protobuf `master`) | SPI TFT/EPD: `DisplayRequest.displayAdd` (driver **enum**); I2C OLED / char LCD / LED backpack: `I2CRequest.reqI2cDeviceInit` output device picked by **component name**, integer pins | n/a | by `name` (SPI) or I2C address |
+
+**v1 I2C output devices are picked by component name**, not by driver chip:
+released firmware (`WipperSnapper_I2C.cpp`) compares `i2c_device_name` with
+its own list and answers anything else with `BUS_RESPONSE_UNSUPPORTED_SENSOR`.
+For `api: v1` the builder sends one of these names and refuses others:
+
+| `display_class` | v1 component names | v2 `driver` mapped for you |
+|---|---|---|
+| `char_lcd` | `chardisplay16x2`, `chardisplay20x4` | `charlcd` -> `chardisplay<columns>x<rows>` |
+| `led_backpack` | `quadalphanum`, `7seg` | same names |
+| `oled` (`ssd1306_config`) | `oled128x64default`, `oled128x64large`, `oled128x32default`, `oled128x32large`, `oled64x32default`, `oled64x32large`, `oled32x64large`, `fthrwingoled128x32`, `fthrwingoled128x32lg`; SH1107: `fthrwingoled128x64`, `fthrwingoled128x64lg` | `SSD1306` -> `oled<width>x<height>default`; `SH1107` -> `fthrwingoled128x64` |
+
+A v1 Write is matched by I2C address only, so its `driver` is optional.
+**Give `i2c.pin_scl` / `i2c.pin_sda` on the first I2C device Add after each
+boot**: v1 firmware initialises I2C port 0 from that Add's `i2c_bus_init_req`
+whenever the port is not up yet, so an Add without pins brings the bus up on
+pins 0 / 0. The builder can't know which Add is first; giving the pins on
+every Add is harmless.
 
 `display_add_i8080` (hand-encoded i8080 for alpha.1 / alpha.2 / alpha.5) is
 unchanged. alpha.1 / alpha.2 SPI and I2C displays have no builder: send them
@@ -481,12 +499,12 @@ when the job starts (after firmware staging, before the first stage runs):
 | param | for | notes |
 |---|---|---|
 | `display_class` | add / modify (v1: all) | `tft`, `epd`, `oled`, `char_lcd`, `led_backpack` |
-| `name`, `driver`, `panel` | add | `driver` passes through untouched for v2 (`ST7789`, `UC8151`, `SSD1306`, `charlcd`, `quadalphanum`, …); v1 needs `ST7789` / `SSD1680` / `ILI0373` |
+| `name`, `driver`, `panel` | add | `driver` passes through untouched for v2 (`ST7789`, `UC8151`, `SSD1306`, `charlcd`, `quadalphanum`, …); v1 SPI needs `ST7789` / `SSD1680` / `ILI0373`; v1 I2C needs a component name (table above) |
 | `spi` | SPI panels | `{pin_sck (required), pin_mosi, pin_miso, pin_cs, pin_dc, pin_rst, pin_sram_cs, pin_busy}`; `pin_cs` is required for write / remove / modify (the firmware finds an SPI display by CS) |
 | `i2c` | I2C panels | `{pin_scl, pin_sda, address, mux_address, mux_channel}` (v1: `{address, port, pin_scl, pin_sda, frequency}`, pins as `33` or `"D33"`) |
 | `width`, `height`, `rotation`, `text_size` | TFT / OLED / EPD add | |
 | `status_bar` / `hide_status_bar` | TFT / OLED / EPD add | default shown; alpha.6 sends `hideStatusBar: true` only to hide |
-| `mode` | EPD add | `mono`, `grayscale4`, `tricolor`, `quadcolor` (alpha.6) |
+| `mode` | EPD add | `mono`, `grayscale4`, `tricolor`, `quadcolor` (alpha.6). The protos have all four, but firmware #1197 (`adopt-protobuf-247`) rejects every mode except `mono` / `grayscale4`, so a `tricolor` / `quadcolor` Add fails on the device |
 | `rows`, `columns` | char LCD add | default 2 × 16 |
 | `brightness`, `alignment` | LED backpack add | 0–15, `left` / `right` |
 | `message` | write (required); add (optional initial write) | |
@@ -517,7 +535,17 @@ and appends a record (`sent_json`, `sent_hex`, `echo`, `replies`, `errors`,
 the usual string; the echo evidence is these log lines and the asset.
 
 `echo` takes `true` or `{timeout_s: 5, settle_s: 0.5, expect_reply: false,
-fail_on_error: true}`. The stage fails when the broker never delivered the
+fail_on_error: true}`. `timeout_s` defaults to 5 s, or 20 s for an EPD
+display Add / Modify (`display_class: epd`): an e-paper init and first refresh
+can take longer than 5 s before the firmware reports a failure, and a reply
+after the window is missed (`errors=0`). An EPD Write carries no
+`display_class`, so give it `echo: {timeout_s: 20}` yourself. Replies are tied
+to the send: frames that arrive before the publish (other D2B traffic, a late
+`ws.error` from an earlier stage) are dropped and logged as
+`PROTO_ECHO ignored N frame(s) that arrived before the send`. Every frame
+after the publish still counts, so unrelated traffic in the window (telemetry,
+sensor events) can show up as a reply; read `replies` with that in mind. The
+`proto-echo.jsonl` record is masked like the logs. The stage fails when the broker never delivered the
 sent message, when `expect_reply` is set and the device said nothing, or when
 the device answered with a `ws.error` (unless `fail_on_error: false`);
 `soft: true` logs and carries on. **A v2 display Add / Write has no D2B
@@ -602,16 +630,21 @@ resolve by skipping the non-numeric prefix (`"D33"` → 33, firmware
 `ws_helper_pins.h`), so `"33"` and `"GPIO33"` mean the same pin.
 
 The controller cannot tell which layout a firmware speaks, only which protos
-the broker imported. As of 2026-12-09 no public Adafruit_Wippersnapper_Arduino
-branch is on alpha.6 yet (the newest display branch, `display-proto-246`, is
-alpha.5). Firmware that speaks **alpha.5** (Arduino #1191-era
+the broker imported. alpha.6 firmware: draft
+adafruit/Adafruit_Wippersnapper_Arduino#1197, branch `adopt-protobuf-247`
+(base `migrate-api-v2`), has `src/protos/VERSION` = `2.0.0-alpha.6`; build it
+for the smoke jobs above. Its EPD support is `mono` / `grayscale4` only.
+Firmware that speaks **alpha.5** (Arduino #1191-era
 `display-proto-246` builds): add `"proto": "alpha.5"` to each stage's `params` and pin
 `"protobuf_ref": "0b22433bef7655042d49152670fbc0afad296e13"`. **v1** firmware
 (released WipperSnapper): `"api": "v1"` in `params`, `verify_checkin` with
 `"proto": "v1"`. v1 has no `panel` or status bar (drop them; `driver: ST7789`
 maps to the v1 enum), and its Write / Remove go by name or address, so give
-them `display_class` plus `name` (SPI) or `driver` + `i2c.address` (I2C). The
-char LCD goes as an I2C output device (`I2CRequest`).
+them `display_class` plus `name` (SPI) or `i2c.address` (I2C). The char LCD
+goes as an I2C output device (`I2CRequest`) named `chardisplay16x2` (the
+builder maps `driver: charlcd` with 2 rows × 16 columns to it), and its Add
+needs `i2c.pin_scl` / `i2c.pin_sda` when it is the first I2C device since
+boot (see the v1 I2C table).
 
 The `proto_send_stage` MCP tool builds these stages (and the `protobuf_ref`
 pin) for `submit_job`'s `params.stages` and checks the display params; it does

@@ -24,6 +24,7 @@ from google.protobuf import descriptor_pb2, descriptor_pool, json_format, messag
 from hil_controller.adapters.ws_display_json import (
     DEFAULT_DISPLAY_LAYOUT,
     LAYOUT_PROTOBUF_REF,
+    V1_I2C_OUTPUT_NAMES,
     DisplayParamError,
     build_display_message,
     resolve_display_layout,
@@ -297,7 +298,51 @@ def test_v1_i2c_output_devices(params: dict[str, Any], arm: str) -> None:
     init = _roundtrip("v1", mtype, add).req_i2c_device_init
     assert init.is_output_device is True
     assert init.i2c_output_add.WhichOneof("config") == arm
-    assert init.i2c_device_name == params["driver"]
+    # v1 firmware picks the driver by component name, never by chip string.
+    assert init.i2c_device_name in V1_I2C_OUTPUT_NAMES[params["display_class"]]
+
+
+@pytest.mark.parametrize(
+    ("params", "name"),
+    [
+        (LCD, "chardisplay16x2"),
+        ({**LCD, "rows": 4, "columns": 20}, "chardisplay20x4"),
+        ({**LCD, "driver": "chardisplay20x4"}, "chardisplay20x4"),
+        ({**OLED, "i2c": {"address": 0x3C}}, "oled128x64default"),
+        ({**OLED, "i2c": {"address": 0x3C}, "height": 32}, "oled128x32default"),
+        ({**OLED, "i2c": {"address": 0x3C}, "driver": "SH1107"}, "fthrwingoled128x64"),
+        ({**OLED, "i2c": {"address": 0x3C}, "driver": "oled128x64large"}, "oled128x64large"),
+        ({**LED, "i2c": {"address": 0x70}}, "quadalphanum"),
+        ({**LED, "i2c": {"address": 0x70}, "driver": "7seg"}, "7seg"),
+    ],
+)
+def test_v1_i2c_component_names(params: dict[str, Any], name: str) -> None:
+    _, add, _ = build_display_message("add", params, api="v1")
+    assert add["reqI2cDeviceInit"]["i2cDeviceName"] == name
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {**LCD, "rows": 4, "columns": 16},  # no chardisplay16x4 in v1
+        {**OLED, "i2c": {"address": 0x3C}, "width": 96, "height": 16},
+        {**OLED, "i2c": {"address": 0x3C}, "driver": "SSD1309"},
+        {**LED, "i2c": {"address": 0x70}, "driver": "HT16K33"},
+    ],
+)
+def test_v1_i2c_unknown_component_name_is_refused(params: dict[str, Any]) -> None:
+    with pytest.raises(DisplayParamError, match="params.driver: v1 I2C output devices"):
+        build_display_message("add", params, api="v1")
+
+
+def test_v1_i2c_write_name_is_optional() -> None:
+    _, write, _ = build_display_message(
+        "write",
+        {"display_class": "oled", "driver": "SSD1306", "i2c": {"address": 0x3C},
+         "message": "hi"},
+        api="v1",
+    )
+    assert "i2cDeviceName" not in write["reqI2cDeviceOutWrite"]  # matched by address
 
 
 def test_v1_char_lcd_pins_become_integers_and_write_by_address() -> None:

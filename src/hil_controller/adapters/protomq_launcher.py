@@ -152,23 +152,34 @@ const INT32 = ['int32', 'sint32', 'sfixed32'];
 const UINT32 = ['uint32', 'fixed32'];
 const INT64 = ['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'];
 
+// Field lookups use own properties only: type.fields is a plain object, so
+// `__proto__`, `constructor`, `toString` ... would otherwise resolve through
+// Object.prototype and pass as fields. Output objects have a null prototype
+// and values are stored with defineProperty, so no key can reach a prototype
+// setter or be inherited by protobufjs' fromObject.
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const put = (o, k, v) => Object.defineProperty(
+  o, k, { value: v, enumerable: true, writable: true, configurable: true });
+
 function normalize(type, obj, path) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj))
     throw Error(path + ': object required for ' + strip(type.fullName));
-  const out = {};
+  const out = Object.create(null);
   for (const [rawKey, value] of Object.entries(obj)) {
-    const key = type.fields[rawKey] ? rawKey : camel(rawKey);
-    const field = type.fields[key];
     const label = path + '.' + rawKey;
+    if (RESERVED.has(rawKey)) throw Error(label + ': reserved key, not a protobuf field');
+    const key = own(type.fields, rawKey) ? rawKey : camel(rawKey);
+    const field = own(type.fields, key) ? type.fields[key] : undefined;
     if (!field)
       throw Error(label + ': unknown field of ' + strip(type.fullName) + ' (fields: '
         + type.fieldsArray.map(f => f.name).join(', ') + ')');
-    if (Object.hasOwn(out, key)) throw Error(label + ': field given twice');
+    if (own(out, key)) throw Error(label + ': field given twice');
     if (value === null || value === undefined) continue;
     const check = (item, itemLabel) => {
       const resolved = field.resolvedType;
       if (resolved && resolved.values) {
-        const valid = typeof item === 'string' ? Object.hasOwn(resolved.values, item)
+        const valid = typeof item === 'string' ? own(resolved.values, item)
           : Number.isInteger(item) && Object.values(resolved.values).includes(item);
         if (!valid)
           throw Error(itemLabel + ': unknown enum value ' + JSON.stringify(item) + ' for '
@@ -199,18 +210,21 @@ function normalize(type, obj, path) {
     if (field.map) {
       if (typeof value !== 'object' || Array.isArray(value))
         throw Error(label + ': map object required');
-      const m = {};
-      for (const [k, v] of Object.entries(value)) m[k] = check(v, label + '[' + k + ']');
-      out[key] = m;
+      const m = Object.create(null);
+      for (const [k, v] of Object.entries(value)) {
+        if (RESERVED.has(k)) throw Error(label + '[' + k + ']: reserved map key');
+        put(m, k, check(v, label + '[' + k + ']'));
+      }
+      put(out, key, m);
     } else if (field.repeated) {
       if (!Array.isArray(value)) throw Error(label + ': array required');
-      out[key] = value.map((v, i) => check(v, label + '[' + i + ']'));
+      put(out, key, value.map((v, i) => check(v, label + '[' + i + ']')));
     } else {
-      out[key] = check(value, label);
+      put(out, key, check(value, label));
     }
   }
   for (const oneof of type.oneofsArray) {
-    const set = oneof.oneof.filter(k => out[k] != null);
+    const set = oneof.oneof.filter(k => own(out, k) && out[k] != null);
     if (set.length > 1)
       throw Error(path + ': oneof ' + oneof.name + ' takes one of ' + set.join(', '));
   }

@@ -581,6 +581,27 @@ def test_node_sender_matches_python_protobuf(action: str) -> None:
 
 
 @node
+@pytest.mark.parametrize(
+    "smuggled",
+    [
+        # __proto__ would otherwise reach the prototype setter and smuggle an
+        # unvalidated descriptor into the encoded message.
+        {"message": "x", "__proto__": {"descriptor": {"spi": {}}}},
+        {"message": "x", "constructor": "y"},
+        {"message": "x", "toString": "y"},
+        {"message": "x", "hasOwnProperty": "y"},
+    ],
+)
+def test_node_sender_rejects_object_prototype_keys(smuggled: dict[str, Any]) -> None:
+    # Python's json.dumps emits "__proto__" as a plain key, as an HTTP client would.
+    run = _node(SEND_JSON_JS, {"type": "ws.display.B2D", "payload": {"write": smuggled}})
+    assert run.returncode != 0, run.stdout
+    err = _node_error(run.stderr)
+    assert err.startswith("ws.display.B2D.write."), err
+    assert "reserved key" in err or "unknown field" in err
+
+
+@node
 def test_node_sender_wraps_by_schema_and_names_bad_fields() -> None:
     write = _node(SEND_JSON_JS, {"type": "ws.display.Write",
                                  "payload": {"descriptor": {"spi": {"spi": {"pin_cs": "D4"}}},
@@ -605,3 +626,90 @@ def test_node_decoder_reads_frames_by_topic() -> None:
                                               {"topic": "x/y", "hex": "00"}]).stdout)
     assert dec[0]["decoded"] and dec[0]["json"]["display"]["write"]["message"] == "hi"
     assert dec[1] == {"topic": "x/y", "hex": "00", "decoded": False}
+
+
+# --------------------------------------------------------------------------- #
+# reserved JSON keys are refused before node runs (covered in CI)             #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("key", ["__proto__", "constructor", "prototype"])
+def test_reserved_keys_refused_at_submit(key: str) -> None:
+    payload = {"write": {"message": "x", "list": [{key: {"descriptor": {}}}]}}
+    assert proto_send.reserved_key_path(payload) == f"payload_json.write.list[0].{key}"
+    with pytest.raises(ValueError, match=re.escape(f"payload.write.list[0].{key}: reserved key")):
+        proto_send.build_send_stage(message_type="ws.display.B2D", payload=payload)
+    stage = {"type": "inject_protobuf", "message_type": "ws.display.B2D", "payload_json": payload}
+    with pytest.raises(StageError, match="reserved key, not a protobuf field"):
+        validate_stages([stage])
+    assert proto_send.reserved_key_path({"write": {"message": "__proto__"}}) is None
+
+
+# --------------------------------------------------------------------------- #
+# echo replies are tied to the send                                           #
+# --------------------------------------------------------------------------- #
+async def test_capture_ignores_frames_that_arrived_before_the_send(mqtt: FakeMqtt) -> None:
+    # A late ws.error from an earlier stage and some unrelated D2B traffic are
+    # already queued when the capture starts: neither is a reply to this send.
+    mqtt.push("hil/ws-d2b/u", b"\x52")
+    mqtt.push("hil/ws-d2b/u", b"\x01")
+
+    async def publish() -> dict:
+        mqtt.push("hil/ws-b2d/u", b"\xaa")
+        mqtt.push("hil/ws-d2b/u", b"\x02")
+        return {"status": "OK"}
+
+    stats: dict[str, Any] = {}
+    _, frames = await proto_send.publish_with_capture(
+        broker_host="127.0.0.1", mqtt_port=1884, topics=["hil/ws-b2d/u", "hil/ws-d2b/u"],
+        publish=publish, timeout_s=0.2, settle_s=0, stats=stats,
+    )
+    assert [f["hex"] for f in frames] == ["aa", "02"]
+    assert stats == {"ignored_before_send": 2}
+
+
+async def test_echo_stage_does_not_fail_on_an_earlier_error(
+    injector: AsyncMock, mqtt: FakeMqtt
+) -> None:
+    async def broker_echo(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)
+        return {"status": "OK"}
+
+    injector._echo.side_effect = broker_echo
+    mqtt.push("hil/ws-d2b/u1", b"\x52")  # ws.error from before this stage's send
+    lines: list[str] = []
+    await run_stages(
+        [_echo_stage()],
+        _ctx(lines, encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1"),
+    )
+    assert any("echoed=true replies=0 errors=0" in ln for ln in lines)
+    assert any("ignored 1 frame(s) that arrived before the send" in ln for ln in lines)
+
+
+def test_echo_default_window_is_longer_for_an_epd_add() -> None:
+    from hil_controller.adapters.bench_stages import _echo_default_timeout
+
+    epd = {"type": "inject_protobuf", "kind": "display_add", "params": {"display_class": "epd"}}
+    tft = {"type": "inject_protobuf", "kind": "display_add", "params": {"display_class": "tft"}}
+    assert _echo_default_timeout(epd) == 20.0
+    assert _echo_default_timeout(tft) == 5.0
+    assert _echo_default_timeout({"type": "inject_protobuf", "message_type": "x"}) == 5.0
+
+
+async def test_proto_echo_jsonl_is_masked(
+    injector: AsyncMock, mqtt: FakeMqtt, tmp_path: Path
+) -> None:
+    secret = "aio_SuperSecretKey123"
+
+    async def broker_echo(topic: str, payload: bytes) -> dict:
+        mqtt.push(topic, payload)
+        return {"status": "OK"}
+
+    injector._echo.side_effect = broker_echo
+    record = tmp_path / "proto-echo.jsonl"
+    ctx = _ctx([], encode_message=_encoder(), decode_protobuf=_decoder(), protomq_uid="u1",
+               proto_echo_path=str(record))
+    ctx.secrets = {"IO_KEY": secret}
+    stage = _echo_stage(payload_json={"write": {"message": f"key={secret}"}})
+    await run_stages([stage], ctx)
+    text = record.read_text(encoding="utf-8")
+    assert secret not in text
+    json.loads(text.splitlines()[0])  # still valid JSON

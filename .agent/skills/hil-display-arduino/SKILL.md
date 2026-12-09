@@ -152,22 +152,32 @@ Reverse TFT S3 (ST7789 240x135) and a Metro S2 16x2 char LCD (MCP23008 @ 0x20):
             "width": 240, "height": 135, "rotation": 1, "text_size": 2}}
 {"type": "inject_protobuf", "kind": "display_write", "echo": true,
  "params": {"spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
-                    "pin_dc": "D40", "pin_rst": "D41"}, "message": "Hello
-HIL"}}
+                    "pin_dc": "D40", "pin_rst": "D41"}, "message": "Hello\nHIL"}}
 {"type": "inject_protobuf", "kind": "display_add", "echo": true, "settle_s": 3,
  "params": {"display_class": "char_lcd", "name": "lcd", "driver": "charlcd",
             "i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
             "rows": 2, "columns": 16}}
 {"type": "inject_protobuf", "kind": "display_write", "echo": true,
  "params": {"i2c": {"pin_scl": "D34", "pin_sda": "D33", "address": 32},
-            "message": "Hello
-Metro S2"}}
+            "message": "Hello\nMetro S2"}}
 ```
+
+Each line above is one stage object (JSON Lines); put them in the job's
+`params.stages` array. alpha.6 firmware to run them on: draft Arduino #1197,
+branch `adopt-protobuf-247` (`src/protos/VERSION` = `2.0.0-alpha.6`). Its EPD
+support is `mode: mono` / `grayscale4` only; `tricolor` / `quadcolor` exist in
+the protos but the firmware rejects them.
 
 v1 firmware: `"api": "v1"` in each `params` (SPI TFT/EPD become
 `DisplayRequest` with the driver enum, Write/Remove by `name`; char LCD / LED
-backpack / SSD1306 become v1 I2C output devices), and `verify_checkin` with
-`"proto": "v1"`.
+backpack / OLED become v1 I2C output devices), and `verify_checkin` with
+`"proto": "v1"`. v1 picks an I2C output driver by **component name**, not
+chip: `chardisplay16x2` / `chardisplay20x4`, `quadalphanum` / `7seg`,
+`oled128x64default`, `oled128x32default`, `fthrwingoled128x64` (SH1107), ...
+(full list: controller `docs/api.md`, "v1 I2C output devices"). The builder
+maps `charlcd`, `SSD1306` and `SH1107` to those names and refuses anything
+else. Give `i2c.pin_scl` / `pin_sda` on the first I2C Add after boot: v1
+initialises the bus from that Add, and without pins it uses pins 0 / 0.
 
 ## Camera proof gotchas (hard-won)
 

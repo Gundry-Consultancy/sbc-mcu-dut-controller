@@ -30,6 +30,9 @@ Layouts (``proto`` / ``api`` stage parameters):
   ``wippersnapper.signal.v1.I2CRequest`` (``signals/broker/i2c``) with
   ``req_i2c_device_init{is_output_device, i2c_output_add}`` /
   ``req_i2c_device_out_write`` / ``req_i2c_device_deinit`` and integer pins.
+  The firmware picks the output driver by component name
+  (:data:`V1_I2C_OUTPUT_NAMES`, e.g. ``chardisplay16x2``), so ``driver`` is
+  mapped to one of those names, never sent as a chip string.
 
 The i8080 hand-encoded builders (alpha.1 / alpha.2 / alpha.5) stay in
 :mod:`ws_display_inject` (``kind: display_add_i8080``).
@@ -45,7 +48,7 @@ Driver strings are passed through untouched for v2 (``ST7789``, ``UC8151``,
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NoReturn
 
 DISPLAY_LAYOUTS: tuple[str, ...] = ("alpha.6", "alpha.5", "v1")
 DEFAULT_DISPLAY_LAYOUT = "alpha.6"
@@ -86,6 +89,20 @@ _V1_DRIVERS = {
     "ST7789": "DISPLAY_DRIVER_TFT_ST7789",
     "SSD1680": "DISPLAY_DRIVER_EPD_SSD1680",
     "ILI0373": "DISPLAY_DRIVER_EPD_ILI0373",
+}
+#: v1 firmware (``WipperSnapper_I2C.cpp`` ``initI2CDevice``) picks an I2C output
+#: driver by the component name in ``i2c_device_name``, not by chip, and answers
+#: anything else with ``BUS_RESPONSE_UNSUPPORTED_SENSOR``. The OLED names all take
+#: ``ssd1306_config``; the two ``fthrwingoled128x64*`` names drive an SH1107.
+V1_I2C_OUTPUT_NAMES: dict[str, tuple[str, ...]] = {
+    "char_lcd": ("chardisplay16x2", "chardisplay20x4"),
+    "led_backpack": ("quadalphanum", "7seg"),
+    "oled": (
+        "oled128x64default", "oled128x64large", "oled128x32default", "oled128x32large",
+        "oled64x32default", "oled64x32large", "oled32x64large",
+        "fthrwingoled128x32", "fthrwingoled128x32lg",
+        "fthrwingoled128x64", "fthrwingoled128x64lg",
+    ),
 }
 _SPI_KEYS = ("pin_sck", "pin_mosi", "pin_miso", "pin_cs", "pin_dc", "pin_rst",
              "pin_sram_cs", "pin_busy", "bus")
@@ -430,6 +447,51 @@ def _v1_spi(action: str, params: dict[str, Any], cls: str) -> tuple[str, dict[st
     return "wippersnapper.signal.v1.DisplayRequest", {"displayAdd": add}
 
 
+def _v1_i2c_name(action: str, params: dict[str, Any], cls: str) -> str | None:
+    """The v1 component name for ``i2c_device_name``.
+
+    Accepts a v1 name (:data:`V1_I2C_OUTPUT_NAMES`) or maps the v2 driver
+    strings: ``charlcd`` -> ``chardisplay<columns>x<rows>``, ``SSD1306`` ->
+    ``oled<width>x<height>default``, ``SH1107`` -> ``fthrwingoled128x64``.
+    A write is matched by address only, so there the name is optional and
+    left out when it can't be mapped without the Add's geometry.
+    """
+    names = V1_I2C_OUTPUT_NAMES[cls]
+    driver = _str(action, params, "driver", required=action == "add")
+    if driver is None:
+        return None
+    low = driver.lower()
+    if low in names:
+        return low
+    mapped: str | None = None
+    if cls == "char_lcd" and low == "charlcd":
+        rows = _int(action, params, "rows", default=2, lo=1)
+        columns = _int(action, params, "columns", default=16, lo=1)
+        mapped = f"chardisplay{columns}x{rows}"
+    elif cls == "oled" and low == "ssd1306":
+        if "width" not in params or "height" not in params:
+            if action != "add":
+                return None
+            _v1_name_error(action, driver, names)
+        mapped = f"oled{params['width']}x{params['height']}default"
+    elif cls == "oled" and low == "sh1107":
+        mapped = "fthrwingoled128x64"
+    if mapped in names:
+        return mapped
+    _v1_name_error(action, driver, names, mapped)
+
+
+def _v1_name_error(
+    action: str, driver: str, names: tuple[str, ...], mapped: str | None = None
+) -> NoReturn:
+    why = f" (maps to {mapped!r}, which v1 does not have)" if mapped else ""
+    raise _fail(
+        action, "driver",
+        f"v1 I2C output devices are picked by component name: {driver!r}{why} is not "
+        f"one of {', '.join(names)}",
+    )
+
+
 def _v1_i2c(action: str, params: dict[str, Any], cls: str) -> tuple[str, dict[str, Any]]:
     if _bus(action, params) != "i2c":
         raise _fail(action, "i2c", f"v1 {cls} displays are I2C output devices")
@@ -438,10 +500,10 @@ def _v1_i2c(action: str, params: dict[str, Any], cls: str) -> tuple[str, dict[st
         raise _fail(action, "i2c.mux_address", "v1 I2C output devices have no mux addressing")
     address = _int(action, i2c, "address", required=True, lo=1, hi=0x7F)
     port = _int(action, i2c, "port", default=0, lo=0)
-    driver = _str(action, params, "driver", required=action != "remove")
     req = "wippersnapper.signal.v1.I2CRequest"
     if action == "remove":
         return req, {"reqI2cDeviceDeinit": {"i2cPortNumber": port, "i2cDeviceAddress": address}}
+    driver = _v1_i2c_name(action, params, cls)
     if action == "write":
         message = _str(action, params, "message", required=True)
         if cls == "char_lcd":
@@ -453,9 +515,10 @@ def _v1_i2c(action: str, params: dict[str, Any], cls: str) -> tuple[str, dict[st
             write = {"writeLedBackpack": {"message": message}}
         else:
             write = {"writeSsd1306": {"message": message}}
-        return req, {"reqI2cDeviceOutWrite": {
-            "i2cDeviceAddress": address, "i2cDeviceName": driver, **write,
-        }}
+        out_write: dict[str, Any] = {"i2cDeviceAddress": address, **write}
+        if driver:
+            out_write["i2cDeviceName"] = driver
+        return req, {"reqI2cDeviceOutWrite": out_write}
     if cls == "char_lcd":
         config: dict[str, Any] = {"charLcdConfig": {
             "rows": _int(action, params, "rows", default=2, lo=1),
