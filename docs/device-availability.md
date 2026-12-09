@@ -80,17 +80,76 @@ the thin async wrapper that calls it on a timer.
    **By default the probe may switch power** (`HIL_AVAIL_ACTIVE_PROBE`,
    default `true`), because a device on on-demand power (a `solenoid_channel`,
    or `power_control: bridge-port`) is idle-off and could otherwise never pass.
-   Solenoid channel: on → await enumeration (≤25 s) → dmesg clean → off.
-   Solenoid channels have no state readback, so an active probe always ends
-   with the channel off. Bridge port: the probe reads the port's power first.
-   Already on → observe only and leave it on. Off → on → await the busid → off
-   (restored to the observed state). **Unknown** (the bridge's hub listing
-   failed or does not show the port) → passive check only, no power calls: a
-   port is only ever restored to a state that was actually observed.
+   Power is switched under these rules, in order:
+
+   - **Presence first.** Before any power action the probe checks passively
+     (the by-path / sysfs node on an SSH host, `GET /api/usb/devices/{busid}`
+     on a bridge). If the device is already there, power is **not touched**:
+     a board someone powered by hand, or a job left on, stays on. The device
+     heals, and the reconciler logs and writes an `availability.healed`
+     audit-log row with reason `present before power probe`. On an SSH host a
+     present node with USB errors in dmesg is reported unhealthy, still
+     without switching power. The dmesg check counts only lines for the
+     device's own busid (`usb <hub_port_path>:`) or its hub port
+     (`usb 1-1-port2:`) when the device has a `hub_port_path`, else the whole
+     host's tail.
+   - **Enumerated without a tty → not switched.** If a solenoid device has a
+     `serial_port` and a `hub_port_path`, and the tty node is missing but
+     `/sys/bus/usb/devices/<hub_port_path>` exists, the board is powered and
+     enumerated without a serial port (UF2/BOOTSEL bootloader, crashed
+     firmware, CDC not up). It is reported unhealthy
+     (`USB device <busid> enumerated on <host> but <node> missing ...`) and
+     its channel is not switched.
+   - **A failed pre-check is not "absent".** If the pre-check itself fails
+     (SSH error or timeout, an unexpected `test -e` exit status, a bridge that
+     answers with an error), nothing is switched; the device is recorded
+     unavailable with `presence pre-check failed on <host> (<error>) ...` and
+     the reconciler tries again on its next pass.
+   - **Absent → active probe.** Solenoid channel: on → await enumeration
+     (≤25 s) → dmesg clean → off. Bridge port: the probe reads the port's
+     power first. Already on → observe only and leave it on. Off → on → await
+     the busid → off. **Unknown** (the bridge's hub listing failed or does not
+     show the port) → passive check only, no power calls.
+   - **Restore rule.** The probe only puts back the power state it observed.
+     A present device was not switched, so there is nothing to restore. A
+     solenoid channel has no state readback, so the probe infers it: it only
+     switches a channel when neither the tty node nor, if `hub_port_path` is
+     set, the USB device under `/sys/bus/usb/devices/` is there. Such a board
+     is not enumerated at all: it was off, or it is dead or unplugged. The
+     channel then goes back off after the probe (on-demand power: the idle
+     state is off, and a job powers its own channel). The inference is weaker
+     for a device with no `hub_port_path`: a powered board in a bootloader
+     with no tty looks the same as an unpowered one, so give every solenoid
+     device a `hub_port_path`. A bridge port is restored to its observed state.
+   - **Shared solenoid channels are never switched.** If more than one device
+     record has the same solenoid channel on the same host (key:
+     `hub_host_id` or `host_id`, plus `solenoid_channel`; every status counts),
+     switching it would power-cycle the other boards too. The probe then checks
+     passively only, logs a warning and records
+     `... solenoid channel N is shared with <ids>; power not switched ...`.
+     Only the per-device `force_power_probe` lifts this guard; the global
+     setting does not. The guard can only see device records. The probe only
+     ever switches a device's own `solenoid_channel`, so a channel no device
+     record carries (today: rpi-hil003 ch0, which feeds a whole hub) is never
+     switched. If one board on such a channel is given `solenoid_channel`,
+     record the other boards on it with the same channel too, or the guard
+     cannot tell that the channel is shared.
+   - **Overrides** for a device whose presence check can lie (a hub that
+     enumerates while the DUT behind it is dead): `HIL_AVAIL_FORCE_POWER_PROBE=true`
+     (every device) or `force_power_probe: true` on the device (topology YAML,
+     `PATCH /v1/devices/{id}`, round-trips through `POST /v1/topology/save`)
+     skips the presence-first check and always runs the active probe. Neither
+     override switches anything when `HIL_AVAIL_ACTIVE_PROBE=false`. Not to be
+     confused with `power_control: bridge-port:force`, which only makes the
+     bridge accept a port POST on a hub that doesn't report per-port switching.
+
    **Opt out** with `HIL_AVAIL_ACTIVE_PROBE=false`: the probe is then passive,
    never switches a solenoid or bridge port, reads an idle-off device as
    absent and records `... (passive probe; power not switched ...)` as the
    reason; the device stays flagged until a job or an operator powers it.
+   Wedged-host recovery (`HIL_AUTO_HOST_REBOOT`, default off) is separate: it
+   reboots the whole host and brings each channel up in turn afterwards, and
+   the presence-first rule does not apply to it.
 2. **Recovery action (optional, opt-in per device)** — for a known-wedgeable
    native-USB DUT, a bounded recovery (solenoid power-cycle → re-probe) may be
    attempted on the *last* retry before giving up. Off by default; gated so the
@@ -162,8 +221,8 @@ skipped.
 | `HIL_AVAIL_RETRY_ATTEMPTS` | `3` | self-rectify tries per temporary outage |
 | `HIL_AVAIL_RETRY_WINDOW_S` | `180` | window the tries are spread across |
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
-| `HIL_AVAIL_PROBE_RECOVERY` | `false` | allow a power-cycle recovery on the last retry |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
+| `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
 | `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery run `all_off → reboot → all_on` |
 
 ## Status / scope

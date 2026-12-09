@@ -35,7 +35,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.constructor import DuplicateKeyError
 
-from hil_controller.topology.drift import SEEDED_FIELDS, _norm, compute_drift
+from hil_controller.topology.drift import SEEDED_FIELDS, _norm, compute_drift, flag_value
 from hil_controller.topology.export import build_export_dict
 from hil_controller.topology.seeder import _addr
 
@@ -193,6 +193,7 @@ def _plain(value: Any) -> Any:
 
 
 def _same(section: str, field: str, a: Any, b: Any) -> bool:
+    a, b = flag_value(section, field, a), flag_value(section, field, b)
     if field in ("tca_address",):
         a, b = _addr(a), _addr(b)
     if section == "strands" and field == "components":

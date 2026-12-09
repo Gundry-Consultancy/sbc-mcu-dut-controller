@@ -44,6 +44,8 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
         "camera_id": None,
         "qr_identifier": None,
         "power_control": None,
+        # Boolean; the export emits it only when true, so false == unset.
+        "force_power_probe": None,
     },
     "auxes": {
         "kind": "",
@@ -82,6 +84,17 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
 }
 
 
+#: Boolean flags whose ``false`` means the same as leaving them out.
+FLAG_FIELDS: dict[str, set[str]] = {"devices": {"force_power_probe"}}
+
+
+def flag_value(section: str, field: str, value: Any) -> Any:
+    """``True`` for a set flag, ``None`` for false / missing; other fields unchanged."""
+    if field in FLAG_FIELDS.get(section, ()):
+        return True if value else None
+    return value
+
+
 def _norm(value: Any) -> Any:
     """Compare-friendly form: '' / None / [] / {} are all 'unset'."""
     if value in ("", None, [], {}):
@@ -115,8 +128,8 @@ def _row_diff(section: str, db_row: dict[str, Any], yaml_row: dict[str, Any]) ->
         if section == "strands" and field in ("components", "routes"):
             db_v, yaml_v = _strand_parts(db_row, field), _strand_parts(yaml_row, field)
         else:
-            db_v = _norm(db_row.get(field))
-            yaml_v = _norm(yaml_row.get(field, default))
+            db_v = _norm(flag_value(section, field, db_row.get(field)))
+            yaml_v = _norm(flag_value(section, field, yaml_row.get(field, default)))
             if field == "tca_address":
                 yaml_v = _norm(_addr(yaml_row.get(field)))
             if section == "devices" and field == "host_id":

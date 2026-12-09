@@ -17,6 +17,7 @@ injectable async callable so the logic is testable without a bench.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, timezone
@@ -108,7 +109,22 @@ async def reconcile_once(
                     "WHERE id = ?",
                     (availability.STATUS_AVAILABLE, now_iso(), device["id"]),
                 )
-                log.info("device %s healed (presence probe ok)", device["id"])
+                # A healed device has no unavailable_reason, so a probe's note
+                # (e.g. "present before power probe": power was not switched)
+                # goes to the log and the audit log instead.
+                log.info("device %s healed (%s)", device["id"], reason or "presence probe ok")
+                await db.execute(
+                    "INSERT INTO audit_log (at, event, subject, repo, entity_id, detail_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        now_iso(),
+                        "availability.healed",
+                        "reconciler",
+                        "",
+                        device["id"],
+                        json.dumps({"reason": reason}),
+                    ),
+                )
             else:
                 # Burst spacing while attempts remain, then the slow steady
                 # cadence — the device keeps being rechecked on a schedule.

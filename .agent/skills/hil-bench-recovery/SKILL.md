@@ -38,8 +38,9 @@ WHERE status != 'available' AND unavailable_kind = 'temporary';
 ```
 
 Then watch `/v1/targets`. By default (`HIL_AVAIL_ACTIVE_PROBE` unset/true)
-active probes are serialized and power-cycle each channel (~30–60s per
-device), so a full bench takes minutes, not one tick. With
+a device that is already enumerated heals at once without any power switched;
+absent devices get serialized active probes that power-cycle each channel
+(~30–60s per device), so a full bench takes minutes, not one tick. With
 `HIL_AVAIL_ACTIVE_PROBE=false` (opt-out) the probe is **passive**: it never
 switches solenoids or bridge ports, so an idle-off on-demand DUT stays flagged
 with reason `... (passive probe; power not switched ...)` until a job or you
@@ -60,13 +61,47 @@ hardware but are data problems:
    Restore them directly (`status='available'`, clear the unavailable columns)
    once you've confirmed host SSH works.
 
-By default (`HIL_AVAIL_ACTIVE_PROBE` unset/true) devices with a
-`solenoid_channel` are probed **actively** (power on → await enumeration ≤25s →
-dmesg clean → power off) and `power_control: bridge-port` devices are switched
-on and back to their observed prior port state (a port already on is only
-observed; a port whose state can't be read is never switched). With
-`HIL_AVAIL_ACTIVE_PROBE=false` everything is checked passively (no power
-switched). Channel-less MCUs are expected to be always-powered.
+### When the reconciler switches power (and when it won't)
+
+With `HIL_AVAIL_ACTIVE_PROBE` unset/true:
+
+1. **Presence first.** The probe checks passively before any power action. A
+   device that is already there (you powered it by hand, a job left it on) is
+   **never switched**: it heals with reason `present before power probe`
+   (controller log + `availability.healed` audit-log row). Present but dmesg
+   shows USB errors for that busid / hub port → unhealthy, still no power
+   switched. tty node missing but `/sys/bus/usb/devices/<hub_port_path>`
+   there (bootloader, crashed firmware, no CDC) → unhealthy, **not switched**.
+   A pre-check that fails (SSH error/timeout, bridge error) is not "absent":
+   nothing is switched and the reason starts `presence pre-check failed`.
+2. **Absent → active probe.** `solenoid_channel` devices: power on → await
+   enumeration ≤25s → dmesg clean → power **off** again. `power_control:
+   bridge-port` devices: switched on and back to their observed prior port
+   state (a port already on is only observed; a port whose state can't be read
+   is never switched).
+3. **Restore rule.** Only an observed state is restored. A solenoid channel is
+   switched only when neither the tty node nor the USB device
+   (`hub_port_path`) is enumerated, i.e. the board was off, dead or unplugged;
+   it goes back off afterwards (on-demand power; jobs power their own
+   channel). Without a `hub_port_path` a powered board with no tty can't be
+   told from an off one, so give every solenoid device one.
+4. **Shared solenoid channel → never switched.** If two or more device records
+   share a host + `solenoid_channel`, the probe only checks passively and logs
+   a warning (reason `... shared with <ids>; power not switched ...`). It can
+   only see device records: a channel that feeds unrecorded boards (rpi-hil003
+   ch0 feeds a whole hub, with no device record on ch0) is never switched
+   because no device claims it. If you give one of those boards the channel,
+   record the others on it too.
+5. **Overrides**, for a presence check that can lie (a hub that enumerates
+   while the DUT behind it is dead): `HIL_AVAIL_FORCE_POWER_PROBE=true` (all
+   devices) or `force_power_probe: true` on one device (topology YAML or
+   `PATCH /v1/devices/{id}`; save it with `POST /v1/topology/save`) skips the
+   presence-first check and always power-probes. Only the per-device field
+   lets the probe switch a shared channel.
+
+With `HIL_AVAIL_ACTIVE_PROBE=false` everything is checked passively (no power
+switched, overrides included). Channel-less MCUs are expected to be
+always-powered.
 
 ## Power, BOOTSEL, and hands-on channel control
 

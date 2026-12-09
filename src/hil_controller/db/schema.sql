@@ -99,7 +99,12 @@ CREATE TABLE IF NOT EXISTS devices (
     -- Power backend. NULL = legacy (solenoid_channel if set, else esptool reset);
     -- 'bridge-port' / 'bridge-port:force' = the esp-usbip-bridge hub port at
     -- hub_port_path on hub_host_id (see adapters/esp_usbip_bridge.py).
-    power_control       TEXT
+    power_control       TEXT,
+    -- 1 = the availability reconciler skips its passive presence pre-check and
+    -- always runs the active power probe (a presence check that can lie), and
+    -- may switch a solenoid channel shared with other devices. See
+    -- docs/device-availability.md "Presence probe".
+    force_power_probe   INTEGER NOT NULL DEFAULT 0
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).
