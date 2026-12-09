@@ -53,6 +53,8 @@ EXTRA_FIELDS: dict[str, dict[str, Any]] = {
         "bootsel_channel": None,
         "bootsel_inverted": None,
         "build_target": None,
+        "mac": None,
+        "chip": None,
         "peripheral_ids": None,
     },
     "auxes": {"status": "available"},

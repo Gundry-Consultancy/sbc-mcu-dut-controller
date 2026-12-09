@@ -163,6 +163,12 @@ async def test_protocol_discovery_preview_submit_poll_and_assets():
         asset = await session.call_tool("read_asset", {"job_id": "job-1", "asset_id": "proof"})
         assert not asset.isError
         assert "ok=true" in asset.content[0].text
+        assert not names["identify_device"].annotations.readOnlyHint
+        assert not names["identify_device"].annotations.destructiveHint
+        await session.call_tool("identify_device", {"device_id": "mcu-huzzah32"})
+        assert received[-1].method == "POST"
+        assert received[-1].url.path == "/v1/devices/mcu-huzzah32/identify"
+        assert json.loads(received[-1].content) == {"esptool": "auto"}
 
 
 async def test_http_transport_auth_and_real_mcp_initialize():
@@ -310,3 +316,24 @@ def test_circuitpython_no_flash_powers_up_before_storage():
     )
     stages = [s["type"] for s in build_job(spec)["params"]["stages"]]
     assert stages.index("power_cycle") < stages.index("write_circuitpython")
+
+
+def test_littlefs_secrets_storage_merges_into_flash_or_writes_alone():
+    fw = {"url": "https://example.org/fw.bin"}
+    stages = build_job(spec(firmware=fw, secrets_storage="littlefs"))["params"]["stages"]
+    types = [s["type"] for s in stages]
+    assert "write_secrets_msc" not in types
+    assert next(s for s in stages if s["type"] == "flash")["littlefs_secrets"] is True
+    assert types[-1] == "verify_checkin"
+    bare = build_job(spec(secrets_storage="littlefs"))["params"]["stages"]
+    assert [s["type"] for s in bare] == [
+        "enter_bootloader", "write_secrets_littlefs", "power_cycle", "verify_checkin",
+    ]
+    cloud = build_job(
+        spec(
+            firmware=fw, secrets_storage="littlefs", broker="production", expect_serial="ok",
+            secrets={"IO_USERNAME": "account", "IO_KEY": "live-test-example"},
+        )
+    )["params"]["stages"]
+    flash = next(s for s in cloud if s["type"] == "flash")
+    assert flash["io_url"] == "io.adafruit.com"

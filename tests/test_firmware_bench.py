@@ -199,6 +199,31 @@ def test_build_stages_no_protomq_or_bootlog_for_flash_only(tmp_path: Path) -> No
     assert "print_boot_log" not in types
 
 
+def test_build_stages_launches_protomq_for_littlefs_secrets(tmp_path: Path) -> None:
+    # A flash that merges LittleFS secrets needs the broker before it runs.
+    a = _adapter(
+        tmp_path,
+        stages=[
+            {"type": "enter_bootloader"},
+            {"type": "erase", "before": "no_reset", "after": "no_reset"},
+            {"type": "flash", "offset": "0x0", "littlefs_secrets": True},
+            {"type": "power_cycle"},
+        ],
+    )
+    types = [s["type"] for s in a._build_stages(log_port="/dev/serial/by-id/x")]
+    assert types.index("erase") < types.index("launch_protomq") < types.index("flash")
+    # ...and a standalone write_secrets_littlefs with no flash before it.
+    b = _adapter(tmp_path, stages=[{"type": "write_secrets_littlefs"}, {"type": "power_cycle"}])
+    types = [s["type"] for s in b._build_stages(log_port="")]
+    assert types.index("launch_protomq") < types.index("write_secrets_littlefs")
+    # An external broker (io_url on the stage) needs no local protomq.
+    c = _adapter(
+        tmp_path,
+        stages=[{"type": "flash", "littlefs_secrets": True, "io_url": "io.adafruit.com"}],
+    )
+    assert "launch_protomq" not in [s["type"] for s in c._build_stages(log_port="")]
+
+
 def test_anon_io_cred_from_job_id() -> None:
     full = "11f079bb-67e9-4a21-af8c-851cc8783449"
     assert FirmwareBenchAdapter.anon_io_cred(full) == "11f079bb67e94a21"

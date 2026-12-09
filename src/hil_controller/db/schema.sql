@@ -115,7 +115,13 @@ CREATE TABLE IF NOT EXISTS devices (
     -- always runs the active power probe (a presence check that can lie), and
     -- may switch a solenoid channel shared with other devices. See
     -- docs/device-availability.md "Presence probe".
-    force_power_probe   INTEGER NOT NULL DEFAULT 0
+    force_power_probe   INTEGER NOT NULL DEFAULT 0,
+    -- Board identity read by esptool before any erase/flash/secrets write (see
+    -- adapters/board_identity.py): factory MAC "aa:bb:cc:dd:ee:ff" and the
+    -- esptool --chip family ("esp32s3"). NULL = not recorded (the job logs what
+    -- it saw and continues); a mismatch aborts the job before writing.
+    mac                 TEXT,
+    chip                TEXT
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).

@@ -11,6 +11,7 @@ from typing import Any
 import aiosqlite
 import yaml
 
+from hil_controller.adapters.board_identity import normalize_chip, normalize_mac
 from hil_controller.usb_protection import device_protected_hit, normalise_protected
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,10 @@ _RUNTIME_PRESERVED_DEVICE_FIELDS = (
     "serial_port",
     # arduino-cli build target: set on the bench or seeded; topology fills blanks.
     "build_target",
+    # Board identity (factory MAC + esptool chip family) recorded from a survey
+    # or an identify; topology fills blanks, never overwrites a surveyed value.
+    "mac",
+    "chip",
 )
 
 
@@ -169,8 +174,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
-                     force_power_probe)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     force_power_probe, mac, chip)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -189,7 +194,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     bootsel_inverted=excluded.bootsel_inverted,
                     power_control=excluded.power_control,
                     build_target=excluded.build_target,
-                    force_power_probe=excluded.force_power_probe
+                    force_power_probe=excluded.force_power_probe,
+                    mac=excluded.mac,
+                    chip=excluded.chip
                 """,
                 (
                     d["id"],
@@ -213,6 +220,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     d.get("power_control"),
                     runtime_values["build_target"],
                     1 if d.get("force_power_probe") else 0,
+                    runtime_values["mac"],
+                    runtime_values["chip"],
                 ),
             )
             if existing:
@@ -396,6 +405,8 @@ def _merge_runtime_device_fields(
         "bootsel_inverted": int(bool(device.get("bootsel_inverted", False))),
         "serial_port": device.get("serial_port"),
         "build_target": device.get("build_target"),
+        "mac": _seed_mac(device),
+        "chip": normalize_chip(device.get("chip")),
     }
     if not existing:
         return seeded
@@ -420,6 +431,8 @@ def _runtime_device_field_drift(
         "bootsel_inverted": int(bool(device.get("bootsel_inverted", False))),
         "serial_port": device.get("serial_port"),
         "build_target": device.get("build_target"),
+        "mac": _seed_mac(device),
+        "chip": normalize_chip(device.get("chip")),
     }
     for field in _RUNTIME_PRESERVED_DEVICE_FIELDS:
         db_value = existing.get(field)
@@ -430,6 +443,16 @@ def _runtime_device_field_drift(
             continue
         drift[field] = {"db": db_value, "seed": seed_value}
     return drift
+
+
+def _seed_mac(device: dict[str, Any]) -> str | None:
+    """The YAML ``mac`` in canonical form; an unparseable one is kept as written."""
+    raw = device.get("mac")
+    try:
+        return normalize_mac(raw)
+    except ValueError:
+        log.warning("device %s: mac %r is not a MAC address", device.get("id"), raw)
+        return str(raw)
 
 
 def _is_present(value: Any) -> bool:

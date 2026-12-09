@@ -35,11 +35,19 @@ from typing import Any, Optional
 import httpx
 
 from hil_controller.adapters.analog_mux import AnalogMuxAdapter, AnalogMuxError
+from hil_controller.adapters.board_identity import (
+    MISMATCH,
+    UNREADABLE,
+    UNRECORDED,
+    compare_identity,
+    parse_base_mac,
+)
 from hil_controller.adapters.circuitpython import (
     assert_serial,
     serial_checkpoint,
     write_circuitpython,
 )
+from hil_controller.adapters.device_identify import read_identity_text
 from hil_controller.adapters.esp_native_usb import native_usb_family, native_usb_flash_stages
 from hil_controller.adapters.esp_usbip_bridge import (
     BridgePortPower,
@@ -66,6 +74,14 @@ from hil_controller.adapters.flashers.picotool import (
 )
 from hil_controller.adapters.flashers.pio_upload import PioUploadFlasher
 from hil_controller.adapters.flashers.uf2_msc import Uf2MscFlasher
+from hil_controller.adapters.littlefs_secrets import (
+    FsPartition,
+    LittlefsSecretsError,
+    build_littlefs_image,
+    mask_secrets_doc,
+    resolve_fs_partition,
+    splice_image,
+)
 from hil_controller.adapters.msc_secrets import (
     MscError,
     read_msc_files,
@@ -130,6 +146,19 @@ NOTABLE_LIVE_LINES = (
 
 class StageError(RuntimeError):
     """A bench stage failed or was misconfigured."""
+
+
+class WrongBoardError(StageError):
+    """The board on the DUT's port is not the one its device record names.
+
+    esptool read a MAC (or chip) that differs from the record's ``mac`` /
+    ``chip``. Raised before anything is erased or written. No recovery, retry or
+    power action follows: the job ends as an infra error, not a test verdict.
+    """
+
+
+class BoardIdentityError(StageError):
+    """The record has a MAC but esptool could not read the board's (fail closed)."""
 
 
 class HostUsbWedgedError(StageError):
@@ -353,6 +382,20 @@ class BenchContext:
     #: ``protected_usb_paths``, e.g. a smart hub's own controller). No stage may
     #: address them: :func:`run_stages` refuses the pipeline up front.
     protected_usb_paths: list[str] = field(default_factory=list)
+    #: Board identity check (see :func:`_ensure_board_identity`): done once per
+    #: job, before the first erase / flash / secrets write over esptool. The
+    #: result is written to ``identity_path`` (controller-local JSON, registered
+    #: as the ``identity.json`` job asset). ``verify_identity`` False skips it.
+    verify_identity: bool = True
+    identity_checked: bool = False
+    identity_path: str = ""
+    #: Controller-local JSON describing the LittleFS secrets image a job wrote
+    #: (partition + secrets.json with credential values masked).
+    littlefs_secrets_path: str = ""
+    #: Files on the DUT host that hold plaintext secrets (a LittleFS image, or a
+    #: firmware image with one merged in); :func:`run_stages` deletes them when
+    #: the pipeline ends, pass or fail.
+    secret_files: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Route both transports through the recorder so every command — esptool,
@@ -1194,9 +1237,301 @@ def _reset_flags(stage: dict[str, Any]) -> str:
     return f" ({' '.join(parts)})" if parts else ""
 
 
+# --------------------------------------------------------------------------- #
+# Board identity: right board on this port? (before anything is written)       #
+# --------------------------------------------------------------------------- #
+
+
+def _write_json_asset(path: str, doc: dict[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2)
+            fh.write("\n")
+    except OSError:
+        log.warning("could not write %s", path, exc_info=True)
+
+
+async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Check the board on the port is the record's, once per job, before writing.
+
+    Called by every stage that erases or writes an ESP chip over esptool
+    (``erase``, ``flash``, ``esptool_rescue`` erase/write,
+    ``write_secrets_littlefs``). Reads chip + MAC with one esptool session on
+    the DUT's own host and compares them with the device record:
+
+    * mismatch: :class:`WrongBoardError` ``wrong board at <port>: expected
+      <mac>, saw <mac>``. Nothing has been written and no power is switched;
+    * the record has no MAC: log what was seen and continue (the
+      ``identity.json`` asset holds the ``PATCH`` body that records it);
+    * MAC unreadable: fail closed if the record has one, else warn and continue.
+
+    Not wrapped in a retry or hub-power recovery: a failed read must never turn
+    into a power cycle of a board that may not be ours.
+    """
+    if ctx.identity_checked or not ctx.verify_identity:
+        return
+    ctx.identity_checked = True
+    device = ctx.device or {}
+    device_id = str(device.get("id") or "")
+    port = ctx.flash_serial_port
+    expected_mac, expected_chip = device.get("mac"), device.get("chip")
+    flasher = ctx.make_flasher("esptool")
+    ctx.log_line(
+        f"board identity: reading chip + MAC at {port} (record: mac={expected_mac or 'none'}"
+        f", chip={expected_chip or 'none'})"
+    )
+    try:
+        # ``before`` is the destructive stage's own: no_reset when an earlier
+        # stage already holds the chip in the ROM, else esptool's reset.
+        text = await read_identity_text(flasher, before=stage.get("before"))
+    except FlasherError as exc:
+        text = f"{getattr(exc, 'stdout', '') or ''}\n{getattr(exc, 'stderr', '') or ''}"
+        if not parse_base_mac(text):
+            doc = {
+                "device_id": device_id, "port": port, "verdict": "unreadable",
+                "recorded": {"mac": expected_mac, "chip": expected_chip},
+                "detail": f"esptool could not read the board: {exc}",
+            }
+            _write_json_asset(ctx.identity_path, doc)
+            if expected_mac:
+                raise BoardIdentityError(
+                    f"could not read the board identity at {port} (record expects "
+                    f"{expected_mac}): {exc}. Nothing was written (infra error, not a "
+                    "test verdict)"
+                ) from exc
+            ctx.log_line(f"WARNING: board identity unreadable at {port} ({exc}); continuing")
+            return
+    check = compare_identity(
+        port=port, text=text, expected_mac=expected_mac, expected_chip=expected_chip
+    )
+    doc = check.as_dict(device_id)
+    doc["stage"] = stage.get("type")
+    _write_json_asset(ctx.identity_path, doc)
+    ctx.log_line(
+        f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} "
+        f"chip={check.observed_chip} port={port}"
+    )
+    if check.verdict == MISMATCH:
+        raise WrongBoardError(
+            f"{check.detail}. Nothing was erased or written and power was not touched: "
+            "fix the cabling or the device record (infra error, not a test verdict)"
+        )
+    if check.verdict == UNREADABLE:
+        if expected_mac:
+            raise BoardIdentityError(
+                f"{check.detail}; the record expects {expected_mac}. Nothing was written "
+                "(infra error, not a test verdict)"
+            )
+        ctx.log_line(f"WARNING: {check.detail}; continuing without an identity check")
+        return
+    if check.verdict == UNRECORDED:
+        ctx.log_line(
+            f"{check.detail}: continuing. Record it with PATCH /v1/devices/{device_id} "
+            f"{json.dumps(doc.get('record_with', {}).get('json', {}))} "
+            "(also in the identity.json asset)"
+        )
+        return
+    ctx.log_line(check.detail)
+
+
+def _is_esptool(stage: dict[str, Any]) -> bool:
+    return stage.get("flasher") in (None, "", "esptool")
+
+
+def _native_s2(ctx: BenchContext) -> bool:
+    """True for a native-USB ESP32-S2 (download mode does not survive a session)."""
+    family = ctx.native_usb_family or native_usb_family(ctx.device, ctx.esptool_chip)
+    return family == "esp32s2"
+
+
+# --------------------------------------------------------------------------- #
+# secrets.json for boards with no USB drive: LittleFS image via esptool        #
+# --------------------------------------------------------------------------- #
+
+
+def _render_job_secrets(stage: dict[str, Any], ctx: BenchContext, label: str) -> str:
+    """The job's ``secrets.json`` body (same fields as ``write_secrets_msc``)."""
+    extra = stage.get("secrets_extra")
+    if extra is not None and not isinstance(extra, dict):
+        raise StageError(f"{label}: secrets_extra must be a JSON object")
+    io_url = stage.get("io_url") or ctx.protomq_host
+    io_port = stage.get("io_port") or ctx.protomq_port
+    if not io_url or not io_port:
+        raise StageError(
+            f"{label} needs a broker host+port â€” launch protomq before this stage, "
+            "or set io_url/io_port on the stage"
+        )
+    return render_secrets_json(
+        io_url=io_url,
+        io_port=int(io_port),
+        io_username=ctx.secrets.get("IO_USERNAME", ""),
+        io_key=ctx.secrets.get("IO_KEY", ""),
+        wifi_ssid=ctx.secrets.get("WIFI_SSID", ""),
+        wifi_password=ctx.secrets.get("WIFI_PASSWORD", ""),
+        extra=extra,
+    )
+
+
+def _littlefs_image(
+    stage: dict[str, Any], ctx: BenchContext, label: str, *, firmware_offset: int = 0
+) -> tuple[bytes, FsPartition]:
+    """Build the LittleFS image holding ``/secrets.json`` for this job's board."""
+    body = _render_job_secrets(stage, ctx, label)
+    firmware_path = "" if stage.get("path") else ctx.local_firmware_path
+    try:
+        part, notes = resolve_fs_partition(
+            stage=stage, device=ctx.device, firmware_path=firmware_path,
+            firmware_offset=firmware_offset,
+        )
+        for note in notes:
+            ctx.log_line(f"{label}: {note}")
+        image = build_littlefs_image({"secrets.json": body}, part.size)
+    except LittlefsSecretsError as exc:
+        raise StageError(f"{label}: {exc}") from exc
+    masked = mask_secrets_doc(json.loads(body))
+    _write_json_asset(
+        ctx.littlefs_secrets_path,
+        {
+            "partition": {
+                "offset": f"0x{part.offset:X}", "size": part.size, "label": part.label,
+                "source": part.source,
+            },
+            "path": "/secrets.json",
+            "secrets.json": masked,
+        },
+    )
+    io_url, io_port = masked.get("io_url"), masked.get("io_port")
+    ctx.log_line(
+        f"{label}: secrets.json (io_url={io_url}, io_port={io_port}) in a LittleFS image "
+        f"for {part.describe()}"
+    )
+    return image, part
+
+
+async def _upload_secret_file(ctx: BenchContext, data: bytes, name: str) -> str:
+    """Copy *data* to the DUT host in a 0700 directory; returns the remote path.
+
+    The file holds plaintext credentials: the local temp file is 0600 and
+    removed at once, and the remote one is listed in ``ctx.secret_files`` so
+    :func:`run_stages` deletes it when the pipeline ends.
+    """
+    import tempfile
+    import uuid
+    from pathlib import Path, PurePosixPath
+
+    base = PurePosixPath(ctx.artifact.path).parent if ctx.artifact else PurePosixPath("/tmp/hil")
+    remote_dir = base / f"secrets-{uuid.uuid4().hex[:8]}"
+    remote = remote_dir / name
+    await ctx.dut_transport.exec(["install", "-d", "-m", "700", str(remote_dir)])
+    fd, local = tempfile.mkstemp(prefix="hil-secrets-", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        ctx.secret_files.append(str(remote))
+        await ctx.dut_transport.copy_to(Path(local), remote)
+    finally:
+        try:
+            os.unlink(local)
+        except OSError:
+            pass
+    return str(remote)
+
+
+async def _delete_secret_files(ctx: BenchContext, only: str | None = None) -> None:
+    """Remove secrets-bearing files staged on the DUT host (best effort).
+
+    All of them, or just *only*. Each lives alone in its own 0700 directory,
+    which goes with it.
+    """
+    targets = [only] if only else list(ctx.secret_files)
+    for remote in targets:
+        if remote in ctx.secret_files:
+            ctx.secret_files.remove(remote)
+        parent = remote.rsplit("/", 1)[0]
+        try:
+            await ctx.dut_transport.exec(["rm", "-rf", parent])
+        except Exception:  # noqa: BLE001 â€” cleanup must not mask the stage result
+            log.warning("could not remove %s on the DUT host", parent, exc_info=True)
+
+
+async def _merge_littlefs_secrets(
+    stage: dict[str, Any], ctx: BenchContext, artifact: Artifact
+) -> Artifact:
+    """``flash`` with ``littlefs_secrets: true``: the firmware with secrets merged in.
+
+    The LittleFS image is written into a copy of the job's firmware at the
+    filesystem partition's offset (padding with 0xFF up to it), so ONE
+    ``write_flash`` writes firmware + secrets in one esptool session: required
+    on a native-USB ESP32-S2, harmless everywhere else.
+    """
+    if stage.get("path") or not ctx.local_firmware_path:
+        raise StageError(
+            "flash littlefs_secrets: needs the job's own firmware (params.firmware) on the "
+            "controller to merge the secrets into; use a write_secrets_littlefs stage to "
+            "write the filesystem separately"
+        )
+    offset = artifact.offset or 0
+    image, part = _littlefs_image(stage, ctx, "flash littlefs_secrets", firmware_offset=offset)
+    from pathlib import Path
+
+    try:
+        firmware = Path(ctx.local_firmware_path).read_bytes()
+        merged = splice_image(firmware, image, part.offset - offset)
+    except (OSError, LittlefsSecretsError) as exc:
+        raise StageError(f"flash littlefs_secrets: {exc}") from exc
+    remote = await _upload_secret_file(ctx, merged, "firmware-with-secrets.bin")
+    ctx.log_line(
+        f"flash littlefs_secrets: firmware + secrets merged ({len(merged)} bytes, LittleFS at "
+        f"0x{part.offset:X})"
+    )
+    return Artifact(path=remote, kind=artifact.kind, offset=offset, label=artifact.label)
+
+
+async def _stage_write_secrets_littlefs(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Write ``secrets.json`` to a board with no USB drive, as a LittleFS image.
+
+    For WipperSnapper boards that read ``/secrets.json`` from LittleFS (Huzzah32,
+    Feather ESP32 V2, QT Py ESP32 Pico, ESP32-C3 / C5 / C6): builds the image
+    for the board's filesystem partition (stage ``fs_offset``/``fs_size``, else
+    the job firmware's partition table, else the WS boards definition) and
+    writes it with its own ``write_flash`` (``before``/``after`` as on other
+    esptool stages). Place it after ``flash``, before ``power_cycle``.
+
+    A native-USB ESP32-S2 loses download mode between esptool sessions, so it
+    takes the merged form instead (``littlefs_secrets: true`` on its ``flash``
+    stage); set ``allow_separate_session: true`` to force this one.
+    """
+    label = "write_secrets_littlefs"
+    if _native_s2(ctx) and not stage.get("allow_separate_session"):
+        raise StageError(
+            f"{label}: a native-USB ESP32-S2 loses ROM download mode between esptool "
+            "sessions; set littlefs_secrets: true on its flash stage instead (one session)"
+        )
+    await _ensure_board_identity(stage, ctx)
+    fw_offset = (ctx.artifact.offset or 0) if ctx.artifact else 0
+    image, part = _littlefs_image(stage, ctx, label, firmware_offset=fw_offset)
+    remote = await _upload_secret_file(ctx, image, "littlefs-secrets.bin")
+    artifact = Artifact(path=remote, kind="bin", offset=part.offset, label="littlefs-secrets")
+    before, after = stage.get("before"), stage.get("after")
+    ctx.log_line(f"{label}: write_flash 0x{part.offset:X}" + _reset_flags(stage))
+
+    async def _do() -> Any:
+        return await ctx.make_flasher("esptool").flash(artifact, before=before, after=after)
+
+    try:
+        await _retry_step(ctx, stage, label=label, do=_do)
+    finally:
+        await _delete_secret_files(ctx, only=remote)
+    ctx.log_line(f"{label}: secrets.json written to LittleFS at 0x{part.offset:X}")
+
+
 async def _stage_erase(stage: dict[str, Any], ctx: BenchContext) -> None:
     which = stage.get("flasher", "esptool")
     before, after = stage.get("before"), stage.get("after")
+    if _is_esptool(stage):
+        await _ensure_board_identity(stage, ctx)
     ctx.log_line(f"erase via {which}" + _reset_flags(stage))
 
     async def _do() -> None:
@@ -1215,6 +1550,14 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     which = stage.get("flasher", "esptool")
     artifact = ctx.stage_artifact(stage)
     before, after = stage.get("before"), stage.get("after")
+    if _is_esptool(stage):
+        await _ensure_board_identity(stage, ctx)
+    if stage.get("littlefs_secrets"):
+        if not _is_esptool(stage):
+            raise StageError("flash littlefs_secrets: only with the esptool flasher")
+        artifact = await _merge_littlefs_secrets(stage, ctx, artifact)
+        # A later verify (with no path of its own) checks what was really written.
+        ctx.artifact = artifact
 
     erase_all = bool(stage.get("erase_all", False))
     if erase_all and which != "esptool":
@@ -2120,6 +2463,8 @@ async def _stage_esptool_rescue(stage: dict[str, Any], ctx: BenchContext) -> Non
         enter["type"] = "enter_bootloader"
         await _stage_enter_bootloader(enter, ctx)
 
+    if action in ("erase_flash", "write"):
+        await _ensure_board_identity({**stage, "type": "esptool_rescue"}, ctx)
     flasher = ctx.make_flasher("esptool")
     ctx.log_line(f"esptool_rescue: {action}" + _reset_flags({"before": before, "after": after}))
     try:
@@ -4203,6 +4548,7 @@ STAGE_HANDLERS: dict[str, Handler] = {
     "start_serial_log": _stage_start_serial_log,
     "power_cycle": _stage_power_cycle,
     "write_secrets_msc": _stage_write_secrets_msc,
+    "write_secrets_littlefs": _stage_write_secrets_littlefs,
     "print_boot_log": _stage_print_boot_log,
     "io_api_component": _stage_io_api_component,
     "io_ws_publish": _stage_io_ws_publish,
@@ -4389,11 +4735,15 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     validate_stages(stages)
     _refuse_protected_usb_paths(stages, ctx)
     total = len(stages)
-    for i, stage in enumerate(stages, start=1):
-        stype = stage["type"]
-        ctx.log_line(f"── stage {i}/{total}: {stype} ──")
-        _note_reset(stage, ctx)
-        await STAGE_HANDLERS[stype](stage, ctx)
+    try:
+        for i, stage in enumerate(stages, start=1):
+            stype = stage["type"]
+            ctx.log_line(f"── stage {i}/{total}: {stype} ──")
+            _note_reset(stage, ctx)
+            await STAGE_HANDLERS[stype](stage, ctx)
+    finally:
+        # Secrets-bearing images (LittleFS / firmware+secrets) never outlive the run.
+        await _delete_secret_files(ctx)
 
 
 def _refuse_protected_usb_paths(stages: list[dict[str, Any]], ctx: BenchContext) -> None:

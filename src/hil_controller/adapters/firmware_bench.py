@@ -104,6 +104,13 @@ _HOST_UNREACHABLE_MARKERS = (
 )
 
 
+def _writes_secrets(stage: dict[str, Any]) -> bool:
+    """A stage that writes the job's secrets.json (MSC drive or LittleFS image)."""
+    return stage.get("type") in ("write_secrets_msc", "write_secrets_littlefs") or bool(
+        stage.get("type") == "flash" and stage.get("littlefs_secrets")
+    )
+
+
 def _is_host_unreachable_error(exc: BaseException) -> bool:
     """True when *exc* looks like the DUT host went network-unreachable mid-stage."""
     text = str(exc).lower()
@@ -185,6 +192,8 @@ class FirmwareBenchAdapter:
         self._flash_log_path: Path | None = None
         self._probe_log_path: Path | None = None
         self._proto_echo_path: Path | None = None
+        self._identity_path: Path | None = None
+        self._littlefs_secrets_path: Path | None = None
 
         # surfaced to the worker's post-run log scrape (kept empty: we stream live)
         self._deploy_stdout = ""
@@ -314,6 +323,8 @@ class FirmwareBenchAdapter:
         self._flash_log_path = local_log_dir / "flash.log"
         self._probe_log_path = local_log_dir / "serial-probe.log"
         self._proto_echo_path = local_log_dir / "proto-echo.jsonl"
+        self._identity_path = local_log_dir / "identity.json"
+        self._littlefs_secrets_path = local_log_dir / "littlefs-secrets.json"
 
         if bridge_only:
             flash_port = log_port = ""
@@ -401,6 +412,10 @@ class FirmwareBenchAdapter:
             host_peer_nodes=list(self._peer_nodes),
             usb_on_dut_host=not self.usbip_server_addr,
             protected_usb_paths=list(self._protected_usb_paths),
+            identity_path=str(self._identity_path) if self._identity_path else "",
+            littlefs_secrets_path=(
+                str(self._littlefs_secrets_path) if self._littlefs_secrets_path else ""
+            ),
         )
         try:
             await run_stages(stages, ctx)
@@ -768,8 +783,7 @@ class FirmwareBenchAdapter:
         bare = bool(self.params.get("bare", False))
         need_protomq = not bare and (
             any(
-                s.get("type") == "write_secrets_msc" and not s.get("io_url")
-                for s in walk_stages(stages)
+                _writes_secrets(s) and not s.get("io_url") for s in walk_stages(stages)
             )
             or bool(self.params.get("launch_protomq", False))
         )
@@ -786,6 +800,8 @@ class FirmwareBenchAdapter:
             idx = self._first_index(stages, "flash")
             if idx is None:
                 idx = self._first_index(stages, "write_secrets_msc")
+            if idx is None:
+                idx = self._first_index(stages, "write_secrets_littlefs")
             stages.insert(idx if idx is not None else len(stages), {"type": "launch_protomq"})
         elif not need_protomq:
             self._sink(
@@ -1207,6 +1223,8 @@ class FirmwareBenchAdapter:
         await self._register_log_asset(self._protomq_log_path, "protomq")
         await self._register_log_asset(self._probe_log_path, "serial-probe")
         await self._register_log_asset(self._proto_echo_path, "proto-echo")
+        await self._register_log_asset(self._identity_path, "identity")
+        await self._register_log_asset(self._littlefs_secrets_path, "littlefs-secrets")
         await self._flush_logs()
         if self._drain_task is not None:
             self._drain_task.cancel()

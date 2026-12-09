@@ -49,6 +49,9 @@ def _argvs(t: AsyncMock) -> list[list[str]]:
 
 
 def _ctx(transport: AsyncMock, hub: AsyncMock | None = None, **kw) -> BenchContext:
+    # These tests pin exact esptool sequences; the board-identity read that
+    # precedes the first write has its own tests (test_board_identity_stages.py).
+    kw.setdefault("verify_identity", False)
     return BenchContext(
         dut_transport=transport,
         hub_transport=hub or transport,

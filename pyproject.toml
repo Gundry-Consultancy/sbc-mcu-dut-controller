@@ -21,6 +21,9 @@ dependencies = [
     "jinja2>=3.1",
     "aiomqtt>=2.0",
     "miniupnpc>=2.2",
+    # LittleFS images holding secrets.json for ESP boards without a USB drive
+    # (adapters/littlefs_secrets.py). Binary wheels incl. manylinux aarch64.
+    "littlefs-python>=0.19",
 ]
 
 [project.optional-dependencies]

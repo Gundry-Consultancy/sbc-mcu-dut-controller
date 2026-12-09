@@ -72,6 +72,14 @@ class AgentJob(BaseModel):
     )
     requires: list[dict[str, Any]] = Field(default_factory=list)
     total_s: int = Field(default=1200, ge=30, le=86400)
+    secrets_storage: Literal["msc", "littlefs"] = Field(
+        default="msc",
+        description=(
+            "WipperSnapper Arduino: where secrets.json goes. msc = the board's USB drive; "
+            "littlefs = merged into the flashed image (ESP32 / C3 / C5 / C6 boards with no "
+            "USB drive, e.g. Huzzah32, Feather ESP32 V2)."
+        ),
+    )
 
 
 def job_guide() -> dict[str, Any]:
@@ -220,9 +228,24 @@ def build_job(spec: AgentJob) -> dict[str, Any]:
         if stages is None:
             stages = deepcopy(DEFAULT_FLASH_STAGES) if spec.firmware else []
             if spec.runtime == "wippersnapper-arduino":
-                if not stages:
-                    stages.append({"type": "power_cycle"})
-                stages.extend([{"type": "write_secrets_msc"}, {"type": "power_cycle"}])
+                if spec.secrets_storage == "littlefs":
+                    # No USB drive: secrets.json rides in a LittleFS image, merged
+                    # into the firmware (one write) or written on its own.
+                    for stage in stages:
+                        if stage["type"] == "flash":
+                            stage["littlefs_secrets"] = True
+                    if not stages:
+                        stages.extend(
+                            [
+                                {"type": "enter_bootloader"},
+                                {"type": "write_secrets_littlefs"},
+                                {"type": "power_cycle"},
+                            ]
+                        )
+                else:
+                    if not stages:
+                        stages.append({"type": "power_cycle"})
+                    stages.extend([{"type": "write_secrets_msc"}, {"type": "power_cycle"}])
                 if not external:
                     stages.append({"type": "verify_checkin"})
             else:
@@ -268,7 +291,9 @@ def build_job(spec: AgentJob) -> dict[str, Any]:
                 if spec.broker != "dev-lan" and ("io_api_base" in stage or "tls" in stage):
                     raise ValueError("io_api_base / tls overrides are only for dev-lan brokers")
                 stage.update(io_host=host, io_port=port)
-            if kind in {"write_secrets_msc", "write_circuitpython"}:
+            if kind in {"write_secrets_msc", "write_secrets_littlefs", "write_circuitpython"} or (
+                kind == "flash" and stage.get("littlefs_secrets")
+            ):
                 if any(k in stage for k in ("io_url", "io_port", "settings", "secrets")):
                     raise ValueError("Set broker/secrets on the job, not on individual stages")
                 if external:

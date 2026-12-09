@@ -40,6 +40,10 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldH
 MUTATING = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
 )
+#: Reads hardware without writing it, but may reset a running board.
+IDENTIFY = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
 
 
 class ControllerClient:
@@ -300,6 +304,19 @@ def create_server(
             message_type=message_type, payload=payload, display_action=display_action,
             display=display, proto=proto, api=api, protobuf_ref=protobuf_ref, echo=echo,
             settle_s=settle_s,
+        )
+
+    @server.tool(annotations=IDENTIFY)
+    async def identify_device(
+        device_id: str, esptool: Literal["auto", "always", "never"] = "auto"
+    ) -> Any:
+        """Read chip type + factory MAC of the board on a device's port and compare with
+        its record (for surveys). Writes nothing, but a UART-bridge board's app restarts
+        (esptool reset); USB-Serial/JTAG boards are read from their USB serial with no
+        reset. Refused while a job holds the device. Returns record_with: the PATCH
+        /v1/devices body that would record an unrecorded MAC."""
+        return await client.request(
+            "POST", f"/v1/devices/{_segment(device_id)}/identify", json={"esptool": esptool}
         )
 
     @server.tool(annotations=MUTATING)

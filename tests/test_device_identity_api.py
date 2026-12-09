@@ -1,0 +1,260 @@
+"""Device ``mac`` / ``chip`` fields: PATCH/GET, topology round trip, web form, identify."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import yaml
+from httpx import ASGITransport, AsyncClient
+
+from hil_controller.db.connection import get_db, init_db
+from hil_controller.hosts.registry import RealHostRegistry
+from hil_controller.topology.drift import topology_drift
+from hil_controller.topology.export import build_export_dict
+from hil_controller.topology.seeder import seed_topology
+
+TOKEN = "test-token-for-ci"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+COOKIE = {"hil_token": TOKEN}
+
+TOPO = """\
+hosts:
+  - id: rpi-a
+    addr: 10.0.0.1
+    transport: ssh
+devices:
+  # Huzzah32 on a CP2104
+  - id: huzzah
+    host_id: rpi-a
+    kind: microcontroller
+    model: Huzzah32
+    serial_port: /dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.3:1.0-port0
+    hub_port_path: 1-1.3
+  - id: c6
+    host_id: rpi-a
+    kind: microcontroller
+    model: Feather ESP32-C6
+    hub_port_path: 1-1.1.1.7
+    serial_port: /dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.1.1.7:1.0
+    mac: 40-4C-CA-5A-75-04
+    chip: ESP32-C6
+"""
+
+
+@pytest.fixture
+async def app_topo(tmp_path: Path):
+    from hil_controller.main import create_app
+
+    topo = tmp_path / "topology.yaml"
+    topo.write_text(TOPO)
+    db_file = str(tmp_path / "ident.db")
+    await init_db(db_file)
+    await seed_topology(db_file, str(topo))
+    os.environ["HIL_DB_PATH"] = db_file
+    app = create_app(db_path=db_file, topology_file="")
+    async with app.router.lifespan_context(app):
+        app.state.topology_file = str(topo)
+        app.state.host_registry = RealHostRegistry(topology_file=str(topo), db_path=db_file)
+        app.state.host_registry.load()
+        yield app, db_file, topo
+
+
+def _client(app) -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", cookies=COOKIE, headers=AUTH
+    )
+
+
+async def _row(db_file: str, device_id: str) -> dict[str, Any]:
+    async with get_db(db_file) as db:
+        async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
+            return dict(await cur.fetchone())
+
+
+async def test_seeder_normalises_yaml_identity(app_topo):
+    _, db_file, _ = app_topo
+    row = await _row(db_file, "c6")
+    assert (row["mac"], row["chip"]) == ("40:4c:ca:5a:75:04", "esp32c6")
+    assert (await _row(db_file, "huzzah"))["mac"] is None
+
+
+async def test_patch_get_save_reseed_round_trip(app_topo, tmp_path):
+    app, db_file, topo = app_topo
+    async with _client(app) as c:
+        r = await c.patch("/v1/devices/huzzah", json={"mac": "CC-DB-A7-0C-73-A0", "chip": "ESP32"})
+        assert r.status_code == 200, r.text
+        assert (r.json()["mac"], r.json()["chip"]) == ("cc:db:a7:0c:73:a0", "esp32")
+        got = (await c.get("/v1/devices/huzzah")).json()
+        assert got["mac"] == "cc:db:a7:0c:73:a0" and got["hub_port_path"] == "1-1.3"
+        assert (await c.patch("/v1/devices/huzzah", json={"mac": "5890006709"})).status_code == 422
+        saved = (await c.post("/v1/topology/save")).json()
+        assert saved["written"] is True
+        drift = (await c.get("/v1/topology/drift")).json()
+    assert drift["summary"]["reverted_on_restart"] == 0
+    data = yaml.safe_load(topo.read_text())
+    huzzah = next(d for d in data["devices"] if d["id"] == "huzzah")
+    assert (huzzah["mac"], huzzah["chip"]) == ("cc:db:a7:0c:73:a0", "esp32")
+    assert "# Huzzah32 on a CP2104" in topo.read_text()  # comments kept
+
+    # A fresh DB seeded from the saved file carries the identity.
+    fresh = str(tmp_path / "fresh.db")
+    await init_db(fresh)
+    await seed_topology(fresh, str(topo))
+    assert (await _row(fresh, "huzzah"))["mac"] == "cc:db:a7:0c:73:a0"
+    export = await build_export_dict(fresh)
+    assert next(d for d in export["devices"] if d["id"] == "c6")["chip"] == "esp32c6"
+
+
+async def test_reseed_keeps_a_surveyed_mac_over_a_blank_yaml(app_topo):
+    app, db_file, topo = app_topo
+    async with _client(app) as c:
+        await c.patch("/v1/devices/huzzah", json={"mac": "cc:db:a7:0c:73:a0"})
+    await seed_topology(db_file, str(topo))  # restart: YAML has no mac for huzzah
+    assert (await _row(db_file, "huzzah"))["mac"] == "cc:db:a7:0c:73:a0"
+    drift = await topology_drift(db_file, str(topo))
+    assert drift["summary"]["reverted_on_restart"] == 0
+
+
+async def test_patch_null_clears(app_topo):
+    app, db_file, _ = app_topo
+    async with _client(app) as c:
+        r = await c.patch("/v1/devices/c6", json={"mac": None, "chip": None})
+    assert r.status_code == 200 and r.json()["mac"] is None
+    assert (await _row(db_file, "c6"))["chip"] is None
+
+
+async def test_web_form_edits_identity(app_topo):
+    app, db_file, _ = app_topo
+    async with _client(app) as c:
+        page = await c.get("/ui/devices/huzzah/form")
+        assert page.status_code == 200 and 'name="mac"' in page.text
+        form = {
+            "host_id": "rpi-a", "kind": "microcontroller", "model": "Huzzah32",
+            "power_control_present": "1", "mac": "CCDBA70C73A0", "chip": "esp32",
+            "hub_port_path": "1-1.3",
+        }
+        r = await c.post("/ui/devices/huzzah", data=form, follow_redirects=False)
+        assert r.status_code in (200, 303), r.text
+        bad = await c.post("/ui/devices/huzzah", data={**form, "mac": "nope"})
+        assert bad.status_code == 422
+    row = await _row(db_file, "huzzah")
+    assert (row["mac"], row["chip"]) == ("cc:db:a7:0c:73:a0", "esp32")
+
+
+# --------------------------------------------------------------------------- #
+# POST /v1/devices/{id}/identify with a fake host + fake esptool              #
+# --------------------------------------------------------------------------- #
+
+
+class FakeHost:
+    """Answers the sysfs read and ``python3 -m esptool ... read_mac``."""
+
+    def __init__(self, usb: str, esptool_out: str = "", esptool_rc: int = 0) -> None:
+        self.usb = usb
+        self.esptool_out = esptool_out
+        self.esptool_rc = esptool_rc
+        self.calls: list[list[str]] = []
+
+    async def exec(self, argv: list[str], **_kw: Any) -> SimpleNamespace:
+        self.calls.append(list(argv))
+        if argv[:2] == ["bash", "-lc"] and "/sys/bus/usb/devices/" in argv[2]:
+            return SimpleNamespace(stdout=self.usb, stderr="", exit_status=0)
+        if "esptool" in argv:
+            return SimpleNamespace(
+                stdout=self.esptool_out, stderr="", exit_status=self.esptool_rc
+            )
+        return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+
+def _registry(app, host: FakeHost) -> None:
+    app.state.host_registry.transport_for = lambda _hid: host
+
+
+ESPTOOL_ESP32 = """Chip is ESP32-D0WD-V3 (revision v3.1)
+MAC: cc:db:a7:0c:73:a0
+"""
+
+
+async def test_identify_uart_board_unrecorded(app_topo):
+    app, db_file, _ = app_topo
+    host = FakeHost("vid=10c4 pid=ea60 serial=022AF71E", ESPTOOL_ESP32)
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["verdict"] == "unrecorded"
+    assert body["observed"] == {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"}
+    assert body["record_with"]["json"] == {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"}
+    esptool = [a for a in host.calls if "esptool" in a]
+    assert len(esptool) == 1
+    argv = esptool[0]
+    assert "read_mac" in argv[-1] or "read-mac" in argv[-1]
+    assert not any(w in " ".join(argv) for w in ("write_flash", "erase", "write-flash"))
+    # Nothing recorded, lease released.
+    assert (await _row(db_file, "huzzah"))["mac"] is None
+    async with get_db(db_file) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM device_leases WHERE released_at IS NULL"
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0
+
+
+async def test_identify_usb_jtag_board_uses_iserial_without_esptool(app_topo):
+    app, _, _ = app_topo
+    host = FakeHost("vid=303a pid=1001 serial=40:4C:CA:5A:75:04")
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/c6/identify")
+    assert r.status_code == 200, r.text
+    assert r.json()["verdict"] == "match"
+    assert not [a for a in host.calls if "esptool" in a]
+
+
+async def test_identify_reports_wrong_board(app_topo):
+    app, _, _ = app_topo
+    _registry(app, FakeHost("vid=303a pid=1001 serial=D0:CF:13:EB:37:F8"))
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/c6/identify")
+    body = r.json()
+    assert body["verdict"] == "mismatch"
+    assert body["detail"].startswith("wrong board at /dev/serial/by-path/")
+    assert "expected 40:4c:ca:5a:75:04, saw d0:cf:13:eb:37:f8" in body["detail"]
+
+
+async def test_identify_refuses_native_usb_app(app_topo):
+    app, _, _ = app_topo
+    host = FakeHost("vid=239a pid=8123 serial=")
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 422 and "1200-baud touch" in r.json()["detail"]
+    assert not [a for a in host.calls if "esptool" in a]
+
+
+async def test_identify_refused_while_leased(app_topo):
+    from hil_controller.queue import leases
+
+    app, db_file, _ = app_topo
+    _registry(app, FakeHost("vid=10c4 pid=ea60 serial=x", ESPTOOL_ESP32))
+    await leases.acquire(db_file, kind="exclusive_device", device_id="huzzah", job_id="j1")
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 409
+
+
+async def test_identify_esptool_failure_is_502(app_topo):
+    app, db_file, _ = app_topo
+    _registry(app, FakeHost("vid=10c4 pid=ea60 serial=x", "A fatal error occurred", 2))
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 502
+    async with get_db(db_file) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM device_leases WHERE released_at IS NULL"
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0

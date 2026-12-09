@@ -10,6 +10,7 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 
+from hil_controller.adapters.board_identity import normalize_chip, normalize_mac
 from hil_controller.auth.principal import Principal
 from hil_controller.auth.tokens import require_auth
 from hil_controller.db.connection import get_db
@@ -47,6 +48,12 @@ class DeviceDetail(DeviceSummary):
     auxes: list[dict[str, Any]]
     #: Reconciler always runs the active power probe (no presence-first pre-check).
     force_power_probe: bool = False
+    #: Board identity checked by esptool before any write (null = not recorded).
+    mac: str | None = None
+    chip: str | None = None
+    build_target: str | None = None
+    usb_serial: str | None = None
+    hub_port_path: str | None = None
 
 
 @router.get("", response_model=list[DeviceSummary])
@@ -199,6 +206,21 @@ class DevicePatch(BaseModel):
     #: for this device and always runs the active power probe (and may switch a
     #: solenoid channel shared with other devices); null/false clears it.
     force_power_probe: bool | None = None
+    #: Factory MAC esptool reads from the chip ("aa:bb:cc:dd:ee:ff"; "-" / no
+    #: separators accepted). Jobs compare it before any erase/flash/secrets write.
+    mac: str | None = None
+    #: esptool --chip family ("esp32s3"; "ESP32-S3" accepted).
+    chip: str | None = None
+
+    @field_validator("mac")
+    @classmethod
+    def _mac(cls, v: str | None) -> str | None:
+        return normalize_mac(v)
+
+    @field_validator("chip")
+    @classmethod
+    def _chip(cls, v: str | None) -> str | None:
+        return normalize_chip(v)
 
     @field_validator("force_power_probe")
     @classmethod
@@ -339,6 +361,11 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         host=dict(host_row) if host_row else None,
         auxes=[dict(a) for a in aux_rows],
         force_power_probe=bool(dict(row).get("force_power_probe")),
+        mac=dict(row).get("mac"),
+        chip=dict(row).get("chip"),
+        build_target=dict(row).get("build_target"),
+        usb_serial=dict(row).get("usb_serial"),
+        hub_port_path=dict(row).get("hub_port_path"),
     )
 
 
@@ -561,6 +588,81 @@ async def learn_device_usb(
     except LeaseConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return [UsbIdOut(**r) for r in rows]
+
+
+class IdentifyIn(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    #: ``auto``: esptool only when the USB iSerial is not the MAC; ``always``:
+    #: also read the chip type with esptool; ``never``: USB iSerial only.
+    esptool: str = "auto"
+    baud: int = 115200
+
+    @field_validator("esptool")
+    @classmethod
+    def _mode(cls, v: str) -> str:
+        if v not in ("auto", "always", "never"):
+            raise ValueError("esptool must be auto, always or never")
+        return v
+
+
+@router.post("/{device_id}/identify")
+async def identify_device(
+    request: Request, device_id: str, _auth: Auth, body: IdentifyIn | None = None
+) -> dict[str, Any]:
+    """Read the chip type + factory MAC of the board on this device's port (no writes).
+
+    For surveys: compares what is plugged in with the record's ``mac`` /
+    ``chip`` and returns the ``PATCH`` body that would record it. Holds an
+    exclusive device lease while it runs (409 if a job has the device). A
+    UART-bridge board is read with esptool's default reset, so its running app
+    restarts; an Espressif USB-Serial/JTAG board is read from its USB iSerial
+    without esptool. Native-USB TinyUSB apps (ESP32-S2/S3) are refused (422):
+    reading them needs a bootloader touch; a firmware-bench job's identity
+    check covers them.
+    """
+    from hil_controller.adapters.device_identify import IdentifyRefused
+    from hil_controller.adapters.device_identify import identify_device as _identify
+    from hil_controller.adapters.flashers.base import FlasherError
+    from hil_controller.queue import leases
+    from hil_controller.queue.leases import LeaseConflict
+
+    body = body or IdentifyIn()
+    db_path: str = request.app.state.db_path
+    async with get_db(db_path) as db:
+        async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Device not found")
+        device = dict(row)
+        host_id = device.get("hub_host_id") or device["host_id"]
+        async with db.execute("SELECT transport FROM hosts WHERE id = ?", (host_id,)) as cur:
+            host_row = await cur.fetchone()
+    if host_row is not None and host_row["transport"] in ("esp-usbip-bridge", "none"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"host {host_id} has no shell ({host_row['transport']}): identify the board "
+            "from a firmware-bench job or the bridge's own API",
+        )
+    registry = getattr(request.app.state, "host_registry", None)
+    if registry is None:
+        raise HTTPException(status_code=503, detail="host registry not configured")
+    try:
+        transport = registry.transport_for(host_id)
+    except (KeyError, AttributeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=f"no transport for host: {exc}")
+    try:
+        lease = await leases.acquire(db_path, kind="exclusive_device", device_id=device_id)
+    except LeaseConflict as exc:
+        raise HTTPException(status_code=409, detail=f"device is busy: {exc}")
+    try:
+        return await _identify(transport, device, esptool=body.esptool, baud=body.baud)
+    except IdentifyRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except (FlasherError, OSError) as exc:
+        raise HTTPException(status_code=502, detail=f"esptool could not read the board: {exc}")
+    finally:
+        await leases.release(db_path, lease["id"])
 
 
 class _NoopHub:
