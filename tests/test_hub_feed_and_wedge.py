@@ -484,7 +484,7 @@ async def test_missing_always_on_peer_is_wedge_evidence(no_sleep) -> None:
 async def test_host_controller_errors_are_wedge_evidence(no_sleep) -> None:
     ctx, _ = _incident_ctx(
         present={"/sys/bus/usb/devices/1-1.1"},
-        dmesg="dwc2 3f980000.usb: dwc2_hc_chhltd_intr_dma: Channel 3 - ChHltd set, error\n",
+        dmesg="dwc2 3f980000.usb: Channel 3 - ChHltd set, error\n",
     )
     with pytest.raises(HostUsbWedgedError, match="host-controller error"):
         await _recover_download_via_hub({}, ctx, reason="touch + USB-JTAG reset failed")
@@ -582,3 +582,43 @@ def test_seeder_hub_feed_parsing() -> None:
     assert hub_feed_channels({"hub_feed_channels": 0}) == [0]
     assert hub_feed_channels({"hub_feed_channels": ["3", 0, 3]}) == [0, 3]
     assert json.dumps(hub_feed_channels({"hub_feed_channels": [0]})) == "[0]"
+
+
+async def test_peer_rebooting_for_a_moment_is_not_wedge_evidence(no_sleep) -> None:
+    """The revtft re-enumerates every 40-90 s while its broker is gone: a peer
+    absent on one look but back on the next must not get the host flagged."""
+    revtft = "/dev/serial/by-path/revtft"
+    looks = {"n": 0}
+
+    async def dut_exec(argv: list[str], **_kw: Any) -> MagicMock:
+        if argv[:2] == ["test", "-e"]:
+            if argv[2] == revtft:
+                looks["n"] += 1
+                return _result(1 if looks["n"] == 1 else 0)  # gone once, then back
+            return _result(0 if argv[2] == "/sys/bus/usb/devices/1-1.1" else 1)
+        return _result(0, "")
+
+    ctx, dut = _incident_ctx(present=set(), peers=[revtft])
+    dut.exec = AsyncMock(side_effect=dut_exec)
+    with pytest.raises(DutLostError, match="0/1 always-on peer"):
+        await _recover_download_via_hub({}, ctx, reason="flash write wedged")
+    assert looks["n"] == 2
+
+
+async def test_old_host_controller_errors_are_not_evidence(no_sleep) -> None:
+    """A dwc2 error from an hour before the failure says nothing about it."""
+    ctx, _ = _incident_ctx(
+        present={"/sys/bus/usb/devices/1-1.1"},
+        dmesg="uptime=5000.00\n"
+        "[ 1400.123456] dwc2 3f980000.usb: Channel 3 - ChHltd set, error\n"
+        "[ 4990.000000] usb 1-1.1.3: USB disconnect, device number 9\n",
+    )
+    with pytest.raises(DutLostError, match="no host-controller errors"):
+        await _recover_download_via_hub({}, ctx, reason="touch + USB-JTAG reset failed")
+    recent, _ = _incident_ctx(
+        present={"/sys/bus/usb/devices/1-1.1"},
+        dmesg="uptime=5000.00\n"
+        "[ 4995.000000] dwc2 3f980000.usb: Channel 3 - ChHltd set, error\n",
+    )
+    with pytest.raises(HostUsbWedgedError):
+        await _recover_download_via_hub({}, recent, reason="touch + USB-JTAG reset failed")

@@ -104,16 +104,38 @@ async def host_power_layout(db_path: str, host_id: str) -> tuple[frozenset[int],
     return feeds, power_up if isinstance(power_up, dict) else {}
 
 
-async def dmesg_host_controller_errors(transport: Any, *, tail: int = 200) -> list[str]:
-    """Recent host-controller error lines (:data:`HOST_CONTROLLER_ERROR_RE`)."""
+_DMESG_TS_RE = re.compile(r"^\[\s*(\d+(?:\.\d+)?)\]")
+_UPTIME_RE = re.compile(r"^uptime=(\d+(?:\.\d+)?)", re.MULTILINE)
+
+
+async def dmesg_host_controller_errors(
+    transport: Any, *, tail: int = 200, window_s: float = 600.0
+) -> list[str]:
+    """Host-controller error lines (:data:`HOST_CONTROLLER_ERROR_RE`) from the
+    last ``window_s`` seconds of the kernel log.
+
+    A quiet host's dmesg tail can hold errors from hours ago; those say nothing
+    about the DUT that just vanished. Line timestamps (``[ 1234.567]``, seconds
+    since boot) are compared with ``/proc/uptime``. Lines without a timestamp,
+    or a host whose uptime can't be read, are not filtered.
+    """
+    cmd = f"echo uptime=$(cut -d' ' -f1 /proc/uptime); dmesg | tail -n {int(tail)}"
     try:
-        res = await asyncio.wait_for(
-            transport.exec(["bash", "-lc", f"dmesg | tail -n {int(tail)}"]), timeout=10
-        )
+        res = await asyncio.wait_for(transport.exec(["bash", "-lc", cmd]), timeout=10)
     except Exception:  # noqa: BLE001 — can't read dmesg = no evidence either way
         return []
     out = getattr(res, "stdout", "") or ""
-    return [ln.strip() for ln in out.splitlines() if HOST_CONTROLLER_ERROR_RE.search(ln)]
+    m = _UPTIME_RE.search(out)
+    uptime = float(m.group(1)) if m else None
+    hits = []
+    for ln in out.splitlines():
+        if not HOST_CONTROLLER_ERROR_RE.search(ln):
+            continue
+        ts = _DMESG_TS_RE.match(ln.strip())
+        if uptime is not None and ts and uptime - float(ts.group(1)) > window_s:
+            continue  # an old error: not evidence about this failure
+        hits.append(ln.strip())
+    return hits
 
 
 def parent_hub_busid(busid: str | None) -> str | None:
@@ -169,24 +191,47 @@ class WedgeEvidence:
 
 
 async def gather_wedge_evidence(
-    transport: Any, *, busid: str | None, peer_nodes: Sequence[str] = ()
+    transport: Any,
+    *,
+    busid: str | None,
+    peer_nodes: Sequence[str] = (),
+    peer_checks: int = 3,
+    peer_recheck_s: float = 5.0,
 ) -> WedgeEvidence:
     """Collect :class:`WedgeEvidence` for a DUT at *busid* on the host behind
     *transport*. ``peer_nodes`` are nodes of OTHER devices on the same host that
     should be enumerated right now (no on-demand channel of their own, e.g.
     boards behind an always-on hub). Idle on-demand DUTs are off by design, so
     they must not be passed: their absence says nothing about the host.
+
+    A peer only counts as missing when it is absent on every one of
+    ``peer_checks`` looks, ``peer_recheck_s`` apart (default 3 over ~10 s). A
+    running board can leave USB for a few seconds on its own (WipperSnapper
+    reboots every 40-90 s while its broker is gone), and one unlucky look must
+    not get a healthy host flagged.
     """
     ev = WedgeEvidence(host_errors=await dmesg_host_controller_errors(transport))
     ev.parent_hub = parent_hub_busid(busid)
     if ev.parent_hub:
         state, _detail = await _node_state(transport, f"/sys/bus/usb/devices/{ev.parent_hub}")
         ev.parent_present = state
+    missing: list[str] = []
     for node in peer_nodes:
         ev.peers_checked.append(node)
         state, _detail = await _node_state(transport, node)
         if state is False:
-            ev.peers_missing.append(node)
+            missing.append(node)
+    for _ in range(max(1, peer_checks) - 1):
+        if not missing:
+            break
+        await asyncio.sleep(peer_recheck_s)
+        still: list[str] = []
+        for node in missing:
+            state, _detail = await _node_state(transport, node)
+            if state is False:
+                still.append(node)
+        missing = still
+    ev.peers_missing = missing
     return ev
 
 
