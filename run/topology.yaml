@@ -360,7 +360,7 @@ devices:
   # bus as of 2026-06-12 (PyPortal, both eink feathers, oled-fw-128x32,
   # tft-13-240, esp32s2-tft) — re-probe when re-seated.
 
-  - id: mcu-metro-lcd-16x2          # MAC 60:55:F9:DA:BA:72 (wipper_boot_out 2026-12-09 resurvey; esptool skipped 2026-12-09: S2 smoke-test board)
+  - id: mcu-metro-lcd-16x2          # MAC 60:55:F9:DA:BA:72, ESP32-S2 rev v0.0 (external flash, no PSRAM) - esptool read-mac 2026-12-09 (after the S2 smoke test passed)
     host_id: rpi-hil003
     kind: microcontroller
     model: "Metro ESP32-S2"            # confirmed ch2 (solenoid probe 2026-06-12)
