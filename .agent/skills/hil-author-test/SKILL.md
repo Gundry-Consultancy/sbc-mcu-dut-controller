@@ -114,24 +114,46 @@ no separate `verify` session is needed.
   and esptool can't talk to it. Either flash a `.uf2` (`flasher: uf2-msc`) or map
   a BOOT strap: `bootsel_channel` = the solenoid on the BOOT button (the RP2
   BOOTSEL machinery), which cold-boots the board with BOOT held.
-- **Blank board** (the host sees no USB device at the port): a touch can't work
-  without an app. The stage fails with **"needs manual BOOT+RESET"** (or uses the
-  BOOT strap if mapped). It is never a host-wedge signal. If the host sees the
-  ROM (`303a:0002`), it just flashes.
+- **Do not send a separate `erase` stage to an ESP32-S2.** A standalone erase
+  session blanks the chip and its end drops download mode, so the board reboots
+  blank and leaves USB. Firmware-bench **folds** it for you: on an S2, `erase` +
+  the next `flash` become one `flash` with `erase_all: true, before: no_reset,
+  after: watchdog_reset`, and a `verify` right after it is dropped (the write is
+  hash-verified, and a second session can't reach the ROM after the watchdog
+  reset). The job log says so (`esp32s2: folded erase ...`). An S2 `erase` with
+  no following `flash` is refused at job start. The generic CI stage lists
+  (`hil-checkin-run.sh`, `ws_v2_suite.py`, `examples/mcp/*.json`) therefore work
+  unchanged on an S2 and keep their per-step form on S3 / classic ESP32.
+- **Blank board** (the host sees no USB device at the port): the entry first
+  polls sysfs for ~15 s (a board just power-cycled, or an app mid-reboot, is
+  briefly absent too). Still nothing: a touch can't work without an app. The
+  stage fails with **"needs manual BOOT+RESET"** as a `DutLostError` (only that
+  device is flagged unavailable; never a host wedge), or uses the BOOT strap if
+  mapped (never on a hub-feed channel). If the host sees the ROM (`303a:0002`),
+  it just flashes.
 - **No `default_reset` after an erase** on these chips. A reset reboots a blank
   chip with GPIO0 high: no app, no USB, manual BOOT+RESET needed (what bricked
   the Metro in the smoke retry). Firmware-bench refuses such a pipeline at
-  job start, before any esptool step runs (`before: default_reset`/`usb_reset`
-  on any esptool step after an erase). Use `allow_reset_after_erase: true` on the stage only if you really
-  mean it. The S2 recovery path never uses `default_reset` either.
+  job start, before any esptool step runs: an esptool step after an erase whose
+  `before` is `default_reset` / `usb_reset` **or omitted** (esptool's default is
+  `default_reset`), or a separate erase whose `after` is `hard_reset` /
+  `watchdog_reset` / `soft_reset` **or omitted** (default `hard_reset`). Write
+  `before: no_reset` / `after: no_reset` explicitly. Use
+  `allow_reset_after_erase: true` on the stage only if you really mean it. The
+  S2 recovery path never uses `default_reset` either.
 - **Host-local**: esptool runs on the bench Pi that physically holds the board,
   by `/dev/serial/by-path/...` (same node for app and ROM), or by the tty under
-  the USB location in sysfs before udev makes that link. arduino-ws jobs whose
-  plan defaults to `flash_mode: usbip` flash native-USB S2/S3 host-local
-  instead, because the USB/IP attach breaks while the board re-enumerates (S2
-  bootloader at `0x1000`, S3 at `0x0`). `exec.native_usb_usbip: true` forces
-  the old USB/IP path. esp-usbip-bridge DUTs have no shell, so esptool runs over
-  the attachment there (prefer `bridge_rescue`).
+  the USB location in sysfs before udev makes that link. arduino-ws jobs flash
+  a native-USB **ESP32-S2** host-local instead of `pio upload` over USB/IP (its
+  ROM loses download mode between sessions; bootloader at `0x1000`). An
+  **ESP32-S3** keeps the plan's `flash_mode` (USB/IP `pio upload` works) unless
+  `exec.native_usb_host_local: true` opts in to the host-local four-file layout
+  (bootloader at `0x0`; not bench-verified yet). Both fall back to the plan's
+  mode with `exec.native_usb_usbip: true`, on an esp-usbip-bridge host (no
+  shell), or when the record has no `hub_port_path`. For an esp-usbip-bridge
+  DUT in firmware-bench, the sysfs entry is skipped (the bridge's busid is not
+  in the receiver's sysfs) and esptool's own ladder runs over the attachment
+  (prefer `bridge_rescue`).
 - **esptool spelling** follows the host's esptool. Firmware-bench asks it once
   per job (`esptool version`): v5 gets `no-reset` / `watchdog-reset` /
   `write-flash`, v4 the underscore names. Write stages with the underscore names

@@ -19,6 +19,7 @@ from hil_controller.adapters import esp_native_usb as enu
 from hil_controller.adapters.arduino_ws_exec import ArduinoWsExecAdapter
 from hil_controller.adapters.bench_stages import (
     BenchContext,
+    DutLostError,
     HostUsbWedgedError,
     StageError,
     _recover_download_via_hub,
@@ -192,6 +193,7 @@ def test_reset_after_erase_is_refused_on_native_usb() -> None:
             "esp32s3",
         )
     enu.check_no_reset_after_erase(bad, None)  # non-native: allowed
+    bad[0]["after"] = "no_reset"
     bad[1]["allow_reset_after_erase"] = True
     enu.check_no_reset_after_erase(bad, "esp32s2")  # explicit opt-out
     enu.check_no_reset_after_erase([{"type": "flash", "before": "default_reset"}], "esp32s2")
@@ -454,3 +456,205 @@ async def test_host_local_flash_blank_board_reports_boot_reset() -> None:
     with pytest.raises(RuntimeError, match="needs manual BOOT\\+RESET"):
         await _arduino(controller, pi, METRO)._flash()
     assert pi.esptool() == []
+
+
+# --------------------------------------------------------------------------- #
+# review follow-ups (2026-12-09): S2 erase folding, tighter guard, grace window
+# --------------------------------------------------------------------------- #
+
+#: The CI caller's explicit stages (examples/wippersnapper-arduino/hil-checkin-run.sh).
+CHECKIN_STAGES = [
+    {"type": "enter_bootloader"},
+    {"type": "erase", "before": "no_reset", "after": "no_reset"},
+    {"type": "flash", "offset": "0x0", "before": "no_reset", "after": "no_reset"},
+    {"type": "power_cycle"},
+    {"type": "write_secrets_msc"},
+    {"type": "power_cycle"},
+    {"type": "verify_checkin"},
+]
+
+
+def _caller_stage_lists() -> dict[str, list[dict[str, Any]]]:
+    import importlib.util
+    import json
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "ws_v2_suite", Path("examples/io-staging-ws-v2/ws_v2_suite.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules.setdefault("ws_v2_suite", mod)  # dataclasses need the module registered
+    spec.loader.exec_module(mod)
+    lists = {"checkin": CHECKIN_STAGES, "ws_v2": list(mod._ESP32_FLASH_STAGES)}
+    for name in ("pr1014-i2c.json", "pr1014-i2c-modify.json"):
+        lists[name] = json.loads(Path("examples/mcp", name).read_text())["params"]["stages"]
+    return lists
+
+
+def test_checkin_script_still_sends_the_explicit_erase() -> None:
+    text = Path("examples/wippersnapper-arduino/hil-checkin-run.sh").read_text(encoding="utf-8")
+    assert '{type:"erase",  before:"no_reset", after:"no_reset"}' in text
+
+
+@pytest.mark.parametrize("name", ["checkin", "ws_v2", "pr1014-i2c.json", "pr1014-i2c-modify.json"])
+def test_caller_pipelines_fold_into_one_session_on_s2(name) -> None:
+    stages, notes = enu.fold_s2_erase_into_flash(_caller_stage_lists()[name], "esp32s2")
+    types = [s["type"] for s in stages]
+    assert "erase" not in types and "verify" not in types
+    flash = next(s for s in stages if s["type"] == "flash")
+    assert flash["erase_all"] is True
+    assert (flash["before"], flash["after"]) == ("no_reset", "watchdog_reset")
+    assert notes
+    enu.check_no_reset_after_erase(stages, "esp32s2")  # the guard accepts the result
+
+
+@pytest.mark.parametrize("name", ["checkin", "ws_v2", "pr1014-i2c.json", "pr1014-i2c-modify.json"])
+@pytest.mark.parametrize("family", ["esp32s3", None])
+def test_caller_pipelines_unchanged_and_allowed_elsewhere(name, family) -> None:
+    original = _caller_stage_lists()[name]
+    stages, notes = enu.fold_s2_erase_into_flash(original, family)
+    assert stages == original and notes == []
+    enu.check_no_reset_after_erase(stages, family)  # no existing S3 caller is refused
+
+
+def test_s2_erase_without_a_following_flash_is_refused() -> None:
+    with pytest.raises(ValueError, match="not a flash"):
+        enu.fold_s2_erase_into_flash(
+            [{"type": "erase", "before": "no_reset", "after": "no_reset"}, {"type": "power_cycle"}],
+            "esp32s2",
+        )
+    with pytest.raises(ValueError, match="verify, not a flash"):
+        enu.fold_s2_erase_into_flash(
+            [{"type": "erase"}, {"type": "verify"}, {"type": "flash"}], "esp32s2"
+        )
+
+
+def test_guard_treats_omitted_before_and_after_as_resets() -> None:
+    with pytest.raises(ValueError, match="default_reset \\(omitted\\)"):
+        enu.check_no_reset_after_erase(
+            [{"type": "erase", "after": "no_reset"}, {"type": "flash"}], "esp32s3"
+        )
+    with pytest.raises(ValueError, match="hard_reset \\(omitted\\)"):
+        enu.check_no_reset_after_erase([{"type": "erase", "before": "no_reset"}], "esp32s3")
+    for after in ("hard_reset", "watchdog_reset", "soft_reset", "hard-reset"):
+        with pytest.raises(ValueError, match="reboots the blank chip"):
+            enu.check_no_reset_after_erase([{"type": "erase", "after": after}], "esp32s3")
+    with pytest.raises(ValueError):
+        enu.check_no_reset_after_erase(
+            [{"type": "esptool_rescue", "action": "erase_flash", "after": "no_reset"},
+             {"type": "esptool_rescue", "action": "write_flash"}],
+            "esp32s2",
+        )
+    # the write session itself may end in the reset that boots the new firmware
+    enu.check_no_reset_after_erase(
+        [{"type": "flash", "erase_all": True, "before": "no_reset", "after": "watchdog_reset"}],
+        "esp32s2",
+    )
+
+
+async def test_s2_checkin_pipeline_runs_as_one_esptool_session() -> None:
+    pi = BenchPi(APP, after_touch=ROM_OTG)
+    ctx = _ctx(pi, METRO, esptool_cli="legacy")
+    stages, _ = enu.fold_s2_erase_into_flash(CHECKIN_STAGES[:3], "esp32s2")
+    await run_stages(stages, ctx)
+    esptool = pi.esptool()
+    assert len(esptool) == 1, esptool
+    assert "erase_flash" not in esptool[0] and "--erase-all" in esptool[0]
+    assert ctx.dut_disturbed == "erase"  # a board lost after --erase-all is an erase
+
+
+async def test_absent_on_first_look_waits_before_calling_it_blank() -> None:
+    """Right after a power-cycle (or mid app reboot) nothing is enumerated for a
+    moment: the entry polls instead of reporting a blank board."""
+    pi = BenchPi(None)
+    looks = {"n": 0}
+    real = pi._exec
+
+    async def exec_(argv: list[str], **kw: Any) -> MagicMock:
+        if "idVendor" in " ".join(argv):
+            looks["n"] += 1
+            if looks["n"] == 6:
+                pi.state = ROM_OTG
+        return await real(argv, **kw)
+
+    pi.exec = AsyncMock(side_effect=exec_)
+    mode, _ = await enu.enter_rom_download(
+        pi, port=BY_PATH, busid=BUSID, touch=await _touch_into(pi)
+    )
+    assert mode.kind == enu.ROM and looks["n"] >= 6
+
+
+async def test_blank_after_the_grace_window_is_dut_lost() -> None:
+    pi = BenchPi(None)
+    ctx = _ctx(pi, METRO)
+    with pytest.raises(DutLostError, match="needs manual BOOT\\+RESET") as info:
+        await run_stages([{"type": "enter_bootloader", "entry": "native_usb"}], ctx)
+    assert not isinstance(info.value, HostUsbWedgedError)
+    polls = [c for c in pi.calls if "idVendor" in " ".join(c)]
+    assert len(polls) > 20  # ~15 s of 0.5 s polls before giving up
+
+
+@pytest.mark.parametrize(
+    ("device", "family"),
+    [
+        ({"id": "usbip-bridge-esp32-s31"}, None),
+        ({"model": "anything"}, None),
+        ({"build_target": "esp32s31"}, None),
+        ({"model": "ESP32-S3 DevKitC"}, "esp32s3"),
+        ({"build_target": "esp32s3_n16r8"}, "esp32s3"),
+    ],
+)
+def test_family_does_not_match_s31(device, family) -> None:
+    assert enu.native_usb_family(device) == family
+    assert enu.native_usb_family({}, "esp32s31") is None
+
+
+def test_boot_strap_never_cycles_a_hub_feed() -> None:
+    from hil_controller.adapters.bench_stages import _boot_strap
+
+    pi = BenchPi(None)
+    dev = {**METRO, "bootsel_channel": 10}
+    ctx = _ctx(pi, dev, hub_feed_channels=frozenset({0}))
+    assert _boot_strap({}, ctx) is not None  # ch2 is the Metro's own channel
+    assert _boot_strap({"solenoid_channel": 0}, ctx) is None  # stage override onto a feed
+    ctx_feed = _ctx(pi, {**dev, "solenoid_channel": 0}, hub_feed_channels=frozenset({0}))
+    assert _boot_strap({}, ctx_feed) is None
+
+
+async def test_boot_strap_adapter_carries_the_feeds() -> None:
+    from hil_controller.adapters.bench_stages import _boot_strap
+
+    pi = BenchPi(None)
+    ctx = _ctx(pi, {**METRO, "bootsel_channel": 10}, hub_feed_channels=frozenset({0}))
+    strap = _boot_strap({}, ctx)
+    assert strap is not None
+    await strap()
+    cli = [c for c in pi.calls if "solenoid_hub_cli" in " ".join(c)]
+    assert cli and not any(c[-1] == "0" or "0" == c[3:4][0] for c in cli if len(c) > 3)
+
+
+async def test_bridge_dut_skips_the_native_sysfs_entry() -> None:
+    pi = BenchPi(ROM_OTG)
+    ctx = _ctx(pi, METRO, usb_on_dut_host=False)
+    await run_stages([{"type": "enter_bootloader"}], ctx)
+    assert not any("idVendor" in " ".join(c) for c in pi.calls)  # no local sysfs read
+    assert pi.esptool()  # the esptool ladder ran instead
+
+
+def test_arduino_exec_s3_stays_on_pio_unless_opted_in() -> None:
+    c, d = AsyncMock(), AsyncMock()
+    s3 = {"id": "revtft", "model": "Feather ESP32-S3 Reverse TFT", "hub_port_path": "1-1.1.1.2"}
+    assert _arduino(c, d, s3).effective_flash_mode() == "usbip"
+    assert _arduino(c, d, s3, native_usb_host_local=True).effective_flash_mode() == "host-local"
+
+
+def test_arduino_exec_s2_falls_back_without_busid_or_shell() -> None:
+    from hil_controller.hosts.esp_bridge import EspUsbipBridgeClient
+
+    c, d = AsyncMock(), AsyncMock()
+    no_busid = {k: v for k, v in METRO.items() if k != "hub_port_path"}
+    assert _arduino(c, d, no_busid).effective_flash_mode() == "usbip"
+    bridge = MagicMock()
+    bridge.bridge = MagicMock(spec=EspUsbipBridgeClient)
+    assert _arduino(c, bridge, METRO).effective_flash_mode() == "usbip"

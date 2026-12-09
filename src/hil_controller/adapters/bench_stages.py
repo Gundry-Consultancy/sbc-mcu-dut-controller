@@ -622,17 +622,27 @@ def _boot_strap(stage: dict[str, Any], ctx: BenchContext) -> Callable[[], Awaita
     """A cold boot with BOOT (GPIO0) held, when the topology maps one.
 
     Reuses the RP2 BOOTSEL machinery (#40): ``bootsel_channel`` is the solenoid
-    pressing the board's BOOT button, ``solenoid_channel`` its power. None when
-    either is missing, so the caller reports "needs manual BOOT+RESET".
+    pressing the board's BOOT button, ``solenoid_channel`` its power. A stage can
+    override either; the power channel still goes through the hub-feed check
+    (a channel in ``ctx.hub_feed_channels`` powers a whole hub and is never
+    cycled), and the adapter refuses a feed as well. None when either is
+    missing or the power channel is a hub feed, so the caller reports "needs
+    manual BOOT+RESET".
     """
     boot_ch = stage.get("bootsel_channel", ctx.device.get("bootsel_channel"))
     power_ch = stage.get("solenoid_channel", ctx.device.get("solenoid_channel"))
     if boot_ch is None or power_ch is None:
         return None
+    if int(power_ch) in ctx.hub_feed_channels:
+        ctx.log_line(
+            f"BOOT strap unavailable: solenoid ch {power_ch} feeds a whole hub on this host "
+            "and is never cycled"
+        )
+        return None
     inverted = bool(stage.get("bootsel_inverted", ctx.device.get("bootsel_inverted") or False))
 
     async def _strap() -> None:
-        hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+        hub = _solenoid(ctx)
         try:
             await hub.bootsel_entry(
                 power_channel=int(power_ch),
@@ -666,6 +676,14 @@ async def _enter_bootloader_native_usb(stage: dict[str, Any], ctx: BenchContext)
         enter_rom_download,
     )
 
+    if not ctx.usb_on_dut_host:
+        # An esp-usbip-bridge DUT: hub_port_path is the bridge's port, and this
+        # host's sysfs says nothing about it. Use the esptool ladder instead.
+        ctx.log_line(
+            "native-USB entry skipped: the DUT's USB is on another box (USB/IP); its "
+            "sysfs mode cannot be read here, using the esptool probe ladder"
+        )
+        return False
     busid = ctx.device.get("hub_port_path")
     flasher = ctx.make_flasher("esptool")
 
@@ -690,9 +708,11 @@ async def _enter_bootloader_native_usb(stage: dict[str, Any], ctx: BenchContext)
             # (and hub recovery) can still reach: fall back rather than fail.
             ctx.log_line(f"native-USB entry: {exc}; falling back to the esptool ladder")
             return False
-        raise StageError(
-            f"enter_bootloader ({ctx.native_usb_family or 'native USB'}): {exc}"
-        ) from exc
+        # A blank board is a DUT problem, not a host one: DutLostError flags only
+        # this device (no host reboot). The entry already waited ~15 s for it to
+        # enumerate, so a board that is merely mid-reboot is not caught here.
+        err = DutLostError if exc.blank else StageError
+        raise err(f"enter_bootloader ({ctx.native_usb_family or 'native USB'}): {exc}") from exc
     if port and port != ctx.flash_serial_port:
         ctx.log_line(f"native-USB entry: esptool port {ctx.flash_serial_port!r} -> {port!r}")
         ctx.flash_serial_port = port

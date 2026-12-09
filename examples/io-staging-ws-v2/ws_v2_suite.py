@@ -33,6 +33,9 @@ UI_SCAN_BUDGET_S = 5.0
 V1_REGISTERED_MARKER = "Registration and configuration complete"
 HARDWARE_STAGES = {"enter_bootloader", "erase", "flash", "verify", "power_cycle"}
 
+#: Per-step ESP32 order. Safe on a native-USB ESP32-S2 as well: firmware-bench
+#: folds erase + flash (+ the verify) into one ``write_flash --erase-all`` session
+#: there (``esp_native_usb.fold_s2_erase_into_flash``).
 _ESP32_FLASH_STAGES: list[dict[str, Any]] = [
     {"type": "enter_bootloader"},
     {"type": "erase", "before": "no_reset", "after": "no_reset"},

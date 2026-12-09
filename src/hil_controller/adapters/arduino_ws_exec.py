@@ -24,14 +24,21 @@ distinct step (it is no longer fused into the build chain):
 * ``ship-artifacts`` — copy the built ``.pio/build/<env>/`` set to the DUT host
   and run esptool there.
 
-**Native-USB ESP32-S2 / ESP32-S3 boards always flash host-local**, whatever the
-plan's default ``flash_mode``: the USB/IP bind/attach breaks while the board
-re-enumerates between app, ROM download and the new firmware. The build set is
-copied to the DUT host, a 1200-baud touch puts the running app into the ROM
-(USB mode read from sysfs, see :mod:`hil_controller.adapters.esp_native_usb`),
-and ONE esptool session writes every segment with ``--before no_reset --after
-watchdog_reset``. ``exec.native_usb_usbip: true`` keeps the USB/IP path (the
-fallback, e.g. when the DUT host has no shell).
+**Native-USB ESP32-S2 boards flash host-local**, whatever the plan's default
+``flash_mode``: their USB-OTG ROM loses download mode whenever a session ends,
+so the USB/IP bind/attach (``pio upload``) cannot work. The build set is copied
+to the DUT host, a 1200-baud touch puts the running app into the ROM (USB mode
+read from sysfs, see :mod:`hil_controller.adapters.esp_native_usb`), and ONE
+esptool session writes every segment with ``--before no_reset --after
+watchdog_reset``.
+
+**ESP32-S3 boards keep the plan's mode** (``pio upload`` over USB/IP works for
+them) unless ``exec.native_usb_host_local: true`` opts in: the fixed four-file
+host-local layout is not bench-verified on an S3 yet.
+
+Fallback to the plan's mode (USB/IP by default): ``exec.native_usb_usbip:
+true``, a DUT host with no shell (an esp-usbip-bridge), or a device record with
+no ``hub_port_path`` (no USB location to read the mode from or to touch).
 """
 
 from __future__ import annotations
@@ -189,12 +196,33 @@ class ArduinoWsExecAdapter:
     # ------------------------------------------------------------------ #
 
     def effective_flash_mode(self) -> str:
-        """``host-local`` for a native-USB ESP32-S2/S3 (unless the plan sets
-        ``native_usb_usbip: true``), else the plan's ``flash_mode``."""
+        """``host-local`` for a native-USB ESP32-S2 (an ESP32-S3 only with
+        ``native_usb_host_local: true``), else the plan's ``flash_mode``.
+
+        Falls back to the plan's mode when ``native_usb_usbip: true``, when the
+        DUT host has no shell (esp-usbip-bridge), or when the record has no
+        ``hub_port_path``; the reason is logged.
+        """
+        from hil_controller.hosts.esp_bridge import bridge_client_of
+
         family = native_usb_family(self.device, self.exec_plan.get("esptool_chip"))
-        if family and not self.exec_plan.get("native_usb_usbip"):
-            return "host-local"
-        return str(self._flash_mode)
+        planned = str(self._flash_mode)
+        if not family or self.exec_plan.get("native_usb_usbip"):
+            return planned
+        if family == "esp32s3" and not self.exec_plan.get("native_usb_host_local"):
+            return planned
+        why = ""
+        if bridge_client_of(self.dut_transport) is not None:
+            why = "the DUT host is an esp-usbip-bridge (no shell to run esptool on)"
+        elif not self.device.get("hub_port_path"):
+            why = "the device record has no hub_port_path (no USB location to touch/read)"
+        if why:
+            log.warning(
+                "native-USB %s host-local flash not possible: %s; using flash_mode %s",
+                family, why, planned,
+            )
+            return planned
+        return "host-local"
 
     async def _flash(self) -> None:
         mode = self.effective_flash_mode()

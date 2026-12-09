@@ -75,10 +75,14 @@ def native_usb_family(device: dict[str, Any] | None, chip: str | None = None) ->
     texts += [str(device.get(k) or "") for k in ("build_target", "model", "id")]
     for text in texts:
         norm = re.sub(r"[\s_\-]", "", text.lower())
-        for family in NATIVE_USB_FAMILIES:
-            if family in norm:
-                return family
+        # "esp32s3" but not "esp32s31" (the S31 bridge) or any longer chip name.
+        m = _FAMILY_RE.search(norm)
+        if m:
+            return m.group(1)
     return None
+
+
+_FAMILY_RE = re.compile(r"(esp32s[23])(?!\d)")
 
 
 @dataclass
@@ -206,6 +210,7 @@ async def enter_rom_download(
     attempts: int = 4,
     touch_settle_s: float = 8.0,
     poll_s: float = 0.5,
+    absent_grace_s: float = 15.0,
     on_line: Callable[[str], None] | None = None,
 ) -> tuple[UsbMode, str]:
     """Get a native-USB ESP32-S2/S3 into ROM download mode without an esptool session.
@@ -224,7 +229,10 @@ async def enter_rom_download(
       strap (``strap``) the board is cold-booted with BOOT held; otherwise
       :class:`NativeUsbEntryError` says to flash a ``.uf2`` (``flasher:
       uf2-msc``) or map a strap.
-    - Nothing at the busid (blank / unpowered): ``strap`` if mapped, else
+    - Nothing at the busid: sysfs is polled for up to ``absent_grace_s``
+      (default 15 s) first, because a board right after a power-cycle, or an
+      app in the middle of its own reboot, is briefly absent too. Still nothing
+      (blank / unpowered): ``strap`` if mapped, else
       :class:`NativeUsbEntryError` with ``blank=True`` ("needs manual
       BOOT+RESET"). Never a host-wedge signal.
     """
@@ -268,8 +276,20 @@ async def enter_rom_download(
             mode=landed,
         )
 
+    async def grace(mode: UsbMode, why: str) -> UsbMode:
+        if mode.kind != ABSENT or absent_grace_s <= 0:
+            return mode
+        log(f"native-USB entry: nothing at {busid} ({why}); waiting up to "
+            f"{absent_grace_s:g}s for it to enumerate before calling it blank")
+        mode = await _await_mode(
+            transport, busid, _PRESENT_KINDS, timeout_s=absent_grace_s, poll_s=poll_s
+        )
+        log(f"native-USB entry: after the wait: {mode.label()}")
+        return mode
+
     mode = await usb_mode(transport, busid)
     log(f"native-USB entry: host sees {mode.label()} at {busid or '(no hub_port_path)'}")
+    mode = await grace(mode, "first look")
     if mode.kind in (ROM, USB_JTAG, UNKNOWN):
         return (await ready(mode)) if mode.kind != UNKNOWN else (mode, port)
     if mode.kind == ABSENT:
@@ -289,6 +309,9 @@ async def enter_rom_download(
             return await ready(mode)
         if mode.kind == UF2:
             return await via_strap("the touch landed in TinyUF2", mode)
+    mode = await grace(mode, "after the touches")
+    if mode.kind in (ROM, USB_JTAG):
+        return await ready(mode)
     if mode.kind == ABSENT:
         return await via_strap("board left USB after the touch and did not come back", mode)
     raise NativeUsbEntryError(
@@ -301,13 +324,24 @@ async def enter_rom_download(
 async def _await_mode(
     transport: Any, busid: str | None, want: set[str], *, timeout_s: float, poll_s: float
 ) -> UsbMode:
-    """Poll sysfs until the device at *busid* is one of *want* (or the window ends)."""
+    """Poll sysfs until the device at *busid* is one of *want* (or the window ends).
+
+    The window is counted in polls (``timeout_s / poll_s``) as well as wall time,
+    whichever ends later, so a slow SSH round trip never shortens it.
+    """
     deadline = time.monotonic() + max(0.0, timeout_s)
+    polls = int(max(0.0, timeout_s) / poll_s) if poll_s > 0 else 0
     mode = await usb_mode(transport, busid)
-    while mode.kind not in want and time.monotonic() < deadline:
+    n = 0
+    while mode.kind not in want and (n < polls or time.monotonic() < deadline):
         await asyncio.sleep(poll_s)
         mode = await usb_mode(transport, busid)
+        n += 1
     return mode
+
+
+#: Everything but ABSENT: "something enumerated at the busid".
+_PRESENT_KINDS = {ROM, USB_JTAG, UF2, APP, UNKNOWN}
 
 
 #: Default firmware-bench cycle for a native-USB **ESP32-S2** (USB-OTG ROM):
@@ -344,35 +378,151 @@ def native_usb_flash_stages(family: str) -> list[dict[str, Any]]:
     return [dict(s) for s in chosen]
 
 
-_RESETTING_BEFORE = ("default_reset", "usb_reset")
+#: ``--before`` values that reset the chip. ``None`` (omitted) is esptool's
+#: default, ``default_reset``, so it resets too.
+_RESETTING_BEFORE = (None, "default_reset", "usb_reset")
+#: ``--after`` values that reset the chip. ``None`` is esptool's default,
+#: ``hard_reset``.
+_RESETTING_AFTER = (None, "hard_reset", "watchdog_reset", "soft_reset")
 _ESPTOOL_STAGES = ("erase", "flash", "verify", "esptool_rescue")
+
+
+def _reset_mode(value: Any) -> str | None:
+    return None if value is None else str(value).strip().lower().replace("-", "_")
+
+
+def _is_esptool(stage: dict[str, Any]) -> bool:
+    return stage.get("type") in _ESPTOOL_STAGES and str(stage.get("flasher") or "esptool") == (
+        "esptool"
+    )
+
+
+def _is_erase(stage: dict[str, Any]) -> bool:
+    """A separate erase session (NOT a write with ``erase_all``)."""
+    return stage.get("type") == "erase" or (
+        stage.get("type") == "esptool_rescue" and stage.get("action") == "erase_flash"
+    )
+
+
+def fold_s2_erase_into_flash(
+    stages: list[dict[str, Any]], family: str | None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Rewrite an ESP32-S2 pipeline so the chip is never left blank between sessions.
+
+    On a native-USB ESP32-S2 every esptool session that ends exits the stub and
+    drops ROM download mode, so a standalone ``erase`` session followed by a
+    ``flash`` session erases the chip and then cannot reach it: the board
+    reboots blank and leaves USB (manual BOOT+RESET each time). CI callers send
+    exactly that (``enter_bootloader`` / ``erase`` / ``flash`` [/ ``verify``]).
+
+    For ``family == "esp32s2"``:
+
+    * an esptool ``erase`` stage immediately followed (among esptool stages) by
+      an esptool ``flash`` is folded into that flash: ``erase_all: true``,
+      ``before: no_reset``, ``after: watchdog_reset`` (one ``write_flash
+      --erase-all`` session, hash-verified by esptool);
+    * a ``verify`` right after such a flash is dropped: the write is already
+      hash-verified, and a second session cannot reach the ROM after the
+      watchdog reset;
+    * an ``erase`` with no following esptool ``flash`` raises ValueError: it
+      would leave the board blank and off USB.
+
+    Other families, and stages that set ``allow_reset_after_erase: true``, are
+    returned unchanged. Returns ``(stages, notes)``; the input is not mutated.
+    """
+    if family != "esp32s2":
+        return [dict(s) for s in stages], []
+    out: list[dict[str, Any]] = []
+    notes: list[str] = []
+    i = 0
+    src = [dict(s) for s in stages]
+    while i < len(src):
+        st = src[i]
+        if st.get("type") == "erase" and _is_esptool(st) and not st.get("allow_reset_after_erase"):
+            j = next((k for k in range(i + 1, len(src)) if _is_esptool(src[k])), None)
+            if j is None or src[j].get("type") != "flash":
+                nxt = src[j].get("type") if j is not None else "nothing"
+                raise ValueError(
+                    f"stage {i} (erase): a separate erase session on a native-USB ESP32-S2 "
+                    f"is followed by {nxt}, not a flash. The erase would leave the chip blank "
+                    "and the session's end drops download mode, so it leaves USB (needs "
+                    "manual BOOT+RESET). Drop the erase stage: the S2 flash erases in the same "
+                    "session (erase_all)"
+                )
+            flash = {
+                **src[j],
+                "erase_all": True,
+                "before": "no_reset",
+                "after": "watchdog_reset",
+            }
+            out.extend(src[i + 1 : j])  # any non-esptool stages in between keep their place
+            out.append(flash)
+            notes.append(
+                f"esp32s2: folded erase (stage {i}) into flash (stage {j}): one write_flash "
+                "--erase-all session, --before no_reset --after watchdog_reset"
+            )
+            k = next((k for k in range(j + 1, len(src)) if _is_esptool(src[k])), None)
+            if k is not None and src[k].get("type") == "verify":
+                out.extend(src[j + 1 : k])
+                notes.append(
+                    f"esp32s2: dropped verify (stage {k}): write_flash already hash-verifies, "
+                    "and a second session cannot reach the ROM after the watchdog reset"
+                )
+                i = k + 1
+            else:
+                i = j + 1
+            continue
+        out.append(st)
+        i += 1
+    return out, notes
 
 
 def check_no_reset_after_erase(stages: list[dict[str, Any]], family: str | None) -> None:
     """Refuse a pipeline that resets a native-USB chip after erasing it.
 
-    On a native-USB ESP32-S2/S3, ``--before default_reset`` / ``usb_reset``
-    after an erase reboots a blank chip with GPIO0 high: no app, so no USB, and
-    the board needs a manual BOOT+RESET (smoke 2026-12-09). Raises ValueError
-    naming the stage; ``allow_reset_after_erase: true`` on that stage opts out.
+    On a native-USB ESP32-S2/S3, a reset after an erase reboots a blank chip
+    with GPIO0 high: no app, so no USB, and the board needs a manual BOOT+RESET
+    (smoke 2026-12-09). Refused, naming the stage:
+
+    * an esptool step after an erase whose ``before`` resets: ``default_reset``,
+      ``usb_reset``, or omitted (esptool's default is ``default_reset``);
+    * a separate erase step (``erase``, ``esptool_rescue`` ``erase_flash``)
+      whose ``after`` resets: ``hard_reset``, ``watchdog_reset``,
+      ``soft_reset``, or omitted (esptool's default is ``hard_reset``). The
+      write session itself (``flash`` with ``erase_all``) may end in a reset:
+      that one boots the new firmware.
+
+    Raises ValueError; ``allow_reset_after_erase: true`` on the stage opts out.
+    On an ESP32-S2, run :func:`fold_s2_erase_into_flash` first.
     """
     if family not in NATIVE_USB_FAMILIES:
         return
     erased = False
     for i, st in enumerate(stages):
-        stype = st.get("type")
-        flasher = str(st.get("flasher") or "esptool")
-        if stype not in _ESPTOOL_STAGES or flasher != "esptool":
+        if not _is_esptool(st):
             continue
-        before = st.get("before")
-        if erased and before in _RESETTING_BEFORE and not st.get("allow_reset_after_erase"):
+        stype = st.get("type")
+        if st.get("allow_reset_after_erase"):
+            if _is_erase(st) or st.get("erase_all"):
+                erased = True
+            continue
+        before = _reset_mode(st.get("before"))
+        if erased and before in _RESETTING_BEFORE:
             raise ValueError(
-                f"stage {i} ({stype}): --before {before} after an erase on a native-USB "
-                f"{family} would reset a blank chip off USB (needs manual BOOT+RESET). Use "
-                "before: no_reset (end the flash with after: watchdog_reset), or set "
-                "allow_reset_after_erase: true on the stage"
+                f"stage {i} ({stype}): --before {before or 'default_reset (omitted)'} after an "
+                f"erase on a native-USB {family} would reset a blank chip off USB (needs manual "
+                "BOOT+RESET). Use before: no_reset (end the flash with after: watchdog_reset), "
+                "or set allow_reset_after_erase: true on the stage"
             )
-        if stype == "erase" or st.get("erase_all") or (
-            stype == "esptool_rescue" and st.get("action") == "erase_flash"
-        ):
+        if _is_erase(st):
+            after = _reset_mode(st.get("after"))
+            if after in _RESETTING_AFTER:
+                raise ValueError(
+                    f"stage {i} ({stype}): --after {after or 'hard_reset (omitted)'} on an "
+                    f"erase on a native-USB {family} reboots the blank chip off USB (needs "
+                    "manual BOOT+RESET). Use after: no_reset and keep the write in download "
+                    "mode, or set allow_reset_after_erase: true on the stage"
+                )
+            erased = True
+        elif st.get("erase_all"):
             erased = True

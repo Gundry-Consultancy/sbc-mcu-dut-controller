@@ -16,6 +16,10 @@ source "${BASH_SOURCE[0]%/*}/hil-lib.sh"
 mkdir -p hil-out   # append our section to the shared summary (workflow owns the marker/header)
 fail=0; ran=0
 
+# The stages below are the generic per-step ESP32 order. On a native-USB
+# ESP32-S2 the controller folds erase + flash into ONE write_flash --erase-all
+# session (--before no_reset --after watchdog_reset), because a separate erase
+# session would leave the S2 blank and off USB. No per-board change is needed.
 jobreq() {  # target, device_id, fw_path -> stdout job json
   jq -n --arg dev "$2" --arg path "$3" \
     --arg u "${HIL_IO_USERNAME:-hil}" --arg k "${HIL_IO_KEY:-hil}" \

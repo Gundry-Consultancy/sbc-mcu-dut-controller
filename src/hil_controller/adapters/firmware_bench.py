@@ -43,7 +43,11 @@ from hil_controller.adapters.bench_stages import (
     validate_stages,
     walk_stages,
 )
-from hil_controller.adapters.esp_native_usb import check_no_reset_after_erase, native_usb_family
+from hil_controller.adapters.esp_native_usb import (
+    check_no_reset_after_erase,
+    fold_s2_erase_into_flash,
+    native_usb_family,
+)
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
 from hil_controller.adapters.protomq_launcher import ProtomqLauncher
@@ -330,6 +334,12 @@ class FirmwareBenchAdapter:
         validate_stages(stages)
         family = native_usb_family(self.device, self.params.get("esptool_chip"))
         try:
+            # ESP32-S2 first: a separate erase session would blank the chip and
+            # lose download mode, so erase + flash (+ verify) become ONE
+            # write_flash --erase-all session. Then refuse any reset after an erase.
+            stages, fold_notes = fold_s2_erase_into_flash(stages, family)
+            for note in fold_notes:
+                self._sink("bench", note)
             check_no_reset_after_erase(list(walk_stages(stages)), family)
         except ValueError as exc:
             raise StageError(str(exc)) from exc
