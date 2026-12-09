@@ -71,6 +71,17 @@ class Settings(BaseSettings):
     # disruptive; when off the controller flags the host reboot_required and logs
     # that a manual reboot is needed. Override via HIL_AUTO_HOST_REBOOT.
     auto_host_reboot: bool = False
+    # Let the availability reconciler SWITCH POWER while it validates a flagged
+    # device: solenoid channel on -> check -> off (validate_presence_active) and
+    # bridge hub port on -> check -> back to its prior state
+    # (validate_bridge_presence; a port whose state can't be read is only
+    # observed, never switched). ON by default, so idle-off on-demand DUTs can
+    # still self-heal. Opt out with HIL_AVAIL_ACTIVE_PROBE=false: the reconciler
+    # then only observes (passive by-path / bridge presence check) and records
+    # why the device looks absent; it never touches solenoids or bridge ports,
+    # so a device on on-demand power stays flagged until a job or an operator
+    # powers it.
+    avail_active_probe: bool = True
     # Expected DUT-host downtime advertised to CI callers when a wedge/auto-reboot
     # is triggered: the flagged devices get retry_after = now + this many seconds
     # (and the reason notes "back ~Ns"), so a `wait_for_target_available` CI helper

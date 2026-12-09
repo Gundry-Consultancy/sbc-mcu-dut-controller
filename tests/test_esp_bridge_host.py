@@ -659,7 +659,36 @@ async def test_validate_bridge_presence_absent_device(no_sleep):
         poll_s=0,
     )
     assert ok is False
-    assert fake.posts()[-1][0] == "/api/ports/1-1.1/off"  # always switched back off
+    # The port was on before the probe: it is observed, never switched, and left on.
+    assert fake.posts() == []
+    assert fake.power["1-1.1"] is True
+
+
+async def test_validate_bridge_presence_absent_device_port_off(no_sleep):
+    fake = FakeBridge()
+    fake.devices.pop("1-1.1")
+    fake._set_power("1-1.1", False)
+    fake.calls.clear()
+    ok = await host_recovery.validate_bridge_presence(
+        fake.client(),
+        {"hub_port_path": "1-1.1", "power_control": "bridge-port"},
+        settle_s=0,
+        poll_s=0,
+    )
+    assert ok is False
+    assert fake.posts()[-1][0] == "/api/ports/1-1.1/off"  # switched back to its prior off state
+    assert fake.power["1-1.1"] is False
+
+
+async def test_validate_bridge_presence_passive_when_not_active():
+    fake = FakeBridge()
+    fake._set_power("1-1.1", False)
+    fake.calls.clear()
+    ok = await host_recovery.validate_bridge_presence(
+        fake.client(), {"hub_port_path": "1-1.1", "power_control": "bridge-port"}, active=False
+    )
+    assert ok is False
+    assert fake.posts() == []
 
 
 # --------------------------------------------------------------------------- #

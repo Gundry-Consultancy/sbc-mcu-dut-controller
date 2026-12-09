@@ -138,17 +138,46 @@ async def validate_presence_active(
             log.warning("validate_presence_active: turn_off ch %s failed", channel)
 
 
+async def _bridge_port_powered(bridge: Any, busid: str) -> bool | None:
+    """Current hub power of bridge port ``busid``: True on, False off, None unknown."""
+    from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, find_hub_port
+
+    try:
+        found = find_hub_port(await bridge.hubs(), busid)
+    except EspBridgeError as exc:
+        log.debug("bridge port state for %s unavailable: %s", busid, exc)
+        return None
+    if found is None:
+        return None
+    power = found[1].get("power")
+    return True if power == "on" else False if power == "off" else None
+
+
 async def validate_bridge_presence(
-    bridge: Any, device: dict, *, settle_s: float = 25.0, poll_s: float = 1.0
+    bridge: Any,
+    device: dict,
+    *,
+    settle_s: float = 25.0,
+    poll_s: float = 1.0,
+    active: bool = True,
 ) -> bool:
     """Presence check for a DUT on an esp-usbip-bridge (HTTP, no shell).
 
     The bridge answers ``GET /api/usb/devices/{busid}`` with 200/404, replacing
-    ``test -e /sys/bus/usb/devices/<busid>``; there is no dmesg to scan. With
-    ``power_control: bridge-port`` the on-demand model applies (idle DUTs are
-    off), so the check is **active** like :func:`validate_presence_active`:
-    switch the port on, poll for the device up to ``settle_s``, switch it off
-    again in a ``finally``. Without bridge power it is a single passive probe.
+    ``test -e /sys/bus/usb/devices/<busid>``; there is no dmesg to scan.
+
+    Without ``power_control: bridge-port``, or with ``active=False``, it is a
+    single passive probe and the port is never switched. With bridge power and
+    ``active=True`` (the on-demand model: idle DUTs are off) the check reads the
+    port's current power first:
+
+    - on -> just poll for the device, leave it on;
+    - off -> switch it on, poll up to ``settle_s``, switch it off again in a
+      ``finally`` (restoring the observed off state);
+    - unknown (``hubs()`` failed, port not listed, odd value) -> single passive
+      probe, no power calls. A port is only ever restored to a state that was
+      actually observed, so one whose prior state is unknown is never switched
+      (it might have been on, and switching it off would cut a running DUT).
     """
     from hil_controller.adapters.esp_usbip_bridge import (
         BridgePortPower,
@@ -161,7 +190,18 @@ async def validate_bridge_presence(
         return False
     force = bridge_power_force(device)
     power = BridgePortPower(bridge, str(busid), force=bool(force), poll_s=poll_s)
-    if force is None:
+    if force is None or not active:
+        return await power.present()
+    prior = await _bridge_port_powered(bridge, str(busid))
+    if prior is True:
+        # Someone (a job, an operator) has it on: observe, leave it on.
+        return await power.await_presence(True, timeout_s=settle_s)
+    if prior is None:
+        # Can't restore what we never observed: observe only, switch nothing.
+        log.warning(
+            "validate_bridge_presence: %s port state unknown; passive check, power not switched",
+            power.label,
+        )
         return await power.present()
     try:
         await power.on()
@@ -175,6 +215,85 @@ async def validate_bridge_presence(
             await power.off()
         except EspBridgeError as exc:  # best effort; leave-on is the only failure mode
             log.warning("validate_bridge_presence: %s power off failed: %s", power.label, exc)
+
+
+PASSIVE_NOTE = "passive probe; power not switched"
+
+
+async def probe_device_presence(
+    device: dict,
+    transport_for: Callable[[str], Any] | None,
+    *,
+    active_power: bool = True,
+) -> tuple[bool, str | None]:
+    """The availability reconciler's presence probe: ``(present, reason)``.
+
+    Healthy = the device's by-path node enumerates AND dmesg shows no recent USB
+    error storm (bridge DUTs: the bridge reports the busid). Each "absent" answer
+    carries a reason, which the reconciler stores as ``unavailable_reason``.
+
+    ``active_power`` (``HIL_AVAIL_ACTIVE_PROBE``, default **on**) decides whether
+    the probe may switch power. On: a solenoid device is validated with
+    :func:`validate_presence_active` (channel on -> check -> off) and a
+    bridge-port device with :func:`validate_bridge_presence` (an observed prior
+    port state is restored; an unknown one is never switched). Off (opt-out):
+    solenoid channels and bridge ports are never touched, so a DUT that is
+    idle-off under on-demand power reads as absent and the reason says the
+    probe was passive.
+    """
+    from hil_controller.hosts.esp_bridge import bridge_client_of
+
+    if transport_for is None:
+        return False, None
+    host_id = device.get("hub_host_id") or device.get("host_id")
+    node = presence_node(device)
+    channel = device.get("solenoid_channel")
+    if not host_id:
+        return False, "presence probe: device has no host"
+    try:
+        transport = transport_for(host_id)
+    except KeyError:
+        return False, f"presence probe: host {host_id} is not in the registry"
+    bridge = bridge_client_of(transport)
+    if bridge is not None:
+        # esp-usbip-bridge: HTTP presence by busid, no by-path node or dmesg.
+        busid = device.get("hub_port_path")
+        if not busid:
+            return False, f"presence probe: no hub_port_path on bridge {host_id}"
+        if await validate_bridge_presence(bridge, device, active=active_power):
+            return True, None
+        reason = f"not detected on bridge {host_id} port {busid}"
+        if not active_power and device.get("power_control"):
+            reason += f" ({PASSIVE_NOTE})"
+        return False, reason
+    if node is None:
+        # An SBC has no USB node — the host being reachable IS the presence
+        # signal. Anything else nodeless can't be probed.
+        if device.get("kind") == "sbc":
+            try:
+                if await transport.healthcheck():
+                    return True, None
+            except Exception:  # noqa: BLE001 — unreachable host
+                pass
+            return False, f"host {host_id} unreachable"
+        return False, "presence probe: no serial_port or hub_port_path to check"
+    if channel is not None and active_power:
+        if await validate_presence_active(transport, channel=int(channel), node=node):
+            return True, None
+        return False, (
+            f"{node} not present on {host_id} after powering solenoid channel {channel}"
+        )
+    if not await _node_present(transport, node):
+        if channel is not None:
+            return False, (
+                f"{node} not present on {host_id} "
+                f"({PASSIVE_NOTE}; solenoid channel {channel} left as found)"
+            )
+        return False, f"{node} not present on {host_id}"
+    errors = await dmesg_usb_error_count(transport)
+    if errors:
+        return False, f"{errors} recent USB errors in {host_id} dmesg"
+    return True, None
 
 
 async def dmesg_usb_error_count(transport: Any, *, tail: int = 60) -> int:
