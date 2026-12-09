@@ -387,17 +387,26 @@ devices:
     hub_port_path: 1-1.2
     solenoid_channel: 4
     build_target: qtpy_esp32s3
+    usb:
+      vid: 239a
+      pid: '8119'
     peripheral_ids: [periph-eink-29-rbw]
 
   - id: mcu-feather-oled-fw-128x32
     host_id: rpi-hil003
     kind: microcontroller
-    model: "Feather ESP32-S3"          # per feather-s3-ssd1306-128x32-demo
+    model: "Feather ESP32-C6"          # 128x32 OLED FeatherWing sits on a Feather ESP32-C6 (camera + esptool, resurvey 2026-12-09)
     pool: public
     capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c]
     status: available
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/2900"
+    usb:
+      vid: 303a
+      pid: '1001'
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.7:1.0
+    hub_port_path: 1-1.1.1.7
+    usb_serial: 40:4C:CA:5A:75:04
     peripheral_ids: [periph-oled-fw-128x32]
 
   - id: mcu-feather-alpha-fw-quad
@@ -437,12 +446,17 @@ devices:
   - id: mcu-feather-tft-13-240
     host_id: rpi-hil003
     kind: microcontroller
-    model: "Feather ESP32-S3"          # guess (Adafruit WiFi feather, SPI TFT)
+    model: "DFRobot FireBeetle 2 ESP32-C5" # drives the 1.3" 240x240 TFT via its GDI ribbon (serial display writes, resurvey 2026-12-09)
     pool: public
     capabilities: [arduino, wippersnapper, wifi, native-cdc, spi]
-    status: unavailable
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/4313"
+    usb:
+      vid: 303a
+      pid: '1001'
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.4:1.0
+    hub_port_path: 1-1.1.1.4
+    usb_serial: D0:CF:13:EB:37:F8
     peripheral_ids: [periph-tft-13-240x240]
 
   - id: mcu-qtpy-oled-091-stemma
@@ -475,7 +489,7 @@ devices:
     status: available
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/4650"
-    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.3:1.0
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.3:1.0-port0
     peripheral_ids: [periph-oled-fw-128x64]
 
   - id: mcu-feather-eink-29-gray-fw
@@ -487,6 +501,12 @@ devices:
     status: available
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/4777"
+    usb:
+      vid: 1a86
+      pid: 55d4
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.3:1.0
+    hub_port_path: 1-1.1.1.3
+    usb_serial: '5890006709'
     peripheral_ids: [periph-eink-29-gray-fw]
 
   - id: mcu-pico-eink-154-tricolor
@@ -497,7 +517,9 @@ devices:
     solenoid_channel: 6
     pool: public
     capabilities: [arduino, wippersnapper, wifi, native-cdc, rp2040, spi]
-    usb: { vid: "239a", pid: "8120" }  # CircuitPython composite; BOOTSEL=2e8a:0003
+    usb:                               # WipperSnapper app (Philhower core); BOOTSEL=2e8a:0003
+      vid: 2e8a
+      pid: f00a
     usb_serial: "E6614104030F7A24"
     status: available
     camera_id: csi-rpi-displays
@@ -671,6 +693,17 @@ devices:
     hub_port_path: 1-1.2
     usb: { vid: "1a86", pid: "55d4" }
     usb_serial: 5A6C041464
+  - id: mcu-metro-esp32s3
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: Metro ESP32-S3
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c, spi, stemma-qt]
+    usb:
+      vid: 239a
+      pid: '8145'
+    camera_id: csi-rpi-displays
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.5:1.0
+    hub_port_path: 1-1.1.1.5
 auxes:
   - id: mux-hil006
     kind: i2c_strand_mux
