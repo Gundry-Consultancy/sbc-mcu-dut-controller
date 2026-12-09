@@ -98,6 +98,21 @@ publishes and listens under that same user, or under the one `verify_checkin`
 saw the DUT use. Don't add `io_username` to inject stages; it is only an
 override for targeting a different user on purpose.
 
+**One IO username per job when boards share a broker host.** The local broker
+is anonymous, and a board keeps whatever `secrets.json` its last job wrote, so
+every board on the bench whose secrets point at the controller's broker host
+joins *every* job's broker. `verify_checkin` (and an inject stage that waits for
+its own check-in) therefore only listens under this job's user
+(`<user>/ws-d2b/#`, `<user>/wprsnpr/#`) and only accepts the DUT's own uid: the
+board id and MAC from its `wipper_boot_out.txt` (read by `print_boot_log`), else
+the stage's `expect_board_id` / `expect_mac` / `expect_uid`. Another board's
+check-in is logged as `ignoring <uid>` and the stage keeps waiting; if only other
+boards appear it fails with `CHECKIN_VERDICT ok=false … ignored=<uids>`, never a
+pass. Placeholder creds already get a per-job username. If you pass a real
+`IO_USERNAME`, make it unique per job (e.g. suffix the run id) whenever several
+boards can reach the same broker: when the DUT's board id / MAC can't be read,
+the username is the only filter left (the stage logs a WARNING).
+
 **protoMQ / protobuf refs** (firmware-bench `params`): `protomq_ref` (default
 `displays-v2-testing`), `protomq_repo`, `protobuf_ref` (default `api-v2`),
 `protobuf_repo`, `protomq_script` (a play script to activate). The broker
@@ -124,7 +139,7 @@ DUT. See hil-i2c-strands for the strand model.
 | `erase` / `flash` / `verify` | esptool ops; keep `before`/`after: no_reset` between them on native-USB parts |
 | `power_cycle` | solenoid cold-boot, awaiting USB disappear/re-enumerate; `reset_via: esptool` does a soft reset **without unmapping the solenoid** (preserves latched I2C muxes) |
 | `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume — the app must be booted first, so a `power_cycle` precedes it |
-| `verify_checkin` | wait for broker check-in; logs `CHECKIN_VERDICT ok=true|false` (v1 and v2 topic aware) |
+| `verify_checkin` | wait for broker check-in; logs `CHECKIN_VERDICT ok=true|false` (v1 and v2 topic aware). Only the job's IO user and the DUT's own uid (board id + MAC from its boot_out, or `expect_board_id` / `expect_mac` / `expect_uid`) count; other boards are ignored |
 | `launch_protomq` / `start_serial_log` / `print_boot_log` | auto-inserted at the right moments unless placed explicitly |
 | `inject_protobuf` | the generic sender: any broker->device message by name (`message_type` + `payload_json`, v2 `ws.*` or v1 `wippersnapper.*`), encoded + validated by the job's protoMQ, or a display builder `kind` (`display_add` / `display_write` / `display_modify` / `display_remove`, `display_add_i8080`); `echo` proves what went out and what came back. See "Sending protobufs" below |
 | `inject_i2c_probe` / `inject_i2c_scan_v1` | I2C presence checks over the broker |

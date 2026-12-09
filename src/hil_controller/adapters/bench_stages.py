@@ -75,6 +75,11 @@ from hil_controller.adapters.msc_secrets import (
 )
 from hil_controller.adapters.serial_capture import SerialWriteError, write_serial_bytes
 from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter, SolenoidHubError
+from hil_controller.adapters.ws_checkin_identity import (
+    CheckinExpectation,
+    parse_boot_out,
+    same_mac,
+)
 from hil_controller.adapters.ws_i2c_inject import WsI2cInjectError, WsI2cProbeInjector
 from hil_controller.adapters.ws_signal_inject import WsInjectError, WsSignalInjector
 from hil_controller.redact import mask_values
@@ -250,6 +255,19 @@ class BenchContext:
     #: uid of a v1 (``<user>/wprsnpr/<uid>/...``) check-in seen by verify_checkin,
     #: kept apart from the v2 ``protomq_uid`` so a v1 send never hits a v2 topic.
     protomq_uid_v1: str = ""
+    #: WipperSnapper ``Board ID`` / ``MAC Address`` read from the DUT's own
+    #: ``wipper_boot_out.txt`` (print_boot_log). Check-in watchers use them to
+    #: accept only this DUT's uid on a broker other boards also reach.
+    dut_board_id: str = ""
+    dut_mac: str = ""
+    #: ``time.monotonic()`` when a stage last reset the DUT (see
+    #: :func:`_stage_resets_dut`), and whether that happened while this job's
+    #: broker was up. A DUT reset on a running broker may still be listed in
+    #: protoMQ's ``state/clients`` from its old session, so check-in watchers
+    #: then require a fresh check-in (:func:`_require_fresh_checkin`).
+    #: ``launch_protomq`` clears the flag: a new broker has no old sessions.
+    last_reset_at: float = 0.0
+    reset_since_broker: bool = False
     #: Set once a 1200-baud touch has asked the DUT to reboot into its
     #: bootloader (bootloader_touch, or enter_bootsel without a BOOTSEL
     #: solenoid). An RP2 in BOOTSEL has no CDC node, so picotool_rescue then
@@ -1020,6 +1038,152 @@ def _job_io_user(ctx: BenchContext, stage: dict[str, Any] | None = None) -> str:
     return ctx.protomq_io_user or (ctx.secrets or {}).get("IO_USERNAME") or "hil"
 
 
+def _remember_boot_identity(ctx: BenchContext, boot_out: str) -> None:
+    """Keep the DUT's WipperSnapper board id / MAC from its boot_out text."""
+    board, mac = parse_boot_out(boot_out)
+    if board:
+        ctx.dut_board_id = board
+    if mac:
+        ctx.dut_mac = mac
+
+
+def _checkin_expectation(ctx: BenchContext, stage: dict[str, Any]) -> CheckinExpectation:
+    """What the DUT's check-in must look like, beyond the job's IO username.
+
+    Each field, first one set wins: the stage's ``expect_uid`` /
+    ``expect_board_id`` / ``expect_mac``; the ``Board ID`` / ``MAC Address`` from
+    the DUT's own ``wipper_boot_out.txt`` (print_boot_log); the device record's
+    ``ws_board_id`` / ``mac_address`` / ``mac``. The topology ``build_target`` is
+    a PIO env (``adafruit_metro_esp32s2``), not a WipperSnapper board id
+    (``metroesp32s2``), so it is not used. ``match_identity: false`` turns this
+    off (the username filter always applies). Never derived from a check-in.
+    """
+    if stage.get("match_identity") is False:
+        return CheckinExpectation()
+    dev = ctx.device or {}
+    _check_boot_identity_against_record(ctx, dev)
+    board = stage.get("expect_board_id") or ctx.dut_board_id or dev.get("ws_board_id")
+    mac = stage.get("expect_mac") or ctx.dut_mac or dev.get("mac_address") or dev.get("mac")
+    return CheckinExpectation(
+        uid=str(stage.get("expect_uid") or ""),
+        board_id=str(board or ""),
+        mac=str(mac or ""),
+    )
+
+
+def _check_boot_identity_against_record(ctx: BenchContext, dev: dict[str, Any]) -> None:
+    """Fail when the boot_out identity and the device record name different boards.
+
+    The boot_out is found through ``msc_filter``; a filter that points at another
+    board's drive (rpi-hil003 QT Py, fixed in #49) would otherwise make the
+    watcher adopt that board's identity, reject the real DUT and accept the
+    other one. Only fields present on both sides are compared; MACs match in
+    either byte order (WiFiNINA reports it reversed).
+    """
+    rec_board = str(dev.get("ws_board_id") or "").strip()
+    rec_mac = str(dev.get("mac_address") or dev.get("mac") or "").strip()
+    seen: list[str] = []
+    want: list[str] = []
+    if ctx.dut_board_id and rec_board and ctx.dut_board_id.strip() != rec_board:
+        seen.append(f"board={ctx.dut_board_id}")
+        want.append(f"board={rec_board}")
+    if ctx.dut_mac and rec_mac and same_mac(ctx.dut_mac, rec_mac) is False:
+        seen.append(f"mac={ctx.dut_mac}")
+        want.append(f"mac={rec_mac}")
+    if seen:
+        raise StageError(
+            f"boot_out identity {' '.join(seen)} doesn't match record {' '.join(want)} "
+            f"(check msc_filter; this job read wipper_boot_out.txt via "
+            f"msc_filter={ctx.msc_filter or '(unset)'})"
+        )
+
+
+def _flag(value: Any) -> bool:
+    """A stage boolean that may arrive as a string from a form or shell caller."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+#: Stage types that reboot (or may reboot) the DUT. Recorded in
+#: :attr:`BenchContext.last_reset_at` by :func:`_note_reset`.
+RESET_STAGE_TYPES: frozenset[str] = frozenset({
+    "power_cycle",
+    "flash",
+    "erase",
+    "verify",  # esptool --before default_reset
+    "diagnose",  # captures across reset cycles
+    "enter_bootloader",
+    "bootloader_touch",
+    "enter_bootsel",
+    "picotool_rescue",
+    "esptool_rescue",
+    "bossac_rescue",
+    "bridge_rescue",
+})
+
+
+def _stage_resets_dut(stage: dict[str, Any]) -> bool:
+    stype = stage.get("type")
+    if stype in RESET_STAGE_TYPES:
+        return True
+    if stype == "serial_probe":  # a ctrl_d poke soft-reboots the DUT
+        return any(str(p).lower() == "ctrl_d" for p in stage.get("pokes") or [])
+    return False
+
+
+def _note_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Record when a DUT-resetting stage starts (before it runs, so a check-in
+    the DUT makes during the stage's own settle is still after the mark)."""
+    if _stage_resets_dut(stage):
+        ctx.last_reset_at = time.monotonic()
+        if ctx.protomq_port:
+            ctx.reset_since_broker = True
+
+
+def _require_fresh_checkin(ctx: BenchContext, stage: dict[str, Any]) -> bool:
+    """True when only a check-in seen live by the watcher may count.
+
+    protoMQ's ``state/clients`` list has no connect time, and a broker keeps a
+    dead client listed until its keepalive expires. If the DUT was reset after
+    this job's broker started, the DUT's uid in that list may be its session
+    from before the reset, so the watcher ignores the list and waits for new
+    traffic. A reset before the broker started cannot leave a stale session on
+    it. The stage's ``fresh_checkin`` overrides either way.
+    """
+    if stage.get("fresh_checkin") is not None:
+        return _flag(stage.get("fresh_checkin"))
+    return ctx.reset_since_broker
+
+
+def _checkin_watch_kwargs(
+    ctx: BenchContext,
+    stage: dict[str, Any],
+    label: str,
+    rejected: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Injector kwargs so its ``wait_for_checkin`` accepts only this job's DUT,
+    and (after a reset) only a check-in made since that reset."""
+
+    def _on_reject(uid: str, why: str) -> None:
+        if rejected is not None:
+            rejected[uid] = why
+        ctx.log_line(f"{label}: ignoring {uid}, not the DUT under test ({why})")
+
+    def _on_stale(uid: str) -> None:
+        ctx.log_line(
+            f"{label}: {uid} is listed on the broker, but that session may predate "
+            "the DUT's last reset; waiting for a fresh check-in"
+        )
+
+    return {
+        "expect": _checkin_expectation(ctx, stage),
+        "on_reject": _on_reject,
+        "fresh_only": _require_fresh_checkin(ctx, stage),
+        "on_stale": _on_stale,
+    }
+
+
 def _reset_flags(stage: dict[str, Any]) -> str:
     """Human-readable ``--before/--after`` suffix for a stage's log line."""
     parts = []
@@ -1125,6 +1289,7 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
         return
     host, port = await ctx.launch_protomq()
     ctx.protomq_host, ctx.protomq_port = host, int(port)
+    ctx.reset_since_broker = False
 
 
 async def _stage_start_serial_log(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -1448,6 +1613,8 @@ async def _stage_print_boot_log(stage: dict[str, Any], ctx: BenchContext) -> Non
             for path, content in files.items():
                 name = path.rsplit("/", 1)[-1]
                 ctx.log_line(f"── boot log: {name} ──\n{content or '(empty)'}")
+                if name == "wipper_boot_out.txt":  # not a stale CircuitPython boot_out.txt
+                    _remember_boot_identity(ctx, content or "")
             return
         ctx.log_line(f"print_boot_log: no {list(globs)} on volume yet; attempt {i}/{attempts}")
         await asyncio.sleep(settle_s)
@@ -2191,6 +2358,7 @@ async def _stage_inject_pixelwrite(stage: dict[str, Any], ctx: BenchContext) -> 
         mqtt_port=ctx.protomq_port,
         api_url=api_url,
         io_username=io_user,
+        **_checkin_watch_kwargs(ctx, stage, "inject_pixelwrite"),
     )
     checkin_timeout = float(stage.get("checkin_timeout_s", 120.0))
     observe_s = float(stage.get("observe_s", 30.0))
@@ -2277,6 +2445,7 @@ async def _stage_inject_i2c_probe(stage: dict[str, Any], ctx: BenchContext) -> N
         mqtt_port=ctx.protomq_port,
         api_url=api_url,
         io_username=io_user,
+        **_checkin_watch_kwargs(ctx, stage, "inject_i2c_probe"),
     )
     ctx.log_line(
         f"inject_i2c_probe: waiting ≤{checkin_timeout:.0f}s for DUT checkin on {io_user}/ws-d2b/#"
@@ -2378,6 +2547,7 @@ async def _stage_inject_i2c_scan_v1(stage: dict[str, Any], ctx: BenchContext) ->
         mqtt_port=ctx.protomq_port,
         api_url=api_url,
         io_username=io_user,
+        **_checkin_watch_kwargs(ctx, stage, "inject_i2c_scan_v1"),
     )
     ctx.log_line(f"inject_i2c_scan_v1: waiting ≤{checkin_timeout:.0f}s for DUT checkin")
     try:
@@ -2449,6 +2619,7 @@ async def _stage_inject_i2c_settings(stage: dict[str, Any], ctx: BenchContext) -
         mqtt_port=ctx.protomq_port,
         api_url=api_url,
         io_username=io_user,
+        **_checkin_watch_kwargs(ctx, stage, "inject_i2c_settings"),
     )
     ctx.log_line(
         f"inject_i2c_settings: waiting ≤{checkin_timeout:.0f}s "
@@ -2547,29 +2718,50 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
 
     if not ctx.protomq_host or not ctx.protomq_port:
         raise StageError("verify_checkin needs protomq running (launch_protomq before this stage)")
-    io_user = _job_io_user(ctx)
+    io_user = _job_io_user(ctx, stage)
     checkin_timeout = float(stage.get("checkin_timeout_s", 120.0))
+    await _ensure_boot_identity(stage, ctx)
+    rejected: dict[str, str] = {}
+    watch = _checkin_watch_kwargs(ctx, stage, "verify_checkin", rejected)
+    expect: CheckinExpectation = watch["expect"]
     # Watch for a check-in on EITHER the v1 topic (<user>/wprsnpr/# pinConfig
     # Complete) or the v2 topic (<user>/ws-d2b/<uid> ws.checkin) and take the
     # first that lands. WipperSnapper v2 publishes its checkin on ws-d2b, which
     # the v1-only watcher never saw (=> false ok=false). proto: v1|v2|auto.
+    # Only the job's own user is watched, and only a uid matching the DUT's
+    # board id / MAC counts: other boards on the bench whose secrets point at
+    # this broker host join every job's (anonymous) broker, and accepting one
+    # of them was a false pass that sent the injects to the wrong device.
     from hil_controller.adapters.ws_i2c_inject import WsI2cProbeInjector
     proto = str(stage.get("proto", "auto")).lower()
     watchers: dict[Any, str] = {}
     if proto in ("v1", "auto"):
         w1 = WsSignalInjector(
-            broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port, io_username=io_user
+            broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port, io_username=io_user,
+            **watch,
         )
         watchers[asyncio.create_task(w1.wait_for_checkin(timeout=checkin_timeout))] = "v1"
     if proto in ("v2", "auto"):
         w2 = WsI2cProbeInjector(
-            broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port, io_username=io_user
+            broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port, io_username=io_user,
+            **watch,
         )
         watchers[asyncio.create_task(w2.wait_for_checkin(timeout=checkin_timeout))] = "v2"
+    fresh = (
+        "; fresh check-in only, the DUT was reset after the broker started"
+        if watch["fresh_only"] else ""
+    )
     ctx.log_line(
         f"verify_checkin: waiting <={checkin_timeout:.0f}s for DUT checkin "
-        f"(proto={proto}; v1 {io_user}/wprsnpr/#, v2 {io_user}/ws-d2b/#)"
+        f"(proto={proto}; v1 {io_user}/wprsnpr/#, v2 {io_user}/ws-d2b/#; "
+        f"expect {expect.describe()}{fresh})"
     )
+    if not expect.known:
+        ctx.log_line(
+            "verify_checkin: WARNING board id / MAC of the DUT unknown (no "
+            "wipper_boot_out.txt read, no expect_board_id); accepting any device "
+            f"under {io_user}, so give each job a unique IO username"
+        )
     uid = None
     matched = None
     pending = set(watchers)
@@ -2587,8 +2779,10 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
     for t in pending:
         t.cancel()
     ok = bool(uid)
+    ignored = f" ignored={','.join(sorted(rejected))}" if rejected else ""
     ctx.log_line(
-        f"CHECKIN_VERDICT ok={'true' if ok else 'false'} uid={uid or ''} proto={matched or proto}"
+        f"CHECKIN_VERDICT ok={'true' if ok else 'false'} uid={uid or ''} "
+        f"proto={matched or proto}{ignored}"
     )
     ctx.checkin_ok = ok  # type: ignore[attr-defined]
     if ok:
@@ -2597,11 +2791,11 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         # Reuse this check-in's uid: a later inject_protobuf publishes to
         # <user>/ws-b2d/<uid> straight away instead of waiting for a *new*
         # check-in that never comes (issue #27).
-        ctx.protomq_uid = uid
+        ctx.protomq_uid = uid or ""
     elif ok and matched == "v1":
         # Same for a v1 device: inject_protobuf sends v1 messages to
         # <user>/wprsnpr/<uid>/signals/broker/<sub>.
-        ctx.protomq_uid_v1 = uid
+        ctx.protomq_uid_v1 = uid or ""
     # ``soft``: log the verdict but DON'T fail the job on a no-checkin. This lets a
     # caller (e.g. the version-bisection runner) distinguish a *broken firmware*
     # that flashed+booted but never connected (job finishes, CHECKIN_VERDICT
@@ -2609,10 +2803,41 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
     # (no verdict line at all → flash/boot/host problem → recover + retry, not a
     # firmware verdict). The default stays strict (raise) for smoke-test gating.
     if not ok and not stage.get("soft", False):
-        raise StageError(
-            f"verify_checkin: no DUT checkin on {io_user}/wprsnpr/# within {checkin_timeout:.0f}s "
-            "(device booted with secrets pointing at protomq?)"
+        others = (
+            f"; ignored other device(s) {', '.join(sorted(rejected))}" if rejected else ""
         )
+        raise StageError(
+            f"verify_checkin: no DUT checkin ({expect.describe()}) on "
+            f"{io_user}/wprsnpr/# or {io_user}/ws-d2b/# within {checkin_timeout:.0f}s"
+            f"{others} (device booted with secrets pointing at protomq?)"
+        )
+
+
+async def _ensure_boot_identity(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Best-effort: read the DUT's board id / MAC from its boot_out if not known yet.
+
+    One read-only look at the DUT's own MSC drive (``msc_filter``). Any failure
+    is logged and ignored; the check-in then falls back to the username filter.
+    Skipped when the stage pins ``expect_uid`` / ``expect_board_id`` or turns
+    ``match_identity`` off.
+    """
+    if ctx.dut_board_id or stage.get("match_identity") is False:
+        return
+    if stage.get("expect_uid") or stage.get("expect_board_id") or stage.get("via") == "serial":
+        return
+    msc_filter = stage.get("msc_filter") or ctx.msc_filter
+    if not msc_filter or stage.get("read_boot_out") is False:
+        return
+    try:
+        files = await read_msc_files(
+            ctx.dut_transport, msc_filter=msc_filter, globs=("wipper_boot_out.txt",)
+        )
+    except Exception as exc:  # noqa: BLE001 — identity is optional, never fatal
+        ctx.log_line(f"verify_checkin: could not read wipper_boot_out.txt ({exc})")
+        return
+    for path, content in (files or {}).items():
+        if path.rsplit("/", 1)[-1] == "wipper_boot_out.txt" and isinstance(content, str):
+            _remember_boot_identity(ctx, content)
 
 
 #: Registry of stage type → handler. Extend (don't edit the orchestrator) to
@@ -2680,6 +2905,7 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
         mqtt_port=ctx.protomq_port,
         api_url=api_url,
         io_username=io_user,
+        **_checkin_watch_kwargs(ctx, stage, "inject_protobuf"),
     )
 
     payload_hex = stage.get("payload_hex")
@@ -2811,6 +3037,7 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
                 v1 = WsSignalInjector(
                     broker_host=ctx.protomq_host, mqtt_port=ctx.protomq_port,
                     io_username=io_user,
+                    **_checkin_watch_kwargs(ctx, stage, "inject_protobuf"),
                 )
                 uid = await v1.wait_for_checkin(timeout=checkin_timeout)
                 if not uid:
@@ -3739,6 +3966,7 @@ async def _stage_io_ws_expect(stage: dict[str, Any], ctx: BenchContext) -> None:
             if step is not None:
                 ctx.log_line(f"{stype}: running guarded step {step['type']}")
                 try:
+                    _note_reset(step, ctx)
                     await STAGE_HANDLERS[step["type"]](step, ctx)
                 except Exception as exc:  # noqa: BLE001 — re-raised unchanged below
                     raise _IoStepFailed(exc) from exc
@@ -4164,6 +4392,7 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     for i, stage in enumerate(stages, start=1):
         stype = stage["type"]
         ctx.log_line(f"── stage {i}/{total}: {stype} ──")
+        _note_reset(stage, ctx)
         await STAGE_HANDLERS[stype](stage, ctx)
 
 

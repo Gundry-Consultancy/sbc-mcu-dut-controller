@@ -32,6 +32,14 @@ from typing import Any
 
 import httpx
 
+from hil_controller.adapters.ws_checkin_identity import (
+    STATE_CLIENTS_TOPIC,
+    CheckinExpectation,
+    RejectFn,
+    StaleFn,
+    uids_from_state_clients,
+)
+
 log = logging.getLogger(__name__)
 
 try:
@@ -187,12 +195,24 @@ class WsSignalInjector:
         mqtt_port: int = 1884,
         api_url: str | None = None,
         io_username: str = "hil",
+        expect: CheckinExpectation | None = None,
+        on_reject: RejectFn | None = None,
+        fresh_only: bool = False,
+        on_stale: StaleFn | None = None,
     ) -> None:
         self.broker_host = broker_host
         self.mqtt_port = mqtt_port
         self.api_url = (api_url or f"http://{broker_host}:5173").rstrip("/")
         self.io_username = io_username
         self._prefix = f"{io_username}/wprsnpr/"
+        #: The DUT under test: a check-in from any other board/uid is ignored.
+        self.expect = expect or CheckinExpectation()
+        self.on_reject = on_reject
+        #: Only traffic published while this watcher listens counts: no
+        #: ``state/clients`` pickup and no retained message. Set when the DUT was
+        #: reset after the broker started, so a listed session may be its old one.
+        self.fresh_only = fresh_only
+        self.on_stale = on_stale
 
     def pixel_topic(self, device_uid: str) -> str:
         """The broker→device pixel-write topic for *device_uid*."""
@@ -216,15 +236,37 @@ class WsSignalInjector:
 
         "Ready" = we've seen the device publish ``pinConfigComplete`` (it has
         finished registration and the main loop will process signals). Falls
-        back to: learned a uid and ``settle_s`` elapsed with no further config
-        traffic. Returns ``None`` on timeout (caller decides whether to abort).
+        back to: the last matching uid seen (traffic, or protoMQ's
+        ``state/clients`` list for a device that connected before this watcher)
+        when the timeout expires. Every uid must match :attr:`expect` (board id /
+        MAC / uid); a mismatch is reported through ``on_reject`` and never
+        returned, not even as the fallback. Returns ``None`` on timeout when no
+        matching device was seen (caller decides whether to abort). With
+        :attr:`fresh_only` the ``state/clients`` list and retained messages are
+        not used (the list has no connect time, so after a reset it cannot tell
+        the DUT's new session from its old one).
         """
         if not _AIOMQTT_AVAILABLE:
             raise WsInjectError("aiomqtt not installed; cannot observe checkin")
         deadline = asyncio.get_event_loop().time() + timeout
         learned_uid: str | None = None
+        rejected: set[str] = set()
+        stale: set[str] = set()
+
+        def _accept(uid: str, how: str) -> bool:
+            why = self.expect.mismatch(uid)
+            if why is None:
+                return True
+            if uid not in rejected:
+                rejected.add(uid)
+                log.info("wait_for_checkin: ignoring %s %s: %s", how, uid, why)
+                if self.on_reject is not None:
+                    self.on_reject(uid, f"{how}: {why}")
+            return False
+
         try:
             async with aiomqtt.Client(hostname=self.broker_host, port=self.mqtt_port) as client:
+                await client.subscribe(STATE_CLIENTS_TOPIC)
                 await client.subscribe(f"{self._prefix}#")
                 messages = aiter(client.messages)
                 while asyncio.get_event_loop().time() < deadline:
@@ -234,8 +276,22 @@ class WsSignalInjector:
                     except (TimeoutError, StopAsyncIteration):
                         break
                     topic = str(message.topic)
+                    if topic == STATE_CLIENTS_TOPIC:
+                        for seen in uids_from_state_clients(message.payload, self._prefix):
+                            if not _accept(seen, "already-connected device"):
+                                continue
+                            if not self.fresh_only:
+                                learned_uid = seen
+                            elif seen not in stale:
+                                stale.add(seen)
+                                log.info("wait_for_checkin: %s listed, may predate reset", seen)
+                                if self.on_stale is not None:
+                                    self.on_stale(seen)
+                        continue
+                    if self.fresh_only and getattr(message, "retain", False):
+                        continue
                     uid = self._uid_from_topic(topic)
-                    if uid:
+                    if uid and _accept(uid, "check-in from"):
                         learned_uid = uid
                         if topic.endswith(_TOPIC_PINCFG_DONE):
                             if settle_s > 0:
