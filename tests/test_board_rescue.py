@@ -323,10 +323,24 @@ async def test_enter_bootsel_inverted_polarity() -> None:
     assert any(a[2] == "port_on" and a[3] == "12" for a in argvs)  # release == ON
 
 
-async def test_enter_bootsel_requires_bootsel_channel() -> None:
+async def test_enter_bootsel_without_channel_or_port_is_infra_error() -> None:
     ctx = _ctx(_transport(), device={"solenoid_channel": 4})
+    ctx.flash_serial_port = ""
     with pytest.raises(StageError, match="no bootsel_channel mapping"):
         await run_stages([{"type": "enter_bootsel"}], ctx)
+
+
+async def test_enter_bootsel_without_channel_uses_1200_touch() -> None:
+    """#20: no BOOTSEL solenoid -> 1200-baud touch, no power switched."""
+    tp = _transport()
+    emitted: list[str] = []
+    ctx = _ctx(tp, device={"id": "mcu-pico-w", "solenoid_channel": 4}, emit=emitted.append)
+    await run_stages([{"type": "enter_bootsel"}], ctx)
+    argvs = _argvs(tp)
+    assert ["stty", "-F", ctx.flash_serial_port, "1200"] in argvs
+    assert all("solenoid_hub_cli.py" not in " ".join(a) for a in argvs)
+    assert ctx.bootsel_via_touch is True
+    assert any("1200-baud touch" in m for m in emitted)
 
 
 async def test_bootsel_entry_releases_on_power_cycle_failure() -> None:
@@ -443,12 +457,65 @@ def _no_bootsel_transport() -> AsyncMock:
     return tp
 
 
-async def test_picotool_rescue_no_fallback_without_bootsel_channel() -> None:
+async def test_picotool_rescue_falls_back_to_touch_without_bootsel_channel() -> None:
+    """#20: no bootsel_channel -> the fallback is a 1200-baud touch, never a solenoid."""
     tp = _no_bootsel_transport()
     ctx = _ctx(tp, device={"solenoid_channel": 4})  # no bootsel_channel
-    with pytest.raises(StageError, match="picotool_rescue load failed"):
+    with pytest.raises(StageError, match="failed even after BOOTSEL entry"):
         await run_stages([{"type": "picotool_rescue", "action": "load"}], ctx)
-    assert all("solenoid_hub_cli.py" not in a[1] for a in _argvs(tp) if len(a) > 1)
+    argvs = _argvs(tp)
+    assert ["stty", "-F", ctx.flash_serial_port, "1200"] in argvs
+    assert sum(1 for a in argvs if a[0] == "picotool") == 2  # tried, touched, retried
+    assert all("solenoid_hub_cli.py" not in a[1] for a in argvs if len(a) > 1)
+
+
+async def test_picotool_rescue_touch_fallback_loads() -> None:
+    loads = 0
+
+    async def _exec(argv, **kw):
+        nonlocal loads
+        if argv and argv[0] == "picotool":
+            loads += 1
+            if loads == 1:
+                return _result(1, stderr=_NO_BOOTSEL)
+            return _result(0, stdout="Loading into Flash: [==] 100%")
+        return _result(0)
+
+    tp = AsyncMock()
+    tp.exec = AsyncMock(side_effect=_exec)
+    emitted: list[str] = []
+    ctx = _ctx(tp, device={"id": "mcu-pico-w"}, emit=emitted.append)
+    await run_stages([{"type": "picotool_rescue", "action": "load"}], ctx)
+    assert loads == 2
+    assert any("via a 1200-baud touch" in m for m in emitted)
+    assert any("PICOTOOL_VERDICT action=load ok=true" in m for m in emitted)
+
+
+async def test_picotool_rescue_skips_port_check_after_touch() -> None:
+    """After bootloader_touch the CDC node is gone; picotool_rescue must not fail fast."""
+
+    async def _exec(argv, **kw):
+        if argv and argv[0] == "test":
+            return _result(1)  # CDC node absent (board is in BOOTSEL)
+        return _result(0, stdout=_PICO_INFO)
+
+    tp = AsyncMock()
+    tp.exec = AsyncMock(side_effect=_exec)
+    ctx = _ctx(tp, device={"id": "mcu-pico-w"})
+    await run_stages(
+        [{"type": "bootloader_touch"}, {"type": "picotool_rescue", "action": "info"}], ctx
+    )
+    assert any(a[0] == "picotool" for a in _argvs(tp))
+
+
+async def test_picotool_rescue_explicit_require_port_still_checks_after_touch() -> None:
+    tp = _absent_port_transport()
+    ctx = _ctx(tp, device={"id": "dut-1", "host_id": "rpi-hil006"})
+    ctx.bootsel_via_touch = True
+    with pytest.raises(StageError, match="not present on host"):
+        await run_stages(
+            [{"type": "picotool_rescue", "action": "info", "require_port": True}], ctx
+        )
 
 
 async def test_picotool_rescue_fallback_disabled_by_opt() -> None:
@@ -821,3 +888,46 @@ def test_without_bare_launch_protomq_still_inserted() -> None:
     stages = [{"type": "write_secrets_msc"}, {"type": "power_cycle"}]
     built = _bench_adapter({"stages": stages})._build_stages(log_port="/dev/x")
     assert any(s["type"] == "launch_protomq" for s in built)
+
+
+# --------------------------------------------------------------------------- #
+# default stages per device flasher (#19)                                     #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("device", "first_type", "flasher"),
+    [
+        ({"flasher": "esptool", "model": "Feather ESP32-S3"}, "enter_bootloader", None),
+        ({"model": "Feather ESP32-S3"}, "enter_bootloader", None),
+        ({}, "enter_bootloader", None),
+        ({"flasher": "uf2-msc", "model": "PyPortal Titano"}, "enter_bootloader", "uf2-msc"),
+        ({"flasher": "bossac"}, "enter_bootloader", "bossac"),
+        ({"flasher": "picotool"}, "enter_bootsel", None),
+        ({"model": "Raspberry Pi Pico W", "id": "mcu-pico-w-hil006"}, "enter_bootsel", None),
+        ({"model": "Feather RP2040"}, "enter_bootsel", None),
+        ({"model": "Pico 2 W", "build_target": "rpipico2w"}, "enter_bootsel", None),
+        # ESP32-PICO modules are Espressif, not RP2
+        ({"model": "TinyPICO ESP32-PICO-D4"}, "enter_bootloader", None),
+        # an explicit non-picotool flasher wins over a "pico" name hint
+        ({"flasher": "esptool", "id": "mcu-pico-lookalike"}, "enter_bootloader", None),
+    ],
+)
+def test_default_stages_for_device(device, first_type, flasher) -> None:
+    from hil_controller.adapters.bench_stages import default_stages_for
+
+    stages = default_stages_for(device)
+    validate_stages(stages)
+    assert stages[0]["type"] == first_type
+    assert stages[0].get("flasher") == flasher
+    assert stages[-1]["type"] == "power_cycle"
+    if first_type == "enter_bootsel":
+        assert stages[1] == {"type": "picotool_rescue", "action": "load", "require_port": False}
+
+
+def test_default_stages_for_returns_copies() -> None:
+    from hil_controller.adapters.bench_stages import DEFAULT_FLASH_STAGES, default_stages_for
+
+    stages = default_stages_for({})
+    stages[0]["mutated"] = True
+    assert "mutated" not in DEFAULT_FLASH_STAGES[0]

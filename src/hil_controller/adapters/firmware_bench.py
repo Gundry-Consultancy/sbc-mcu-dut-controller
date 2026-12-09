@@ -34,9 +34,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 from hil_controller.adapters.bench_stages import (
-    DEFAULT_FLASH_STAGES,
     BenchContext,
     HostUsbWedgedError,
+    default_stages_for,
     run_stages,
     validate_stages,
     walk_stages,
@@ -260,7 +260,9 @@ class FirmwareBenchAdapter:
         # enumerate. Idle DUTs (incl. a flaky/bad board) stay off the bus, so a
         # single misbehaving device can't storm dwc_otg and wedge the whole hub.
         await self._power_on_dut()
-        requested = self.params.get("stages") or DEFAULT_FLASH_STAGES
+        # No explicit stages: the device's own flash cycle (esptool / UF2-MSC /
+        # bossac / picotool), not the ESP32 one for everything (issue #19).
+        requested = self.params.get("stages") or default_stages_for(self.device)
         # A job made only of bridge_rescue stages drives the DUT through the
         # bridge's own API. The bridge refuses rescue while the device is
         # imported over USB/IP, so such a job must not attach it, and there is no
@@ -641,7 +643,9 @@ class FirmwareBenchAdapter:
         the app broker in — while keeping the ``start_serial_log`` /
         ``print_boot_log`` inserts (and the strand auto-mux) intact.
         """
-        stages = [dict(s) for s in (self.params.get("stages") or DEFAULT_FLASH_STAGES)]
+        stages = [
+            dict(s) for s in (self.params.get("stages") or default_stages_for(self.device))
+        ]
 
         # Auto-mux: the job required an I2C strand and this device is routed to
         # one — connect it up-front so the sensor chain is present before the DUT

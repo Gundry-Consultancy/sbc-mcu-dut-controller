@@ -220,6 +220,11 @@ class BenchContext:
     protomq_host: str = ""
     protomq_port: int = 0
     protomq_uid: str = ""
+    #: Set once a 1200-baud touch has asked the DUT to reboot into its
+    #: bootloader (bootloader_touch, or enter_bootsel without a BOOTSEL
+    #: solenoid). An RP2 in BOOTSEL has no CDC node, so picotool_rescue then
+    #: skips its serial-port pre-check unless the stage sets require_port.
+    bootsel_via_touch: bool = False
     #: Real-IO-stack (staging / dev-lan) state shared by the ``io_*`` stages: the
     #: WipperSnapper device (group) key — from a stage param or captured from an
     #: ``io_ws_expect`` checkin — and the feed key the last ``io_api_component``
@@ -744,6 +749,7 @@ async def _stage_bootloader_touch(stage: dict[str, Any], ctx: BenchContext) -> N
     settle = float(stage.get("settle_s", 2.0))
     ctx.log_line(f"1200-baud bootloader touch on {ctx.flash_serial_port} (settle {settle}s)")
     await flasher.bootloader_touch_1200(settle_s=settle)
+    ctx.bootsel_via_touch = True
 
 
 async def _retry_step(
@@ -1403,6 +1409,32 @@ async def _stage_serial_probe(stage: dict[str, Any], ctx: BenchContext) -> None:
             )
 
 
+async def _bootsel_via_touch(stage: dict[str, Any], ctx: BenchContext, label: str) -> None:
+    """BOOTSEL entry for an RP2 with no BOOTSEL solenoid: a 1200-baud touch.
+
+    arduino-pico (and CircuitPython/TinyUSB) apps reboot into the BOOTSEL ROM on
+    a 1200-baud open of their CDC port. No power is switched. The CDC node
+    vanishes afterwards, so the touch sets ``ctx.bootsel_via_touch`` and the
+    following ``picotool_rescue`` skips its port pre-check. ``touch_settle_s``
+    (default 3.0) is the wait for the BOOTSEL USB device to enumerate.
+    """
+    if not ctx.flash_serial_port:
+        raise StageError(
+            f"{label}: device {ctx.device.get('id') or '(unknown)'} has no "
+            "bootsel_channel mapping and no serial port for a 1200-baud touch — wire "
+            "its BOOTSEL press to a bank-B solenoid channel and set "
+            "devices.bootsel_channel (infra error, not a test verdict)"
+        )
+    settle = float(stage.get("touch_settle_s", 3.0))
+    ctx.log_line(
+        f"{label}: no bootsel_channel — 1200-baud touch on {ctx.flash_serial_port} "
+        f"to reboot into BOOTSEL (settle {settle:g}s, no power switched)"
+    )
+    flasher = ctx.make_flasher("esptool")  # the touch is a serial op, esptool owns the port
+    await flasher.bootloader_touch_1200(settle_s=settle)
+    ctx.bootsel_via_touch = True
+
+
 async def _stage_enter_bootsel(stage: dict[str, Any], ctx: BenchContext) -> None:
     """Cold-boot an RP2040/RP2350 into its BOOTSEL ROM via the solenoid bench.
 
@@ -1412,15 +1444,15 @@ async def _stage_enter_bootsel(stage: dict[str, Any], ctx: BenchContext) -> None
     shared :meth:`SolenoidHubAdapter.bootsel_entry` backs the web UI's BOOTSEL
     button. Stage opts override the device record: ``bootsel_channel``,
     ``solenoid_channel``, ``bootsel_inverted``, ``off_s`` (1.0), ``settle_s`` (1.5).
+
+    With no ``bootsel_channel`` mapped, the entry falls back to a 1200-baud
+    touch on the CDC port (see :func:`_bootsel_via_touch`; issue #20).
     """
     bootsel_ch = stage.get("bootsel_channel", ctx.device.get("bootsel_channel"))
     power_ch = stage.get("solenoid_channel", ctx.device.get("solenoid_channel"))
     if bootsel_ch is None:
-        raise StageError(
-            f"enter_bootsel: device {ctx.device.get('id') or '(unknown)'} has no "
-            "bootsel_channel mapping — wire its BOOTSEL press to a bank-B solenoid "
-            "channel and set devices.bootsel_channel (infra error, not a test verdict)"
-        )
+        await _bootsel_via_touch(stage, ctx, "enter_bootsel")
+        return
     if power_ch is None:
         raise StageError(
             f"enter_bootsel: device {ctx.device.get('id') or '(unknown)'} has no "
@@ -1462,9 +1494,11 @@ async def _stage_picotool_rescue(stage: dict[str, Any], ctx: BenchContext) -> No
     ``load`` (``load -v -x`` of the staged firmware), ``erase``, ``reboot``.
 
     For ``load``/``info``, when picotool fails because no BOOTSEL-mode device is
-    present and the device has a ``bootsel_channel`` mapped, the stage runs the
-    ``enter_bootsel`` sequence and retries once (disable with
-    ``bootsel_fallback: false``). picotool must be installed on the bench host.
+    present, the stage runs the ``enter_bootsel`` sequence (solenoid press when a
+    ``bootsel_channel`` is mapped, else a 1200-baud touch) and retries once
+    (disable with ``bootsel_fallback: false``). After a touch the serial-port
+    pre-check is skipped unless ``require_port`` is set explicitly. picotool must
+    be installed on the bench host.
     """
     action = str(stage.get("action") or "info")
     if action not in _PICOTOOL_RESCUE_ACTIONS:
@@ -1475,7 +1509,11 @@ async def _stage_picotool_rescue(stage: dict[str, Any], ctx: BenchContext) -> No
     # Fail fast on an unset/absent port (one test -e) rather than spinning.
     # NOTE: a board already in BOOTSEL exposes no CDC node — pass
     # require_port: false for that case (picotool finds it over raw USB).
-    await _require_serial_port(stage, ctx, "picotool_rescue", ctx.flash_serial_port)
+    precheck = stage
+    if ctx.bootsel_via_touch and "require_port" not in stage:
+        # After a 1200-baud touch the RP2 sits in BOOTSEL with no CDC node.
+        precheck = {**stage, "require_port": False}
+    await _require_serial_port(precheck, ctx, "picotool_rescue", ctx.flash_serial_port)
     flasher = ctx.make_flasher("picotool")
 
     async def _do() -> str:
@@ -1498,17 +1536,19 @@ async def _stage_picotool_rescue(stage: dict[str, Any], ctx: BenchContext) -> No
         out = await _do()
     except FlasherToolFailed as exc:
         blob = (exc.stdout or "") + "\n" + (exc.stderr or "")
+        has_solenoid = ctx.device.get("bootsel_channel") is not None
         can_fallback = (
             bool(stage.get("bootsel_fallback", True))
             and action in _PICOTOOL_FALLBACK_ACTIONS
             and needs_bootsel(blob)
-            and ctx.device.get("bootsel_channel") is not None
+            and (has_solenoid or bool(ctx.flash_serial_port))
         )
         if not can_fallback:
             raise StageError(f"picotool_rescue {action} failed: {exc}") from exc
         ctx.log_line(
             "picotool_rescue: no BOOTSEL-mode device found — entering BOOTSEL via "
-            "the solenoid press and retrying once"
+            + ("the solenoid press" if has_solenoid else "a 1200-baud touch")
+            + " and retrying once"
         )
         await _stage_enter_bootsel(stage, ctx)
         # Give the BOOTSEL USB device a moment to enumerate before the retry.
@@ -3379,6 +3419,51 @@ SAMD51_BOSSAC_FLASH_STAGES: list[dict[str, Any]] = [
     {"type": "flash", "flasher": "bossac", "offset": "0x4000"},
     {"type": "power_cycle"},
 ]
+
+
+#: Default cycle for an RP2040/RP2350 (``flasher: picotool`` or an RP2/Pico model):
+#: BOOTSEL entry (solenoid press when ``bootsel_channel`` is mapped, otherwise a
+#: 1200-baud touch), ``picotool load -v -x`` of the staged image, then a cold
+#: boot. ``require_port: false`` because a board in BOOTSEL has no CDC node.
+RP2_FLASH_STAGES: list[dict[str, Any]] = [
+    {"type": "enter_bootsel"},
+    {"type": "picotool_rescue", "action": "load", "require_port": False},
+    {"type": "power_cycle"},
+]
+
+
+def _is_rp2(device: dict[str, Any]) -> bool:
+    flasher = str(device.get("flasher") or "").strip().lower()
+    if flasher == "picotool":
+        return True
+    if flasher:
+        return False  # an explicit non-picotool flasher wins over name hints
+    text = " ".join(str(device.get(k) or "") for k in ("build_target", "model", "id")).lower()
+    if "esp32" in text or "esp8266" in text:
+        return False  # ESP32-PICO-D4 / TinyPICO are Espressif, not RP2
+    return any(tag in text for tag in ("rp2040", "rp2350", "pico"))
+
+
+def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The flash cycle a firmware-bench job runs when it sends no ``params.stages``.
+
+    Picked from the device's ``flasher`` (and, for RP2 boards with no flasher
+    row, the model / build target): ``uf2-msc`` -> :data:`SAMD51_FLASH_STAGES`,
+    ``bossac`` -> :data:`SAMD51_BOSSAC_FLASH_STAGES`, ``picotool`` / RP2040 /
+    RP2350 / Pico -> :data:`RP2_FLASH_STAGES`, anything else ->
+    :data:`DEFAULT_FLASH_STAGES` (ESP32 esptool). Returns a fresh copy.
+    """
+    device = device or {}
+    flasher = str(device.get("flasher") or "").strip().lower()
+    if flasher == "uf2-msc":
+        chosen = SAMD51_FLASH_STAGES
+    elif flasher == "bossac":
+        chosen = SAMD51_BOSSAC_FLASH_STAGES
+    elif _is_rp2(device):
+        chosen = RP2_FLASH_STAGES
+    else:
+        chosen = DEFAULT_FLASH_STAGES
+    return [dict(s) for s in chosen]
 
 
 #: Non-destructive board-rescue probe: attach serial capture, then poke the
