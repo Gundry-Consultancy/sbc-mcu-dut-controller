@@ -161,7 +161,9 @@ broker. The generic lesson is the *sequencing*; the stages are the WS example.
 ```
 enter_bootloader → erase → flash@0x0        # before/after: no_reset throughout
 power_cycle                  # boot the app so the USB-MSC volume enumerates
-write_secrets_msc            # drop secrets.json (msc_filter auto-derived)
+write_secrets_msc            # drop secrets.json (msc_filter auto-derived;
+                             #   secrets_extra: {...} deep-merges extra WS keys,
+                             #   e.g. {"network_type_wifi": {"network_country": "GB"}})
 power_cycle                  # reboot WITH secrets → connect WiFi + broker
 verify_checkin | inject_…    # assert: it checked in / behaved as expected
 ```

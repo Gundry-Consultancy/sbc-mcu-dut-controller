@@ -281,3 +281,65 @@ def test_select_partition_ignores_udev_alias_and_other_lun() -> None:
     )
     assert select_block_device([disk], "usb-0:1.2.1.1:") == disk
     assert select_block_device([disk + "-part"], "usb-0:1.2.1.1:") is None
+
+
+# --------------------------------------------------------------------------- #
+# secrets_extra (#22)                                                         #
+# --------------------------------------------------------------------------- #
+
+
+def _render(**kw):
+    base = dict(
+        io_url="192.168.1.169",
+        io_port=1884,
+        io_username="bench",
+        io_key="real-key",
+        wifi_ssid="bench-wifi",
+        wifi_password="changeme",
+    )
+    base.update(kw)
+    return json.loads(render_secrets_json(**base))
+
+
+def test_extra_merges_beside_the_wifi_block() -> None:
+    body = _render(extra={"network_type_wifi": {"network_country": "GB"}})
+    assert body["network_type_wifi"] == {
+        "network_ssid": "bench-wifi",
+        "network_password": "changeme",
+        "network_country": "GB",
+    }
+    assert body["io_key"] == "real-key"
+
+
+def test_extra_adds_top_level_and_nested_lists() -> None:
+    alt = [{"network_ssid": "alt", "network_password": "x"}]
+    body = _render(
+        extra={
+            "status_pixel_brightness": 0.2,
+            "network_type_wifi": {"alternative_networks": alt},
+        }
+    )
+    assert body["status_pixel_brightness"] == 0.2
+    assert body["network_type_wifi"]["alternative_networks"] == alt
+
+
+def test_extra_cannot_override_credentials_or_broker() -> None:
+    body = _render(
+        extra={
+            "io_key": "attacker",
+            "io_username": "other",
+            "io_url": "evil.example",
+            "io_port": 1,
+            "network_type_wifi": {"network_ssid": "other", "network_password": "nope"},
+        }
+    )
+    assert body["io_key"] == "real-key"
+    assert body["io_username"] == "bench"
+    assert body["io_url"] == "192.168.1.169"
+    assert body["io_port"] == 1884
+    assert body["network_type_wifi"]["network_ssid"] == "bench-wifi"
+    assert body["network_type_wifi"]["network_password"] == "changeme"
+
+
+def test_no_extra_is_unchanged() -> None:
+    assert _render(extra=None) == _render() == _render(extra={})

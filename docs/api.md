@@ -148,7 +148,7 @@ the linked `firmware`. CI pulls these as proof instead of scraping the UI.
 | `launch_protomq` | stand up a per-job broker on the controller (auto-inserted before the first `flash` when secrets are written) | — |
 | `start_serial_log` | attach serial capture (auto-inserted before the first `power_cycle`) | — |
 | `power_cycle` | solenoid (or esp-usbip-bridge hub port, `power_control: bridge-port`) cold-boot; **awaits the DUT's USB node disappearing then re-enumerating** (detection, not fixed timers) | `off_s`, `settle_s`, `await_enumeration`, `disappear_timeout_s`, `reappear_timeout_s` |
-| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume (needs the app booted → run a `power_cycle` first) | `msc_filter` (else derived) |
+| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume (needs the app booted → run a `power_cycle` first). `secrets_extra` deep-merges other WipperSnapper keys (e.g. `{"network_type_wifi": {"network_country": "GB"}}`); credential/broker fields from `secrets` always win and extra values are never logged | `msc_filter` (else derived), `secrets_extra` |
 | `print_boot_log` | dump `wipper_boot_out.txt` from the MSC (auto-inserted after the last `power_cycle`) | — |
 | `verify_checkin` | wait for the DUT to check in to the broker; logs `CHECKIN_VERDICT ok=true\|false` (lightweight smoke test, no injection) | `checkin_timeout_s` |
 | `inject_pixelwrite` | the #926/#927 regression: fire a v1 pixelWrite, detect crash-vs-graceful; logs `PIXELWRITE_VERDICT rebooted=true\|false` | `pin`, `color`, `checkin_timeout_s`, `observe_s` |

@@ -1065,8 +1065,16 @@ async def _stage_write_secrets_msc(stage: dict[str, Any], ctx: BenchContext) -> 
     Runs after flash + reboot (so the FAT volume has enumerated). The broker
     host/port default to the launched protomq's reported values; ``msc_filter``
     falls back to the DUT profile's filter on the context.
+
+    ``secrets_extra`` (optional object) is deep-merged into ``secrets.json``
+    beside the rendered fields, e.g. ``{"network_type_wifi":
+    {"network_country": "GB"}}``. Credential and broker fields from the job's
+    ``secrets`` / protomq always win; the extra values are never logged.
     """
     msc_filter = stage.get("msc_filter") or ctx.msc_filter
+    extra = stage.get("secrets_extra")
+    if extra is not None and not isinstance(extra, dict):
+        raise StageError("write_secrets_msc: secrets_extra must be a JSON object")
     io_url = stage.get("io_url") or ctx.protomq_host
     io_port = stage.get("io_port") or ctx.protomq_port
     if not io_url or not io_port:
@@ -1081,10 +1089,13 @@ async def _stage_write_secrets_msc(stage: dict[str, Any], ctx: BenchContext) -> 
         io_key=ctx.secrets.get("IO_KEY", ""),
         wifi_ssid=ctx.secrets.get("WIFI_SSID", ""),
         wifi_password=ctx.secrets.get("WIFI_PASSWORD", ""),
+        extra=extra,
     )
-    # Log only non-secret routing info (never credentials/wifi).
+    # Log only non-secret routing info (never credentials/wifi, never extra values).
+    extra_note = f", extra keys={sorted(extra)}" if extra else ""
     ctx.log_line(
-        f"write secrets.json → MSC (io_url={io_url}, io_port={io_port}, filter={msc_filter!r})"
+        f"write secrets.json → MSC (io_url={io_url}, io_port={io_port}, "
+        f"filter={msc_filter!r}{extra_note})"
     )
     # The FAT MSC volume only enumerates a few seconds AFTER the app boots (it
     # mounts, checks the drive, then re-presents CDC+MSC), so the preceding
