@@ -93,8 +93,10 @@ DB, never the request.
 `protobuf_repo`, `protomq_script` (a play script to activate). The broker
 imports protos from `protobuf_ref`, so pin it (full SHA) to the proto layout
 the flashed firmware speaks. An alpha.1 build such as UAT `ecdf1ab` with an
-alpha.1 play script needs `protobuf_ref: "5fd06d0c1307d021d51410bacfb224574e0511df"` (`5fd06d0c13`, api-v2 before #235). Full table and rule:
-`docs/api.md` "protoMQ and protobuf refs".
+alpha.1 play script needs `protobuf_ref: "5fd06d0c1307d021d51410bacfb224574e0511df"` (`5fd06d0c13`, api-v2 before #235). Since #247 merged
+(`7e536f8`, 2026-12-09) `api-v2` is alpha.6, so unpinned jobs build the broker
+with #247 protos; alpha.5 (#246 head) is `0b22433bef7655042d49152670fbc0afad296e13`.
+Full table of pins and rule: `docs/api.md` "protoMQ and protobuf refs".
 
 **`target.requires` with `kind: i2c_strand`** matches a strand by component
 capabilities or model short-names (case-insensitive) and **auto-prepends a

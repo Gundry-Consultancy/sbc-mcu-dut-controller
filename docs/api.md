@@ -390,6 +390,24 @@ the DUT runs alpha.1 firmware such as UAT `ecdf1ab`. The controller's own
 display builder takes the layout separately (`inject_protobuf kind=display_add_i8080`,
 `params.proto`).
 
+**`api-v2` is now alpha.6.** Protobuf#247 merged on 2026-12-09 as `7e536f8`,
+so the `api-v2` default now resolves to `2.0.0-alpha.6` and **every job that
+does not pin `protobuf_ref` builds the broker with #247 protos**
+(`hide_status_bar`, no i8080/TTL/DSI descriptor arms). Firmware built on an
+earlier layout needs a pin. Full SHAs per layout (the `VERSION` file at each):
+
+| layout | `protobuf_ref` | what it is |
+|---|---|---|
+| alpha.1 | `5fd06d0c1307d021d51410bacfb224574e0511df` | `api-v2` just before the #235 merge |
+| alpha.2 | `6834b2b009e7b9a598f2890b830efd3967136247` | #235 merge commit |
+| alpha.5 | `0b22433bef7655042d49152670fbc0afad296e13` | #246 head. #246 never merged on its own; this commit is reachable only through the #247 merge |
+| alpha.6 | `7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8` | #247 merge commit (= `api-v2` as of 2026-12-09) |
+
+For example, a LilyGo T-Display-S3 on the Arduino #1191 build speaks alpha.5,
+so its jobs should pin the alpha.5 SHA (the controller's `display_add_i8080`
+builder already defaults to `params.proto: alpha.5`, independently of the
+broker's protos).
+
 The `protomq_ref` default is still `displays-v2-testing`, which
 `adafruit/protomq` `main` already contains. It flips to `main` after a bench
 check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
