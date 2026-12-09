@@ -17,10 +17,12 @@ The caller picks the layout with ``proto``, named after the firmware's
   alpha.1.
 - ``alpha.5`` (**default**): Protobuf#246 (firmware #1191, the LilyGo
   T-Display-S3 build in use). i8080 at tag 4; no backlight / power in Add;
-  field 5 ``optional bool status_bar`` (absent = shown);
+  field 5 plain ``bool status_bar`` (proto3, absent = false = hidden; #246
+  head ``0b22433``);
   ``Write{descriptor=1, content.message=2}``.
-- ``alpha.6``: Protobuf#247 (``api-v2-display-cleanup``, head ``4932fe5``).
-  Field 5 becomes ``hide_status_bar`` (inverted). **#247 comments out the
+- ``alpha.6``: Protobuf#247 (``api-v2-display-cleanup``), merged to ``api-v2``
+  as ``7e536f8`` (PR head ``462a34f``). Field 5 becomes
+  ``optional bool hide_status_bar`` (inverted; absent = shown). **#247 comments out the
   board-fixed interfaces** (``TtlRgb666Descriptor``, ``I8080Descriptor``,
   ``DsiDescriptor``; ``Descriptor`` tags 3/4/5) until a later protobuf PR
   reintroduces them as a repeated pin list, so there is **no i8080 encoding**
@@ -49,10 +51,9 @@ defines in the firmware (GPIO38 / GPIO15 on the LilyGo T-Display-S3), so the
 builder accepts ``backlight`` / ``power`` for spec compatibility and drops them.
 
 Status bar: callers always pass ``status_bar`` (True = show). alpha.1/alpha.2
-send ``5 = 1/0``; alpha.5 (``optional bool``, absent = shown) sends it
-explicitly too; alpha.6 (``hide_status_bar``) omits field 5 when the bar is
-wanted and sends ``5 = 1`` only to hide it, so a bar is never hidden by
-accident.
+send ``5 = 1/0``; alpha.5 (also a plain ``bool``) sends it explicitly too;
+alpha.6 (``hide_status_bar``) omits field 5 when the bar is wanted and sends
+``5 = 1`` only to hide it, so a bar is never hidden by accident.
 """
 from __future__ import annotations
 
@@ -171,8 +172,8 @@ def encode_display_properties(
         if not status_bar:
             b += _vint_field(5, 1)  # hide_status_bar = true
     else:
-        # alpha.1/2 plain bool (absent = false = hidden); alpha.5 optional bool
-        # (absent = shown). Explicit 1/0 is correct for both.
+        # alpha.1/2/5 plain bool (absent = false = hidden), so always send
+        # an explicit 1/0.
         b += _vint_field(5, 1 if status_bar else 0)
     return b
 

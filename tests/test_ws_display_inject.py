@@ -234,7 +234,7 @@ def test_add_header(layout: str) -> None:
         ("alpha.1", False, [0]),
         ("alpha.2", True, [1]),
         ("alpha.2", False, [0]),
-        # alpha.5: optional bool status_bar, sent explicitly either way.
+        # alpha.5 (#246 0b22433): also plain bool status_bar, sent either way.
         ("alpha.5", True, [1]),
         ("alpha.5", False, [0]),
     ],

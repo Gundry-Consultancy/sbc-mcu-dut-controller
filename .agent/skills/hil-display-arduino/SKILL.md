@@ -75,8 +75,8 @@ Step kinds (each takes optional `settle_s`):
   |---|---|---|---|---|---|
   | `alpha.1` | `api-v2` 5fd06d0c13 / `migrate-api-v2` 317d8807, UAT #1114 | 6 | sent (`Add` 11 / 12) | `status_bar` | by `name` |
   | `alpha.2` | Protobuf#235 / Arduino #1170 | 4 | sent | `status_bar` | by `name` |
-  | `alpha.5` (default) | Protobuf#246 / Arduino #1191 | 4 | dropped (board defines) | `optional status_bar` | by descriptor |
-  | `alpha.6` | Protobuf#247 | **none**: refused | n/a | `hide_status_bar` (inverted) | n/a |
+  | `alpha.5` (default) | Protobuf#246 (head `0b22433`) / Arduino #1191 | 4 | dropped (board defines) | `status_bar` (plain bool) | by descriptor |
+  | `alpha.6` | Protobuf#247, merged to `api-v2` as `7e536f8` | **none**: refused | n/a | `optional hide_status_bar` (inverted) | n/a |
 
   **Protobuf#247 has no i8080 encoding.** It comments out the board-fixed
   interfaces (`TtlRgb666Descriptor`, `I8080Descriptor`, `DsiDescriptor`;
