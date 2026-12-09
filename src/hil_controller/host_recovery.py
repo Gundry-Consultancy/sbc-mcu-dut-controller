@@ -803,6 +803,9 @@ async def dmesg_usb_error_count(
 #: to clear ONLY wedge-flagged devices on recovery (never a device offlined for
 #: another reason).
 WEDGED_REASON_PREFIX = "host USB stack wedged"
+#: Prefix of the device ``unavailable_reason`` written when a host came back but
+#: a hub it needs stayed dark (:func:`mark_host_up_hubs_dark`).
+HUB_DARK_REASON_PREFIX = "host up, hub not enumerated"
 
 #: Prefix written when a stage fails because the DUT host is **network-unreachable**
 #: (``No route to host`` / SSH connection drop) rather than USB-wedged. Unlike a
@@ -897,8 +900,8 @@ async def always_on_peers(
     protected = await host_protected_usb_paths(db_path, host_id)
     async with get_db(db_path) as db:
         cur = await db.execute(
-            "SELECT id, solenoid_channel, serial_port, hub_port_path, power_control "
-            "FROM devices WHERE (host_id=? OR hub_host_id=?) AND id != ? "
+            "SELECT id, host_id, hub_host_id, solenoid_channel, serial_port, hub_port_path, "
+            "power_control FROM devices WHERE (host_id=? OR hub_host_id=?) AND id != ? "
             "AND status='available' AND serial_port IS NOT NULL AND serial_port != ''",
             (host_id, host_id, exclude_id),
         )
@@ -912,8 +915,21 @@ async def always_on_peers(
             continue
         if device_protected_hit(r, protected):
             continue
-        out[str(r["serial_port"])] = parent_hub_busid(r.get("hub_port_path"))
+        out[str(r["serial_port"])] = parent_hub_busid(_own_hub_port_path(r, host_id))
     return sorted(out.items())
+
+
+def _own_hub_port_path(row: dict[str, Any], host_id: str) -> str | None:
+    """The record's ``hub_port_path`` when it is a busid in *host_id*'s own sysfs.
+
+    ``hub_port_path`` belongs to the device's hub host (``hub_host_id``, else
+    ``host_id``). A DUT whose USB lives on another box (an esp-usbip-bridge
+    port, attached to this host as a USB/IP receiver) has a path from that
+    box's bus space, which never appears in this host's sysfs.
+    """
+    if (row.get("hub_host_id") or row.get("host_id")) != host_id:
+        return None
+    return row.get("hub_port_path")
 
 
 async def always_on_peer_nodes(
@@ -996,15 +1012,21 @@ async def list_reboot_required_hosts(db_path: str) -> list[str]:
 
 
 async def clear_host_recovered(db_path: str, host_id: str) -> None:
-    """Clear ONLY the wedge-flagged devices on *host_id* back to available + host up."""
+    """Clear ONLY the wedge-flagged devices on *host_id* back to available + host up.
+
+    "Wedge-flagged" covers both the wedge reason and the "host up, hub not
+    enumerated" reason a dark-hub power-up leaves (see
+    :func:`mark_host_up_hubs_dark`): a later whole power-up clears either.
+    """
     now = now_iso()
     async with get_db(db_path) as db:
         await db.execute(
             "UPDATE devices SET status='available', unavailable_kind=NULL, "
             "unavailable_reason=NULL, unavailable_since=NULL, retry_attempts=0, "
             "retry_after=NULL, last_checked_at=? "
-            "WHERE (host_id=? OR hub_host_id=?) AND unavailable_reason LIKE ?",
-            (now, host_id, host_id, WEDGED_REASON_PREFIX + "%"),
+            "WHERE (host_id=? OR hub_host_id=?) "
+            "AND (unavailable_reason LIKE ? OR unavailable_reason LIKE ?)",
+            (now, host_id, host_id, WEDGED_REASON_PREFIX + "%", HUB_DARK_REASON_PREFIX + "%"),
         )
         await db.execute(
             "UPDATE hosts SET status='available', last_seen_at=? WHERE id=?", (now, host_id)
@@ -1446,11 +1468,6 @@ async def reboot_host(
     )
 
 
-#: Prefix of the device ``unavailable_reason`` written when a host came back but
-#: a hub it needs stayed dark.
-HUB_DARK_REASON_PREFIX = "host up, hub not enumerated"
-
-
 async def mark_host_up_hubs_dark(
     db_path: str, host_id: str, result: PowerUpResult, *, retry_s: int = 300
 ) -> str:
@@ -1589,8 +1606,8 @@ async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
     protected = await host_protected_usb_paths(db_path, host_id)
     async with get_db(db_path) as db:
         cur = await db.execute(
-            "SELECT id, solenoid_channel, serial_port, hub_port_path, power_control "
-            "FROM devices WHERE host_id=? OR hub_host_id=?",
+            "SELECT id, host_id, hub_host_id, status, solenoid_channel, serial_port, "
+            "hub_port_path, power_control FROM devices WHERE host_id=? OR hub_host_id=?",
             (host_id, host_id),
         )
         rows = [dict(r) for r in await cur.fetchall()]
@@ -1609,7 +1626,11 @@ async def host_power_plan(db_path: str, host_id: str) -> HostPowerPlan:
             continue
         if node:
             nodes.append(node)
-        parent = parent_hub_busid(r.get("hub_port_path"))
+        # Only an available record on this host's own bus can name a hub that
+        # must enumerate here (a stale or bridge-side path would be a phantom).
+        if r.get("status") != "available":
+            continue
+        parent = parent_hub_busid(_own_hub_port_path(r, host_id))
         if parent and not parent.startswith("usb"):
             hubs.append(parent)
     return HostPowerPlan(

@@ -625,3 +625,99 @@ def test_live_topology_rpi_hil003_protects_hub_controller_and_expects_feed_hub()
     for dev in topo["devices"]:
         if (dev.get("host_id") or dev.get("hub_host_id")) == "rpi-hil003":
             assert device_protected_hit(dev, host["protected_usb_paths"]) is None, dev["id"]
+
+
+async def test_power_up_after_dark_hub_fixed_clears_the_devices(tmp_path, no_sleep) -> None:
+    """Dark hub -> devices keep a hub-dark reason; a later whole power-up clears
+    them even though the host is no longer reboot_required."""
+    db_path = await _wedged_db(tmp_path)
+    dark = hr.PowerUpResult(mode="cascade", expected_hubs=["1-1.1.1"], missing_hubs=["1-1.1.1"])
+    await hr.apply_power_up_result(db_path, "rpi-hil003", dark)
+    async with get_db(db_path) as db:
+        host = await (await db.execute("SELECT status FROM hosts")).fetchone()
+    assert host["status"] == "available"
+    whole = hr.PowerUpResult(mode="cascade", expected_hubs=["1-1.1.1"])
+    await hr.apply_power_up_result(db_path, "rpi-hil003", whole)
+    async with get_db(db_path) as db:
+        dev = await (await db.execute("SELECT status, unavailable_reason FROM devices")).fetchone()
+    assert dev["status"] == "available" and dev["unavailable_reason"] is None
+
+
+async def test_live_topology_derived_hubs_are_own_host_only(tmp_path) -> None:
+    """Seed the real run/topology.yaml: rpi-hil003 expects the ch0-fed hub, and no
+    host expects a hub named by a device whose USB lives on another box."""
+    db_path = str(tmp_path / "live.db")
+    await init_db(db_path)
+    await seed_topology(db_path, "run/topology.yaml")
+    async with get_db(db_path) as db:
+        hosts = [r["id"] for r in await (await db.execute(
+            "SELECT id FROM hosts WHERE COALESCE(transport,'ssh') NOT IN "
+            "('none','esp-usbip-bridge')")).fetchall()]
+        rows = [dict(r) for r in await (await db.execute(
+            "SELECT host_id, hub_host_id, hub_port_path FROM devices")).fetchall()]
+    for host_id in hosts:
+        plan = await hr.host_power_plan(db_path, host_id)
+        own = {
+            hr.parent_hub_busid(r["hub_port_path"])
+            for r in rows
+            if (r["hub_host_id"] or r["host_id"]) == host_id and r["hub_port_path"]
+        }
+        assert set(plan.derived_hubs) <= own, (host_id, plan.derived_hubs)
+    plan = await hr.host_power_plan(db_path, "rpi-hil003")
+    assert plan.derived_hubs == ["1-1.1.1"]
+    assert 0 not in dict(plan.channel_nodes)
+
+
+async def test_peer_on_another_box_has_no_local_parent(tmp_path) -> None:
+    db_path = str(tmp_path / "p.db")
+    await init_db(db_path)
+    async with get_db(db_path) as db:
+        await db.execute("INSERT INTO hosts (id, status) VALUES ('pi','available'),"
+                         "('bridge','available')")
+        await db.execute(
+            "INSERT INTO devices (id, host_id, hub_host_id, kind, status, hub_port_path, "
+            "serial_port) VALUES ('d1','pi','bridge','microcontroller','available','1-1.2',"
+            "'/dev/ttyACM0')"
+        )
+        await db.commit()
+    assert await hr.always_on_peers(db_path, "pi") == [("/dev/ttyACM0", None)]
+    assert (await hr.host_power_plan(db_path, "pi")).derived_hubs == []
+
+
+async def test_usbip_assign_refuses_a_protected_busid(feed_app) -> None:
+    client, app = feed_app
+    r = await client.post(
+        "/ui/usbip/assign",
+        data={"host_id": "rpi-hil003", "busid": "1-1.1.1.1", "device_id": "revtft"},
+        cookies=COOKIE,
+    )
+    assert "protected USB path" in r.text
+    async with get_db(app.state.db_path) as db:
+        row = await (await db.execute(
+            "SELECT hub_port_path FROM devices WHERE id='revtft'")).fetchone()
+    assert row["hub_port_path"] == "1-1.1.1.2"
+
+
+async def test_job_gate_refuses_a_port_override_on_a_protected_path(tmp_path) -> None:
+    from hil_controller.hosts.registry import RealHostRegistry, _UnmatchedAdapter
+
+    db_path, topo = await _seeded(tmp_path)
+    request = {
+        "script": "firmware-bench",
+        "target": {"device_id": "revtft"},
+        "params": {
+            "flash_serial_port": "/dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.1:1.0"
+        },
+    }
+    async with get_db(db_path) as db:
+        await db.execute(
+            "INSERT INTO jobs (id, state, request_json, created_at) VALUES "
+            "('j2','queued',?, '2026-12-09T00:00:00Z')",
+            (json.dumps(request),),
+        )
+        await db.commit()
+    reg = RealHostRegistry(str(topo), db_path)
+    await reg.refresh_from_db()
+    adapter = await reg.get_adapter("j2")
+    assert isinstance(adapter, _UnmatchedAdapter)
+    assert "protected USB path" in adapter.reason

@@ -317,6 +317,8 @@ async def power_up_host_route(request: Request, host_id: str, _auth: Auth) -> di
     plan = await host_recovery.host_power_plan(db_path, host_id)
     result = await host_recovery.power_up_host(transport, **plan.kwargs())
     body = {"host_id": host_id, **result.as_dict(), "recovery": None}
-    if row["status"] == "reboot_required":
+    if result.ok or row["status"] == "reboot_required":
+        # A whole tree clears wedge / dark-hub flags whatever the host status;
+        # a dark hub on a reboot_required host stops the reboot loop.
         body["recovery"] = await host_recovery.apply_power_up_result(db_path, host_id, result)
     return body

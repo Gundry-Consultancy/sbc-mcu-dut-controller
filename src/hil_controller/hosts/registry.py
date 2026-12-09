@@ -362,9 +362,21 @@ class RealHostRegistry(HostRegistry):
             # Gate: never start a job on a device that addresses one of its
             # host's protected_usb_paths (e.g. a smart hub's own controller):
             # flashing, opening or resetting it takes the whole hub down.
-            from hil_controller.usb_protection import device_record_refusal
+            from hil_controller.usb_protection import (
+                device_record_refusal,
+                host_protected_usb_paths,
+                params_protected_hit,
+                refusal,
+            )
 
             refused = await device_record_refusal(db, device)
+            if not refused:
+                hub_host = device.get("hub_host_id") or device.get("host_id") or host["id"]
+                hit = params_protected_hit(
+                    request.get("params") or {},
+                    await host_protected_usb_paths(self.db_path, str(hub_host)),
+                )
+                refused = refusal(f"job {job_id}", hit, str(hub_host)) if hit else None
             if refused:
                 log.error("job %s rejected: %s", job_id, refused)
                 return _UnmatchedAdapter(refused)

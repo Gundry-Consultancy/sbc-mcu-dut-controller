@@ -4752,6 +4752,15 @@ async def usbip_assign(
                     f'<div class="alert alert-error">device not found: {html.escape(device_id)}</div>',  # noqa: E501
                     status_code=200,
                 )
+        from hil_controller.usb_protection import device_record_refusal
+
+        refused = await device_record_refusal(
+            db, {"id": device_id, "hub_host_id": host_id, "hub_port_path": busid}
+        )
+        if refused:
+            return HTMLResponse(
+                f'<div class="alert alert-error">{html.escape(refused)}</div>', status_code=200
+            )
         await db.execute(
             "UPDATE devices SET hub_host_id = ?, hub_port_path = ? WHERE id = ?",
             (host_id, busid, device_id),

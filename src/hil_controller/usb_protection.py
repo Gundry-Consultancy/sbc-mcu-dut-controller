@@ -126,6 +126,31 @@ def stage_protected_hit(stage: Mapping[str, Any], protected: Iterable[str]) -> s
     return None
 
 
+def params_protected_hit(obj: Any, protected: Iterable[str], *, _depth: int = 0) -> str | None:
+    """Walk a job request's ``params`` (stages, nested steps, port overrides) for
+    any port-like key that addresses a protected path."""
+    protected = list(protected)
+    if not protected or _depth > 8:
+        return None
+    keys = set(STAGE_PATH_KEYS) | set(DEVICE_PATH_FIELDS)
+    if isinstance(obj, Mapping):
+        for key, value in obj.items():
+            if key in keys and isinstance(value, str):
+                hit = protected_hit(value, protected)
+                if hit:
+                    return f"params {key}={value} (protected {hit})"
+            if isinstance(value, (Mapping, list, tuple)):
+                hit = params_protected_hit(value, protected, _depth=_depth + 1)
+                if hit:
+                    return hit
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            hit = params_protected_hit(item, protected, _depth=_depth + 1)
+            if hit:
+                return hit
+    return None
+
+
 def refusal(what: str, hit: str, host_id: str | None = None) -> str:
     where = f" on {host_id}" if host_id else ""
     return (
