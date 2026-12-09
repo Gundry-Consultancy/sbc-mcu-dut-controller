@@ -1,0 +1,938 @@
+# Live HIL bench topology (Tachyon controller), tracked in the public repo.
+#
+# Canonical refresh: `POST /v1/topology/save` on the live controller writes the
+# runtime DB back into this file in place (it keeps a .bak-<timestamp> copy
+# beside it, which run/ ignores); then commit it. Live device status lives in
+# the DB; this file only seeds it at startup (HIL_TOPOLOGY_FILE).
+# No secrets here: hosts name ssh key *paths*, bridge tokens come from env vars.
+hosts:
+- id: rpi-displays
+  role: microcontroller-fleet
+  addr: 192.168.1.234
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-displays
+  capabilities:
+  - power-control
+  - mcp23017
+  - usbip-server
+  - cameras
+- id: rpi-hil001
+  role: sbc-fleet
+  addr: rpi-hil001
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  max_concurrent_jobs: 1
+  capabilities: []
+- id: rpi-hil002
+  role: sbc-fleet
+  addr: rpi-hil002
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  max_concurrent_jobs: 1
+  capabilities: []
+- id: rpi-hil003
+  role: microcontroller-fleet
+  addr: 192.168.1.180
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  capabilities:
+  - power-control
+  - mcp23017
+  - usbip-server
+  - cameras
+- id: rpi-hil004
+  role: sbc-fleet
+  addr: rpi-hil004
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  max_concurrent_jobs: 1
+  capabilities: []
+- id: rpi-hil005
+  role: sbc-fleet
+  addr: rpi-hil005
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  max_concurrent_jobs: 1
+  capabilities: []
+- id: rpi-hil006
+  role: sbc-fleet            # dual-role: also a microcontroller bench (Arduino DUTs +
+                             # solenoid-controlled USB hub + CSI camera), like rpi-displays
+  addr: 192.168.1.204
+  transport: ssh
+  ssh_user: pi
+  ssh_key_path: /etc/hil/keys/rpi-hil-fleet
+  max_concurrent_jobs: 1
+  capabilities:
+  - power-control           # Adafruit 8-ch solenoid driver (MCP23017 @ 0x20, i2c bus 1)
+  - mcp23017
+  - usbip-server
+  - cameras                 # CSI Camera Module 3 (imx708) -> csi-rpi-hil006 on :8080
+- id: localhost
+  role: sbc-fleet
+  addr: ""                    # the controller host (Particle Tachyon) itself
+  transport: local            # runs jobs/probes locally, not over SSH
+  ssh_user: pi
+  max_concurrent_jobs: 2
+  capabilities:
+  - linux
+  - python-snapper
+  - spi
+  - gpio
+  - eyespi-beret
+  - display-ili9341
+- id: tachyon-protomq
+  role: protomq-broker
+  addr: 127.0.0.1
+  transport: none             # protoMQ broker — no exec transport, not hardware-probed
+  capabilities: []
+- id: usbip-bridge-s31
+  role: microcontroller-fleet
+  addr: 192.168.1.147
+  transport: esp-usbip-bridge
+  capabilities: [power-control]
+- id: usbip-s31-d19bee        # S31 bridge, base MAC 1c:29:04:d1:9b:ee (Ethernet)
+  role: microcontroller-fleet
+  addr: usbip-s31-d19bee.local
+  transport: esp-usbip-bridge
+  capabilities: [usbip-server]
+- id: usbip-s31-d19c04        # S31 bridge (board A), base MAC 1c:29:04:d1:9c:04 (Wi-Fi free4all)
+  role: microcontroller-fleet
+  addr: usbip-s31-d19c04.local
+  transport: esp-usbip-bridge
+  capabilities: [usbip-server]
+cameras:
+- id: android-note9
+  host_id: rpi-hil002
+  source: http://192.168.1.249:8080/shot.jpg
+  kind: ip-webcam            # Android IP Webcam app — full-frame AF only (no focus window)
+  resolution: [3840, 2160]
+  model: IP Webcam Android
+  pool: public
+  status: available
+  notes: "Android Note 9 running IP Webcam app (hosted at the rpi-hil002 bench); covers the WipperSnapper Python SBC fleet (rpi-hil001\u2013006) and is positioned to frame the Particle Tachyon EYESPI Beret ILI9341 (device tachyon-ili9341). Bright-TFT manual sensor profile: manual_sensor=on, iso=524, exposure_ns=7170511 (so the lit panel is not blown out)."
+- id: csi-rpi-displays
+  host_id: rpi-hil003
+  source: http://192.168.1.180:8080/
+  kind: pi-camera-server     # tools/camera-server (picamera2) — supports windowed ROI AF
+  model: Arducam IMX519 16MP AF (rpi-hil003, ex rpi-displays)
+  pool: public
+  status: available
+  notes: Arducam IMX519 CSI camera + 32px NeoPixel ring (GPIO13, capped 40%) on rpi-hil003 (replaced rpi-displays 2026-11-27); tools/camera-server on :8080, AF via tuning/imx519-af-patch.py
+- id: csi-rpi-hil006
+  host_id: rpi-hil006
+  source: http://rpi-hil006:8080/
+  model: CSI Camera Module 3 (imx708, rpi-hil006)
+  resolution: [2304, 1296]
+  fps: 5
+  pool: public
+  status: available
+  notes: Raspberry Pi Camera Module 3 (imx708, autofocus) on rpi-hil006; served by tools/camera-server/server.py (picamera2 backend, --no-neopixel) on :8080. Native 4608x2592 via GET /?full=1.
+peripherals:
+- id: periph-rgb-lcd-16x2
+  kind: display
+  model: RGB Backlight Positive LCD 16x2
+  product_url: https://adafru.it/398
+  notes: 16x2 character LCD with positive RGB backlight; I2C/parallel interface
+- id: periph-eink-29-flex-mono
+  kind: display
+  model: 2.9in Flexible Monochrome eInk Display (296x128)
+  product_url: https://adafru.it/4262
+  specs:
+    resolution: "296x128"
+    controller: UC8151D
+    interface: SPI
+  notes: 296x128 flexible monochrome eInk display; UC8151D controller; SPI interface
+- id: periph-eink-37-mono
+  kind: display
+  model: 3.7in Monochrome eInk Bare Display (416x240)
+  product_url: https://adafru.it/6395
+  specs:
+    resolution: "416x240"
+    controller: UC8253
+    interface: SPI
+  notes: Bare black/white monochrome eInk panel; needs a driver/breakout; SPI interface
+- id: periph-eink-583-mono
+  kind: display
+  model: 5.83in Monochrome eInk Bare Display (648x480)
+  product_url: https://adafru.it/6397
+  specs:
+    resolution: "648x480"
+    controller: UC8179
+    interface: SPI
+  notes: Bare black/white monochrome eInk panel; needs a driver/breakout; SPI interface
+- id: periph-eink-42-mono
+  kind: display
+  model: 4.2in Monochrome / 4-Gray eInk Bare Display (400x300)
+  product_url: https://adafru.it/6381
+  specs:
+    resolution: "400x300"
+    controller: SSD1683
+    interface: SPI
+  notes: Bare black/white (or 4-gray) eInk panel; needs a driver/breakout; SPI interface; unattached
+- id: periph-eink-29-rbw
+  kind: display
+  model: 2.9in Red/Black/White eInk Breakout
+  product_url: https://adafru.it/1028
+  notes: Tri-color 2.9in eInk display breakout board; SPI interface
+- id: periph-oled-fw-128x32
+  kind: display
+  model: OLED FeatherWing 128x32
+  product_url: https://adafru.it/2900
+  notes: 128x32 monochrome OLED FeatherWing; I2C interface; SSD1306 driver
+- id: periph-alpha-fw-quad-green
+  kind: display
+  model: 0.54in Quad Alphanumeric FeatherWing (Green)
+  product_url: https://adafru.it/3129
+  notes: Quad 14-segment alphanumeric display FeatherWing; I2C/HT16K33 driver
+- id: periph-tft-ili9341-24
+  kind: display
+  model: 2.4in 18-bit color TFT LCD (ILI9341 240x320)
+  product_url: https://adafru.it/2478
+  specs:
+    resolution: "240x320"
+    controller: ILI9341
+    interface: SPI
+  notes: 2.4in 240x320 SPI TFT (ILI9341 driver), wired to the Particle Tachyon via
+    the Adafruit EYESPI Pi Beret (bus0, CS=D8, DC=D25, RST=D27). The device under
+    test for the WipperSnapper-Python display HIL suite (panel "2.4-240x320").
+- id: periph-pyportal-tft
+  kind: display
+  model: PyPortal Integrated TFT (320x240)
+  product_url: https://adafru.it/4116
+  notes: 3.2in 320x240 TFT display integrated into PyPortal board; ILI9341 driver
+- id: periph-tft-13-240x240
+  kind: display
+  model: 1.3in 240x240 TFT LCD Breakout
+  product_url: https://adafru.it/4313
+  notes: 1.3in 240x240 color TFT LCD breakout; SPI/ST7789 driver
+- id: periph-oled-091-stemma
+  kind: display
+  model: 0.91in 128x32 Monochrome OLED (STEMMA QT)
+  product_url: https://adafru.it/4440
+  notes: 0.91in 128x32 monochrome OLED breakout with STEMMA QT; I2C/SSD1306 driver
+- id: periph-oled-fw-128x64
+  kind: display
+  model: OLED FeatherWing 128x64 (STEMMA QT)
+  product_url: https://adafru.it/4650
+  notes: 128x64 monochrome OLED FeatherWing with STEMMA QT; I2C/SSD1306 driver
+- id: periph-eink-29-gray-fw
+  kind: display
+  model: 2.9in Grayscale eInk FeatherWing
+  product_url: https://adafru.it/4777
+  notes: 2.9in grayscale eInk display FeatherWing; SPI interface
+- id: periph-eink-154-tricolor
+  kind: display
+  model: 1.54in Tri-Color eInk 200x200
+  product_url: https://adafru.it/4868
+  notes: 1.54in tri-color (red/black/white) eInk display breakout; SPI interface
+- id: periph-feather-esp32s2-tft-display
+  kind: display
+  model: Feather ESP32-S2 TFT Integrated Display (240x135)
+  product_url: https://adafru.it/5300
+  notes: 1.14in 240x135 color TFT integrated into Feather ESP32-S2 TFT board; SPI/ST7789
+    driver
+- id: periph-feather-esp32s3-tft-display
+  kind: display
+  model: Feather ESP32-S3 TFT Integrated Display (240x135)
+  product_url: https://adafru.it/5483
+  notes: 1.14in 240x135 color TFT integrated into Feather ESP32-S3 TFT board; SPI/ST7789
+    driver
+- id: periph-feather-esp32s3-revtft-display
+  kind: display
+  model: Feather ESP32-S3 Reverse TFT Integrated Display (240x135)
+  product_url: https://adafru.it/5691
+  notes: 1.14in 240x135 color TFT (reverse-mounted) integrated into Feather ESP32-S3
+    Reverse TFT board; SPI/ST7789 driver
+devices:
+  # --- Particle Tachyon controller-host display bench (WipperSnapper-Python) ---
+  # The controller host (localhost, transport: local) runs the WipperSnapper-Python
+  # client itself (python-snapper) and drives a real ILI9341 over /dev/spidev0.0 via
+  # the EYESPI Pi Beret. Framed by android-note9; ROI calibrated for tachyon-ili9341.
+  # pytest-suite jobs target this device (see examples/wippersnapper-python/job-tachyon.json).
+
+  - id: tachyon-ili9341
+    host_id: localhost
+    kind: sbc
+    model: "Particle Tachyon (EYESPI Beret + ILI9341)"
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper, spi, gpio, eyespi-beret, display-ili9341]
+    build_target: tachyon-ili9341
+    status: available
+    camera_id: android-note9
+    peripheral_ids: [periph-tft-ili9341-24]
+    # ILI9341 2.2" 240x320 on EYESPI Pi Beret: SPI bus0, CS=D8, DC=D25, RST=D27.
+    # build_target tag is what GET /v1/targets keys off for the CI availability check.
+
+  # --- WipperSnapper Python SBC fleet (monitored by android-note9 IP webcam) ---
+
+  - id: rpi-hil001-pi5-a
+    host_id: rpi-hil001
+    kind: sbc
+    model: pi5
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper]
+    status: available
+    camera_id: android-note9
+
+  # 3.7" UC8253 mono eInk DUT on the Pi Zero W (ARMv6 — too weak for node, so
+  # pytest-suite jobs here run protomq on the controller: params.protomq.launch_on=controller).
+  - id: rpi-hil002-zerow-a
+    host_id: rpi-hil002
+    kind: sbc
+    model: pi5
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper, spi, gpio, display-uc8253]
+    status: available
+    camera_id: android-note9
+    peripheral_ids: [periph-eink-37-mono]
+
+  - id: rpi-hil003-pi5-a
+    host_id: rpi-hil003
+    kind: sbc
+    model: pi5
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper]
+    status: unavailable
+    camera_id: android-note9
+
+  # 5.83" UC8179 mono eInk DUT on the Pi 4 (can run node, but pytest-suite jobs
+  # use the controller-protomq path too for parity with the Zero W combo).
+  - id: rpi-hil004-pi4-a
+    host_id: rpi-hil004
+    kind: sbc
+    model: pi5
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper, spi, gpio, display-uc8179]
+    status: available
+    camera_id: android-note9
+    peripheral_ids: [periph-eink-583-mono]
+
+  - id: rpi-hil005-pi5-a
+    host_id: rpi-hil005
+    kind: sbc
+    model: pi5
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper]
+    status: available
+    camera_id: android-note9
+
+  - id: rpi-hil006-pi4-a
+    host_id: rpi-hil006
+    kind: sbc
+    model: pi4
+    pool: wippersnapper-python
+    capabilities: [linux, python-snapper]
+    status: available
+    camera_id: android-note9
+    peripheral_ids: [periph-eink-29-flex-mono]
+
+  # --- WipperSnapper Arduino display-test bench (monitored by csi-rpi-displays CSI camera) ---
+  # 2026-11-27: rpi-displays (Pi Zero 2 W) died; this same hub + DUTs + Arducam IMX519 camera now
+  # hang off rpi-hil003 (192.168.1.180, Pi Zero 2 W, dwc2, vhci-hcd not loaded so the bench is bus 1).
+  # Solenoid probe 2026-11-27 (turn_off + sysfs diff): ch0 1-1.1.1 Feather S3 RevTFT 8123 | ch1 1-1.1.2
+  # QT Py S3 N4R2 8143 | ch2 1-1.1.3 Metro S2 80df | ch3 1-1.1.4 Feather S2 80eb | ch4 1-1.2 QT Py S3
+  # NoPSRAM 8119 | ch5 1-1.3 Huzzah32 CP2104 022AF71E | ch6 1-1.4 Pico W E6614104030F7A24 | ch7 none.
+  # 2026-12-09: ch0 now powers a 10-port CH334 hub at 1-1.1.1; the RevTFT is at 1-1.1.1.2 and the
+  # Feather S2 TFT at 1-1.1.1.6 behind it (neither has its own solenoid_channel). The ch0 entry above is history.
+  # Camera probe 2026-11-27: ch4 QT Py drives eink-29-rbw (available); ch1 QT Py = qtpy-oled-091-stemma by USB only (held unavailable); esp32s3-tft not on USB.
+  # Each device is an MCU board running WipperSnapper Arduino firmware.
+  # Product QR identifier refers to the display peripheral product page.
+  # ROI calibration data sourced from tyeth/protomq PR #1 (board_calibration.json).
+
+  # Solenoid channel <-> USB port map is AUTHORITATIVE per the 2026-06-12
+  # solenoid probe (~/turn_off.sh <ch> on rpi-displays + sysfs USB before/after
+  # diff). See vendor/hil-detection/references/hardware.md "Confirmed Channel Map".
+  #   ch0 -> 1-1.1.1.4  239a:8123  Feather ESP32-S3 Reverse TFT  (ch0 powers the 1-1.1.1 sub-hub)
+  #   ch1 -> 1-1.1.2    239a:811d  Feather ESP32-S3 TFT
+  #   ch2 -> 1-1.1.3    239a:80df  Metro ESP32-S2
+  #   ch3 -> 1-1.1.4    239a:80eb  Feather ESP32-S2  (MCU confirmed; peripheral unverified)
+  #   ch4 -> 1-1.2      239a:8143  QT Py ESP32-S3
+  #   ch5 -> 1-1.3      10c4:ea60  Huzzah32 (CP2104, ser 022AF71E)
+  #   ch6 -> 1-1.4      239a:8120  Pico W (ser E6614104030F7A24)
+  #   ch7 -> (no device)
+  # Boards below WITHOUT a solenoid_channel/hub_port_path are NOT on the bench
+  # bus as of 2026-06-12 (PyPortal, both eink feathers, oled-fw-128x32,
+  # tft-13-240, esp32s2-tft) — re-probe when re-seated.
+
+  - id: mcu-metro-lcd-16x2
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Metro ESP32-S2"            # confirmed ch2 (solenoid probe 2026-06-12)
+    hub_port_path: "1-1.1.3"
+    solenoid_channel: 2
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c, spi]
+    usb: { vid: "239a", pid: "80df" }
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/398"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.3:1.0
+    peripheral_ids: [periph-rgb-lcd-16x2]
+
+  - id: mcu-feather-eink-29-rbw
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "QT Py ESP32-S3 No PSRAM"  # camera-confirmed 2026-11-27: ch4 @ 1-1.2 QT Py (239a:8119) goes dark when ch4 is off; white FPC to the 2.9in RBW eInk
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, spi]
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/1028"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.2:1.0
+    hub_port_path: 1-1.2
+    solenoid_channel: 4
+    build_target: qtpy_esp32s3
+    peripheral_ids: [periph-eink-29-rbw]
+
+  - id: mcu-feather-oled-fw-128x32
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Feather ESP32-S3"          # per feather-s3-ssd1306-128x32-demo
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c]
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/2900"
+    peripheral_ids: [periph-oled-fw-128x32]
+
+  - id: mcu-feather-alpha-fw-quad
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Feather ESP32-S2"          # confirmed ch3 MCU (solenoid probe 2026-06-12); enumerates 239a:80eb "Feather ESP32-S2". Peripheral (quad alphanumeric) not camera-verified.
+    hub_port_path: "1-1.1.4"
+    solenoid_channel: 3
+    usb: { vid: "239a", pid: "80eb" }
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c]
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/3129"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.4:1.0
+    peripheral_ids: [periph-alpha-fw-quad-green]
+
+  - id: mcu-pyportal
+    host_id: rpi-hil006                 # moved to the stable Pi4 (xhci) 2026-06-21
+    hub_host_id: rpi-hil006
+    hub_port_path: "1-1.2.1.4"          # port on rpi-hil006's hub = solenoid ch3
+    solenoid_channel: 3                 # ch3 cuts this port's power (mapped via dmesg)
+    kind: microcontroller
+    model: "PyPortal M4 Titano"
+    flasher: uf2-msc                    # SAMD51 → UF2-MSC: 1200-touch HAMMER into the PORTALBOOT bootloader, copy .uf2 (bossac=Adafruit fork is the alt; Debian's SAMD51 write is broken)
+    build_target: adafruit_pyportal_m4_titano   # WipperSnapper PIO env; GET /v1/targets keys off this
+    serial_port: "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2.1.4:1.0"
+    pool: public
+    capabilities: [arduino, wippersnapper, samd51, wifi-airlift, spi, i2c, tft-display]
+    usb: { vid: "239a", pid: "8053" }  # WipperSnapper application PID; CP=8054, UF2=0035
+    usb_serial: "F1DF00AE5346513551202020FF171730"
+    status: available
+    camera_id: csi-rpi-hil006
+    qr_identifier: "https://adafru.it/4116"
+    peripheral_ids: [periph-pyportal-tft]
+
+  - id: mcu-feather-tft-13-240
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Feather ESP32-S3"          # guess (Adafruit WiFi feather, SPI TFT)
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, spi]
+    status: unavailable
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/4313"
+    peripheral_ids: [periph-tft-13-240x240]
+
+  - id: mcu-qtpy-oled-091-stemma
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "QT Py ESP32-S3 (4MB Flash 2MB PSRAM)"  # rpi-hil003 ch1 @ 1-1.1.2 matched by USB PID 239a:8143 (2026-11-27); not camera-confirmed (board/OLED not in frame)
+    hub_port_path: "1-1.1.2"
+    solenoid_channel: 1
+    serial_port: "/dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.2:1.0"
+    msc_filter: "usb-0:1.2:"
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c, stemma-qt]
+    usb: { vid: "239a", pid: "8143" }
+    status: unavailable
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/4440"
+    build_target: qtpy_esp32s3_n4r2
+    peripheral_ids: [periph-oled-091-stemma]
+
+  - id: mcu-feather-oled-fw-128x64
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Huzzah32 ESP32 Feather v1" # confirmed ch5 @ 1-1.3 (solenoid probe 2026-06-12); CP2104 UART bridge
+    hub_port_path: "1-1.3"
+    solenoid_channel: 5
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, uart-bridge-cp2104, i2c]
+    usb: { vid: "10c4", pid: "ea60" }
+    usb_serial: "022AF71E"
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/4650"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.3:1.0
+    peripheral_ids: [periph-oled-fw-128x64]
+
+  - id: mcu-feather-eink-29-gray-fw
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Feather ESP32 V2"          # guess (Adafruit WiFi feather, SPI eInk)
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, spi]
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/4777"
+    peripheral_ids: [periph-eink-29-gray-fw]
+
+  - id: mcu-pico-eink-154-tricolor
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Raspberry Pi Pico W"       # confirmed ch6 @ 1-1.4 (solenoid probe 2026-06-12); RP2040 with WiFi
+    hub_port_path: "1-1.4"
+    solenoid_channel: 6
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, rp2040, spi]
+    usb: { vid: "239a", pid: "8120" }  # CircuitPython composite; BOOTSEL=2e8a:0003
+    usb_serial: "E6614104030F7A24"
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/4868"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.4:1.0
+    bootsel_inverted: true
+    peripheral_ids: [periph-eink-154-tricolor]
+
+  - id: mcu-feather-esp32s2-tft
+    host_id: rpi-hil003
+    hub_port_path: "1-1.1.1.6"
+    kind: microcontroller
+    model: "Feather ESP32-S2 TFT"      # integrated MCU+TFT
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, spi, i2c, tft-display]
+    usb_serial: "487F30DE7928"
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/5300"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.6:1.0
+    peripheral_ids: [periph-feather-esp32s2-tft-display]
+
+  - id: mcu-feather-esp32s3-tft
+    host_id: rpi-hil003
+    kind: microcontroller
+    model: "Feather ESP32-S3 TFT"  # integrated MCU+TFT; visible on the bench (label 5483) but not on rpi-hil003 USB 2026-11-27 - reconnect
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, spi, i2c, tft-display]
+    usb: { vid: "239a", pid: "811d" }
+    status: unavailable
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/5483"
+    peripheral_ids: [periph-feather-esp32s3-tft-display]
+
+  - id: mcu-feather-esp32s3-revtft
+    host_id: rpi-hil003
+    hub_port_path: "1-1.1.1.2"
+    kind: microcontroller
+    model: "Feather ESP32-S3 Reverse TFT"  # 2026-12-09: behind the 10-port CH334 hub at 1-1.1.1 on rpi-hil003; ch0 powers that whole hub, so no solenoid_channel of its own (was ch0 @ 1-1.1.1 directly, solenoid probe 2026-11-27; earlier 1-1.1.1.4 on rpi-displays). integrated MCU+TFT; reverse-tft-s3-demo
+    usb: { vid: "239a", pid: "8123" }
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, spi, i2c, tft-display]
+    status: available
+    camera_id: csi-rpi-displays
+    qr_identifier: "https://adafru.it/5691"
+    serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.2:1.0
+    peripheral_ids: [periph-feather-esp32s3-revtft-display]
+
+  # rpi-hil006 bench probed 2026-06-17 (MCP23017 @ 0x20, i2c bus 1):
+  #   ch0 -> usb-0:1.2.1.1  239a:8143  QT Py ESP32-S3 N4R2     (native USB-Serial/JTAG)
+  #   ch5 -> usb-0:1.2.1.3  10c4:ea60  Feather HUZZAH ESP8266  (CP2104 bridge, ser 028570A4)
+  - id: mcu-qtpy-esp32s3-n4r2-hil006
+    host_id: rpi-hil006
+    hub_host_id: rpi-hil006
+    kind: microcontroller
+    model: "Adafruit QT Py ESP32-S3 (N4R2: 4MB Flash, 2MB PSRAM)"
+    hub_port_path: "1-1.2.1.1"   # sysfs USB node (matches DB); by-path usb-0:1.2.1.1
+    solenoid_channel: 0          # re-enabled 2026-06-22: turn_off.sh 0 / turn_on.sh 0 verified
+                                 # reliable (3x clean recoveries). Needed so firmware-bench can
+                                 # power-cycle-recover this native-USB-JTAG board into the ROM
+                                 # download window (CircuitPython/wedged states can't be reset
+                                 # over the CDC; only a power cut + immediate JTAG-reset catches).
+    flasher: esptool
+    usb: { vid: "239a", pid: "8143" }
+    serial_port: "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2.1.1:1.0"
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c, spi]
+    status: available
+    build_target: qtpy_esp32s3_n4r2
+    camera_id: csi-rpi-hil006
+    # build_target (qtpy_esp32s3_n4r2) lives in the DB (operator-set, not topology-seeded).
+
+  # Pico W + Raspberry Pi Debug Probe (CMSIS-DAP, ser E6654854576EB830, UART ttyACM6, 1-1.2.1.4)
+  # on rpi-hil006, USB port 1-1.2.2 (probed 2026-10-14). ADG729 strand-mux channel 0.
+  # No flasher stage for SWD/openocd yet: flash by hand via the Debug Probe.
+  - id: mcu-pico-w-hil006
+    host_id: rpi-hil006
+    kind: microcontroller
+    model: "Raspberry Pi Pico W"
+    hub_port_path: "1-1.2.2"
+    pool: public
+    usb: { vid: "2e8a", pid: "f00a" }
+    usb_serial: "E663AC91D3444127"
+    serial_port: "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2.2:1.0"
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, rp2040, i2c]
+    solenoid_channel: 4
+    status: available
+
+  - id: mcu-feather-huzzah-esp8266-hil006
+    host_id: rpi-hil006
+    hub_host_id: rpi-hil006
+    kind: microcontroller
+    model: "Adafruit Feather HUZZAH ESP8266"   # 2026-06-17: esptool -> ESP8266 4MB, CP2104 bridge
+    hub_port_path: "1-1.2.3"     # Port 3 of the 1-1.2 hub (by-path usb-0:1.2.3); reverify if probe drifts
+    solenoid_channel: 5          # clean-baseline sweep mapping; not yet in CI so low-risk
+    flasher: esptool             # CP2104 DTR/RTS -> EN/GPIO0, so esptool hard_reset works
+    usb: { vid: "10c4", pid: "ea60" }
+    usb_serial: "028570A4"
+    serial_port: "/dev/serial/by-id/usb-Silicon_Labs_CP2104_USB_to_UART_Bridge_Controller_028570A4-if00-port0"
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, uart-bridge-cp2104]
+    status: available
+    camera_id: csi-rpi-hil006
+    # build_target (huzzah — WipperSnapper PIO env / feather_esp8266 platform) set via the inventory UI.
+
+  - id: mcu-lilygo-tdisplay-s3-hil006
+    host_id: rpi-hil006
+    hub_host_id: rpi-hil006
+    kind: microcontroller
+    model: "LilyGo T-Display-S3"
+    hub_port_path: "1-1.2.4"     # by-path usb-0:1.2.4; sysfs node 1-1.2.4, 303a:1001 in ROM
+    solenoid_channel: 6     # MCP23017 hub ch6 powers port 1.2.4 (verified off/on 2026-06-24)
+    flasher: esptool
+    usb: { vid: "303a", pid: "1001" }   # native USB-Serial/JTAG ROM id; changes to 239a:xxxx in WS app mode
+    serial_port: "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2.4:1.0"
+    pool: public
+    capabilities: [arduino, wippersnapper, wifi, native-cdc, i2c, spi, tft-display]
+    status: unavailable     # removed from the fleet 2026-10-02 (tyeth); strand route dropped too
+    camera_id: csi-rpi-hil006
+    # i8080 8-bit parallel ST7789 170x320 on-board display; WS firmware PR adafruit#936.
+    # No solenoid_channel mapped for port 1.2.4 yet; native-USB-JTAG board flashes from ROM via esptool.
+
+  - id: tachyon-runner-a
+    host_id: localhost
+    kind: sbc
+    model: particle-tachyon
+    capabilities: [linux, python-snapper, spi, gpio, eyespi-beret, display-ili9341]
+    pool: wippersnapper-python
+
+  - id: mcu-pico2w-usbip-s31
+    host_id: localhost
+    kind: microcontroller
+    model: Raspberry Pi Pico 2 W
+    pool: bridge-uat
+    power_control: bridge-port
+    hub_host_id: usbip-bridge-s31
+    hub_port_path: 1-1.3.1
+    usb: { vid: "1209", pid: "000c" }
+  - id: mcu-metro-esp32p4-usbip-s31
+    host_id: rpi-hil006
+    kind: microcontroller
+    model: Adafruit Metro ESP32-P4
+    pool: bridge-uat
+    flasher: esptool
+    hub_host_id: usbip-bridge-s31
+    hub_port_path: 1-1.1
+    usb_serial: 60:55:F9:F9:91:07
+
+# --- I2C analog strand-mux + air-quality strand on rpi-hil006 (added 2026-07-01) ---
+# The ADG729 analog strand-mux (sbc-dut-analog-mux-api box) routes the shared
+# air-quality strand's SDA/SCL to one DUT at a time. See docs: strand-mux feature.
+  - id: mcu-s31-d19c04-on-s31-d19bee   # board A as a DUT on the d19bee root port
+    host_id: localhost
+    hub_host_id: usbip-s31-d19bee
+    hub_port_path: "1-1"
+    kind: microcontroller
+    model: esp32-s31
+    flasher: esptool
+    pool: bridge-rescue          # never a generic bridge-uat target: it is a live bridge
+    usb: { vid: "10c4", pid: "ea60" }
+    usb_serial: 7acdcb62bcbcf011a6b3107148e9de0f
+  # Feather ESP32 V2 (CH9102) on S31 bridge d07a04 port 1-1.2 (added 2026-11-26, tyeth):
+  # first DUT for Brent's per-class protoMQ HIL harness.
+  - id: mcu-feather-esp32-v2-usbip-s31
+    host_id: rpi-hil006
+    kind: microcontroller
+    model: "Adafruit Feather ESP32 V2"
+    pool: bridge-uat
+    flasher: esptool
+    hub_host_id: usbip-bridge-s31
+    hub_port_path: 1-1.2
+    usb: { vid: "1a86", pid: "55d4" }
+    usb_serial: 5A6C041464
+auxes:
+  - id: mux-hil006
+    kind: i2c_strand_mux
+    model: adg729
+    interface: "http://192.168.1.155:8080"
+    capabilities: [i2c-strand-mux]
+    pool: public
+    status: available
+  - id: android-note9
+    kind: camera
+    model: IP Webcam Android
+    interface: http://192.168.1.249:8080/shot.jpg
+    observability: snapshot
+  - id: tachyon-ili9341
+    kind: display
+    model: ili9341-240x320
+    capabilities: [display, spi, tft]
+    interface: spi
+    observability: protomq
+# ── strands: backported from the live DB via GET /v1/topology/export on 2026-10-02
+#    (inventory verified that day from the QT Py N4R2 over ADG729 ch2; see hil-bench-tools)
+strands:
+- id: strand-hil006-air
+  mux_aux: mux-hil006
+  mux_group: muxA
+  tca_address: 0x77
+  pool: public
+  status: available
+  notes: 'air-quality strand: PMSA003i (direct bus) + SGP41 (on-strand TCA ch0)'
+  components:
+  - id: strand-hil006-air-apds9999
+    model: apds9999
+    address: 0x52
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:light
+    - sensor:proximity
+    notes: null
+  - id: strand-hil006-air-as7331
+    model: as7331
+    address: 0x74
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:uv
+    - sensor:raw
+    notes: null
+  - id: strand-hil006-air-bme280
+    model: bme280
+    address: 0x76
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:humidity
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-bmp280
+    model: bmp280
+    address: 0x76
+    tca_channel: 2
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-bmp388
+    model: bmp388
+    address: 0x76
+    tca_channel: 4
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-bmp580
+    model: bmp580
+    address: 0x47
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-bmp581
+    model: bmp581
+    address: 0x46
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-bmp585
+    model: bmp585
+    address: 0x47
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-ds2484
+    model: ds2484
+    address: 0x18
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:ambient-temp
+    - onewire
+    notes: null
+  - id: strand-hil006-air-ens160
+    model: ens160
+    address: 0x53
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:eco2
+    - sensor:tvoc
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-hdc302x
+    model: hdc302x
+    address: 0x45
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:ambient-temp
+    - sensor:humidity
+    notes: null
+  - id: strand-hil006-air-lps28dfw
+    model: lps28dfw
+    address: 0x5C
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-max44009
+    model: max44009
+    address: 0x4A
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:lux
+    notes: null
+  - id: strand-hil006-air-pmsa003i
+    model: pmsa003i
+    address: 0x12
+    tca_channel: null
+    ws_types: []
+    capabilities:
+    - sensor:pm10
+    - sensor:pm25
+    - sensor:pm100
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-scd30
+    model: scd30
+    address: 0x61
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:co2
+    - sensor:ambient-temp
+    - sensor:humidity
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-sgp30
+    model: sgp30
+    address: 0x58
+    tca_channel: null
+    ws_types: []
+    capabilities:
+    - sensor:eco2
+    - sensor:tvoc
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-sgp40
+    model: sgp40
+    address: 0x59
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:voc
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-sgp41
+    model: sgp41
+    address: 0x59
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:voc
+    - sensor:nox
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-spa06_003
+    model: spa06_003
+    address: 0x76
+    tca_channel: 7
+    ws_types: []
+    capabilities:
+    - sensor:pressure
+    - sensor:ambient-temp
+    - sensor:altitude
+    notes: null
+  - id: strand-hil006-air-stcc4
+    model: stcc4
+    address: 0x64
+    tca_channel: 0
+    ws_types: []
+    capabilities:
+    - sensor:co2
+    - sensor:ambient-temp
+    - sensor:humidity
+    - air-quality
+    notes: null
+  - id: strand-hil006-air-tmp119
+    model: tmp119
+    address: 0x48
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:ambient-temp
+    notes: null
+  - id: strand-hil006-air-vcnl4030
+    model: vcnl4030
+    address: 0x60
+    tca_channel: 1
+    ws_types: []
+    capabilities:
+    - sensor:light
+    - sensor:proximity
+    notes: null
+  - id: strand-hil006-air-vcnl4200
+    model: vcnl4200
+    address: 0x51
+    tca_channel: null
+    ws_types: []
+    capabilities:
+    - sensor:light
+    - sensor:proximity
+    notes: null
+  routes:
+  - device: mcu-pico-w-hil006      # Pico W (+ Debug Probe), ADG729 port 0 (was the Pi Zero W)
+    channel: 0
+  - device: mcu-feather-huzzah-esp8266-hil006
+    channel: 1
+  - device: mcu-qtpy-esp32s3-n4r2-hil006
+    channel: 2
+  - device: rpi-hil006-pi4-a
+    channel: 3
+connections:
+- aux: tachyon-ili9341
+  device: tachyon-runner-a

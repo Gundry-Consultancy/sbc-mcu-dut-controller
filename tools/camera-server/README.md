@@ -28,7 +28,7 @@ Pi CSI host (e.g. rpi-displays):
 
 ```bash
 sudo apt install -y python3-picamera2
-git clone https://github.com/Gundry-Consultancy/usbip-hil-controller.git ~/usbip-hil-controller
+git clone https://github.com/Gundry-Consultancy/sbc-mcu-dut-controller.git ~/usbip-hil-controller
 
 # IMX519 only: graft the AF block into libcamera's tuning file. Upstream
 # omits it even though the IPA library has the AF algorithm compiled in.
