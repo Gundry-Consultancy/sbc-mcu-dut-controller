@@ -199,6 +199,105 @@ def test_build_stages_no_protomq_or_bootlog_for_flash_only(tmp_path: Path) -> No
     assert "print_boot_log" not in types
 
 
+def test_build_stages_launches_protomq_for_littlefs_secrets(tmp_path: Path) -> None:
+    # A flash that merges LittleFS secrets needs the broker before it runs.
+    a = _adapter(
+        tmp_path,
+        stages=[
+            {"type": "enter_bootloader"},
+            {"type": "erase", "before": "no_reset", "after": "no_reset"},
+            {"type": "flash", "offset": "0x0", "littlefs_secrets": True},
+            {"type": "power_cycle"},
+        ],
+    )
+    types = [s["type"] for s in a._build_stages(log_port="/dev/serial/by-id/x")]
+    assert types.index("erase") < types.index("launch_protomq") < types.index("flash")
+    # ...and a standalone write_secrets_littlefs with no flash before it.
+    b = _adapter(tmp_path, stages=[{"type": "write_secrets_littlefs"}, {"type": "power_cycle"}])
+    types = [s["type"] for s in b._build_stages(log_port="")]
+    assert types.index("launch_protomq") < types.index("write_secrets_littlefs")
+    # An external broker (io_url on the stage) needs no local protomq.
+    c = _adapter(
+        tmp_path,
+        stages=[{"type": "flash", "littlefs_secrets": True, "io_url": "io.adafruit.com"}],
+    )
+    assert "launch_protomq" not in [s["type"] for s in c._build_stages(log_port="")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("param", "mac", "want"),
+    [
+        (None, None, "off"),  # default: nothing recorded = no extra esptool session
+        (None, "cc:db:a7:0c:73:a0", "enforce"),  # default with a recorded MAC
+        ("observe", None, "observe"),
+        ("off", "cc:db:a7:0c:73:a0", "off"),
+        (True, None, "enforce"),
+    ],
+)
+async def test_verify_identity_param_reaches_the_stage_context(
+    tmp_path: Path, _patch_collaborators, param: Any, mac: str | None, want: str
+) -> None:
+    over = {} if param is None else {"verify_identity": param}
+    a = _adapter(tmp_path, **over)
+    if mac:
+        a.device["mac"] = mac
+    a.bind_runtime(emit=AsyncMock(), db_path=None, job_id="job-1")
+    try:
+        await a.flash({"kind": "firmware-bin"})
+        assert _patch_collaborators["ctx"].verify_identity == want
+    finally:
+        await a.release()
+
+
+@pytest.mark.asyncio
+async def test_verify_identity_rejects_unknown_values(tmp_path: Path) -> None:
+    a = _adapter(tmp_path, verify_identity="paranoid")
+    a.bind_runtime(emit=AsyncMock(), db_path=None, job_id="job-1")
+    try:
+        with pytest.raises(fb.StageError, match="verify_identity must be one of"):
+            await a.flash({"kind": "firmware-bin"})
+    finally:
+        await a.release()
+
+
+def _pr1014_stages() -> list[dict[str, Any]]:
+    import json
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "mcp" / "pr1014-i2c.json"
+    doc = json.loads(path.read_text())
+    return (doc.get("params") or doc)["stages"]
+
+
+def test_build_stages_routes_a_ci_callers_msc_secrets_to_littlefs(tmp_path: Path) -> None:
+    """M4: an unchanged caller (examples/mcp/pr1014-i2c.json, write_secrets_msc)
+    on a Huzzah32 gets its secrets merged into the flash as LittleFS."""
+    a = _adapter(tmp_path, stages=_pr1014_stages())
+    a.device = {**a.device, "model": "Huzzah32 ESP32 Feather v1"}
+    stages = a._build_stages(log_port="/dev/serial/by-id/x")
+    types = [s["type"] for s in stages]
+    assert "write_secrets_msc" not in types
+    flash = next(s for s in stages if s["type"] == "flash")
+    assert flash["littlefs_secrets"] is True
+    assert types.index("launch_protomq") < types.index("flash")
+    assert types.count("power_cycle") == 1
+    assert types.index("start_serial_log") < types.index("power_cycle")
+    # The same caller on a USB-drive board is untouched...
+    b = _adapter(tmp_path, stages=_pr1014_stages())
+    b.device = {**b.device, "model": "QT Py ESP32-S3 No PSRAM"}
+    assert "write_secrets_msc" in [s["type"] for s in b._build_stages(log_port="")]
+    # ...and secrets_storage: msc pins the USB drive on any board.
+    c = _adapter(tmp_path, stages=_pr1014_stages(), secrets_storage="msc")
+    c.device = {**c.device, "model": "Huzzah32 ESP32 Feather v1"}
+    assert "write_secrets_msc" in [s["type"] for s in c._build_stages(log_port="")]
+
+
+def test_build_stages_rejects_unknown_secrets_storage(tmp_path: Path) -> None:
+    a = _adapter(tmp_path, stages=_pr1014_stages(), secrets_storage="fat32")
+    with pytest.raises(fb.StageError, match="secrets_storage must be one of"):
+        a._build_stages(log_port="")
+
+
 def test_anon_io_cred_from_job_id() -> None:
     full = "11f079bb-67e9-4a21-af8c-851cc8783449"
     assert FirmwareBenchAdapter.anon_io_cred(full) == "11f079bb67e94a21"

@@ -43,7 +43,14 @@ METRO = {
     "hub_port_path": BUSID,
     "solenoid_channel": 2,
     "serial_port": BY_PATH,
+    # Recorded identity: firmware-bench enforces it before the first write
+    # (verify_identity auto), so these tests run the production path.
+    "mac": "60:55:f9:da:ba:72",
 }
+#: What the fake esptool prints for ``read-mac`` (the board above).
+METRO_READ_MAC = (
+    "Chip type:          ESP32-S2FNR2 (revision v0.0)\nMAC:                60:55:f9:da:ba:72\n"
+)
 
 # USB identities as sysfs shows them
 APP = ("239a", "80df", ["02", "0a", "08"])  # WipperSnapper: CDC + MSC
@@ -111,15 +118,30 @@ class BenchPi:
             return _r(0 if (self.by_path and self.state is not None) else 1)
         if argv[1:4] == ["-m", "esptool", "version"]:
             return _r(0, self.esptool_version)
+        if argv[1:3] == ["-m", "esptool"] and argv[-1] in ("read-mac", "read_mac"):
+            return _r(0, METRO_READ_MAC)
         if argv[1:3] == ["-m", "esptool"]:
             return _r(0, "Chip type: ESP32-S2\nWrote 1000 bytes\nHash of data verified.\n")
         return _r(0)
 
-    def esptool(self) -> list[list[str]]:
+    def sessions(self) -> list[list[str]]:
+        """Every esptool session, the board-identity read-mac included."""
         return [c for c in self.calls if c[1:3] == ["-m", "esptool"] and c[3:4] != ["version"]]
+
+    def esptool(self) -> list[list[str]]:
+        """esptool sessions other than the board-identity read (see :meth:`reads`)."""
+        return [c for c in self.sessions() if c[-1] not in ("read-mac", "read_mac")]
+
+    def reads(self) -> list[list[str]]:
+        """The board-identity ``read-mac`` sessions."""
+        return [c for c in self.sessions() if c[-1] in ("read-mac", "read_mac")]
 
 
 def _ctx(pi: BenchPi, device: dict[str, Any], **kw: Any) -> BenchContext:
+    # Production default (auto: enforced when the record has a MAC). Pinned
+    # sequences use pi.esptool(), which leaves the identity read-mac out;
+    # pi.reads() / pi.sessions() show it.
+    kw.setdefault("verify_identity", "auto")
     return BenchContext(
         dut_transport=pi,
         hub_transport=pi,
@@ -310,6 +332,20 @@ async def test_s2_default_pipeline_is_one_session_no_default_reset_v5_spelling()
     assert argv[-4:] == ["write-flash", "--erase-all", "0x0", "/tmp/hil/j/firmware.bin"]
     assert argv[argv.index("--port") + 1] == BY_PATH
     assert not any("default" in a for c in pi.calls for a in c)
+    # The enforced identity read (#52): after the 1200 touch, ROM-only at 115200,
+    # no reset on either side, immediately followed by the single write.
+    sessions = pi.sessions()
+    assert len(sessions) == 2
+    read, write = sessions
+    assert read[-1] == "read-mac" and write == argv
+    assert "--no-stub" in read
+    assert read[read.index("--baud") + 1] == "115200"
+    assert read[read.index("--before") + 1] == "no-reset"
+    assert read[read.index("--after") + 1] == "no-reset"
+    touch = next(i for i, c in enumerate(pi.calls) if c[0] == "stty")
+    assert touch < pi.calls.index(read) < pi.calls.index(write)
+    between = pi.calls[pi.calls.index(read) + 1 : pi.calls.index(write)]
+    assert not any(c[0] == "stty" or "solenoid" in " ".join(c) for c in between)
 
 
 async def test_s2_pipeline_legacy_spelling_on_esptool_v4() -> None:
@@ -438,9 +474,18 @@ async def test_host_local_flash_runs_on_the_pi_with_s2_layout() -> None:
     # never attached over USB/IP, never flashed from the controller
     assert not any("usbip" in " ".join(c.args[0]) for c in controller.exec.call_args_list)
     assert not any("usbip" in " ".join(c) for c in pi.calls)
+    # A ROM-only identity read (the record's MAC matches), then ONE write.
+    reads = pi.reads()
+    assert len(reads) == 1 and "--no-stub" in reads[0]
     writes = pi.esptool()
     assert len(writes) == 1
     argv = writes[0]
+    # The read is at 115200 and resets nothing; the write keeps the flasher's baud.
+    read = reads[0]
+    assert read[read.index("--baud") + 1] == "115200"
+    assert read[read.index("--after") + 1] == "no-reset"
+    assert argv[argv.index("--baud") + 1] == "921600"
+    assert pi.sessions() == [read, argv]
     assert argv[argv.index("--chip") + 1] == "esp32s2"
     assert argv[argv.index("--before") + 1] == "no-reset"
     assert argv[argv.index("--after") + 1] == "watchdog-reset"

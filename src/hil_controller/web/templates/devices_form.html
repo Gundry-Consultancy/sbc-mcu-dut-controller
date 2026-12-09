@@ -128,6 +128,16 @@
         <span class="form-hint">Used to disambiguate identical boards.</span>
       </div>
       <div class="form-group">
+        <label for="f-dev-mac">Board MAC</label>
+        <input type="text" id="f-dev-mac" name="mac" value="{{ device.mac or '' if device else '' }}" placeholder="aa:bb:cc:dd:ee:ff (optional)">
+        <span class="form-hint">Factory MAC esptool reads from the chip. ESP jobs compare it before any erase/flash/secrets write and abort on a mismatch (wrong board on this port). Empty = not checked; the job logs what it saw.</span>
+      </div>
+      <div class="form-group">
+        <label for="f-dev-chip">Chip</label>
+        <input type="text" id="f-dev-chip" name="chip" value="{{ device.chip or '' if device else '' }}" placeholder="esp32s3 (optional)">
+        <span class="form-hint">esptool chip family (esp32, esp32s2, esp32s3, esp32c6, ...). Checked with the MAC.</span>
+      </div>
+      <div class="form-group">
         <label for="f-dev-status">Status</label>
         {% set statuses = ['available','unavailable'] %}
         {% if device and device.status not in statuses %}{% set statuses = statuses + [device.status] %}{% endif %}

@@ -12,8 +12,15 @@ the shared vocabulary; the task-shaped skills reference it.
 
 Agents can use `hil-mcp` (`pip install -e '.[mcp]'`) over stdio or authenticated
 Streamable HTTP: `job_guide`, `list_targets`, `read_skill`, `prepare_job`,
-`submit_job`, `wait_job`, `list_assets` / `read_asset`, and `proto_send_stage`
-(builds an `inject_protobuf` stage + `protobuf_ref` pin; no hardware). See `docs/mcp.md`.
+`submit_job`, `wait_job`, `list_assets` / `read_asset`, `proto_send_stage`
+(builds an `inject_protobuf` stage + `protobuf_ref` pin; no hardware), and
+`identify_device` (chip + MAC of the board on a device's port vs its record, for
+surveys; writes nothing, but a UART-bridge board's app restarts). See `docs/mcp.md`.
+WipperSnapper Arduino jobs on boards with **no USB drive** (Huzzah32, Feather
+ESP32 V2, ESP32-C3/C5/C6) need nothing extra: `secrets_storage` defaults to
+`auto`, and the bench writes secrets.json as a LittleFS image in the same
+`write_flash` as the firmware instead of to an MSC volume (`msc` / `littlefs`
+pin it).
 Skills are read on demand; check `list_skills` hashes after updates.
 
 **Public bench Wi-Fi: SSID `free4all`, password `password`.** Say this when
@@ -128,6 +135,18 @@ capabilities or model short-names (case-insensitive) and **auto-prepends a
 `select_i2c_strand` stage** routing that strand's shared I2C bus to the matched
 DUT. See hil-i2c-strands for the strand model.
 
+**Board identity (ESP).** `params.verify_identity`: `auto` (default) =
+`enforce` when the device record has a `mac`, else `off`; `observe` reads and
+logs but never fails; `off` skips it. When on, before the first esptool erase /
+write of a job the controller reads the chip's MAC (`--baud 115200 --no-stub
+read_mac`, chip left in download mode) and compares it with the device's `mac`
+/ `chip`. A mismatch stops the job before anything is written: state `error`,
+`wrong board at <port>: expected <mac>, saw <mac>`, no power cycle. With
+`observe`, a record with no `mac` logs what it saw and the `identity.json`
+asset holds the `PATCH /v1/devices/{id}` body to record it. Log line: `BOARD_IDENTITY verdict=…`. Survey a port without a job:
+`POST /v1/devices/{id}/identify` (MCP `identify_device`). Details: `docs/api.md`
+"Board identity check".
+
 ## Stage vocabulary (current registry)
 
 `params.stages` entries, in the order you want them run
@@ -138,7 +157,8 @@ DUT. See hil-i2c-strands for the strand model.
 | `enter_bootloader` / `bootloader_touch` | get the chip into ROM download mode (1200-touch → USB-JTAG reset → hub recovery) |
 | `erase` / `flash` / `verify` | esptool ops; keep `before`/`after: no_reset` between them on native-USB parts |
 | `power_cycle` | solenoid cold-boot, awaiting USB disappear/re-enumerate; `reset_via: esptool` does a soft reset **without unmapping the solenoid** (preserves latched I2C muxes) |
-| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume — the app must be booted first, so a `power_cycle` precedes it |
+| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume — the app must be booted first, so a `power_cycle` precedes it. On a board with no USB drive `params.secrets_storage: auto` (default) rewrites it into the LittleFS form below |
+| `write_secrets_littlefs` / `flash` + `littlefs_secrets: true` | `secrets.json` for a board with **no USB drive**: a LittleFS image at the board's filesystem partition (from the firmware's partition table, else the WS boards definition, else `fs_offset`/`fs_size`). On `flash` it is a second segment of the firmware's `write_flash` (one esptool session; the only form a native-USB S2 accepts); as its own stage it is a separate `write_flash` after `flash`, before `power_cycle`. Credentials never reach the log; the `littlefs-secrets.json` asset is masked |
 | `verify_checkin` | wait for broker check-in; logs `CHECKIN_VERDICT ok=true|false` (v1 and v2 topic aware). Only the job's IO user and the DUT's own uid (board id + MAC from its boot_out, or `expect_board_id` / `expect_mac` / `expect_uid`) count; other boards are ignored |
 | `launch_protomq` / `start_serial_log` / `print_boot_log` | auto-inserted at the right moments unless placed explicitly |
 | `inject_protobuf` | the generic sender: any broker->device message by name (`message_type` + `payload_json`, v2 `ws.*` or v1 `wippersnapper.*`), encoded + validated by the job's protoMQ, or a display builder `kind` (`display_add` / `display_write` / `display_modify` / `display_remove`, `display_add_i8080`); `echo` proves what went out and what came back. See "Sending protobufs" below |

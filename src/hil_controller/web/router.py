@@ -27,6 +27,7 @@ _TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 templates.env.filters["tojson"] = json.dumps
 
+from hil_controller.adapters.board_identity import normalize_chip, normalize_mac
 from hil_controller.adapters.camera import roi_snapshot
 from hil_controller.adapters.usb_scan import split_dev_path as _split_dev_path
 
@@ -1032,6 +1033,8 @@ async def create_device(
     power_hub_port: Annotated[str, Form()] = "",
     unavailable_kind: Annotated[str, Form()] = "",
     unavailable_reason: Annotated[str, Form()] = "",
+    mac: Annotated[str, Form()] = "",
+    chip: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
@@ -1092,8 +1095,10 @@ async def create_device(
                     pool, status, serial_port, flasher, camera_id, qr_identifier,
                     manual_focus, illuminator_brightness,
                     hub_host_id, hub_port_path, solenoid_channel, usb_serial,
-                    bootsel_channel, bootsel_inverted, power_control, power_hub_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    bootsel_channel, bootsel_inverted, power_control, power_hub_json, mac,
+                    chip)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     id,
                     host_id,
@@ -1117,6 +1122,8 @@ async def create_device(
                     bootsel_inv,
                     _power_control_value(power_control),
                     power_hub_json,
+                    normalize_mac(mac),
+                    normalize_chip(chip),
                 ),
             )
             await _apply_availability(db, id, status, unavailable_kind, unavailable_reason)
@@ -1260,6 +1267,8 @@ async def update_device(
     power_hub_port: Annotated[str, Form()] = "",
     unavailable_kind: Annotated[str, Form()] = "",
     unavailable_reason: Annotated[str, Form()] = "",
+    mac: Annotated[str, Form()] = "",
+    chip: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
@@ -1299,6 +1308,11 @@ async def update_device(
     bootsel_val = _parse_optional_int(bootsel_channel)
     bootsel_inv = 1 if bootsel_inverted else 0
     hub_host_val = hub_host_id or host_id
+    try:
+        mac_val = normalize_mac(mac)
+    except ValueError as exc:
+        return HTMLResponse(f"Invalid MAC: {exc}", status_code=422)
+    chip_val = normalize_chip(chip)
     async with get_db(db_path) as db:
         async with db.execute("SELECT id FROM devices WHERE id = ?", (device_id,)) as cur:
             if await cur.fetchone() is None:
@@ -1334,7 +1348,9 @@ async def update_device(
                hub_host_id=?, hub_port_path=?, solenoid_channel=?, usb_serial=?,
                bootsel_channel=?, bootsel_inverted=?,
                power_control=CASE WHEN ? THEN ? ELSE power_control END,
-               power_hub_json=CASE WHEN ? THEN ? ELSE power_hub_json END
+               power_hub_json=CASE WHEN ? THEN ? ELSE power_hub_json END,
+               mac=CASE WHEN ? THEN ? ELSE mac END,
+               chip=CASE WHEN ? THEN ? ELSE chip END
                WHERE id=?""",
             (
                 host_id,
@@ -1361,6 +1377,11 @@ async def update_device(
                 _power_control_value(power_control),
                 bool(power_control_present),
                 power_hub_json,
+                # Identity fields likewise: only the device form sends them.
+                bool(power_control_present),
+                mac_val,
+                bool(power_control_present),
+                chip_val,
                 device_id,
             ),
         )

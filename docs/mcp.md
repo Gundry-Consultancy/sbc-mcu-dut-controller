@@ -108,6 +108,18 @@ the `protobuf_ref` pin to merge into the job. The message itself is validated
 against the real protos inside the job, by its protoMQ; see `docs/api.md`
 "Sending protobufs". There is no tool to poke an already-running job yet.
 
+To check which board is on a device's port (surveys), call `identify_device`
+(`device_id`, optional `esptool: auto|always|never`, `sudo`). It wraps `POST
+/v1/devices/{id}/identify`: chip + factory MAC compared with the record, plus the
+`PATCH` body that records an unrecorded MAC. It writes nothing, but a
+UART-bridge board's app restarts (esptool reset), so it is not marked
+read-only. It is refused while a job holds the device, and when the port's USB
+mode is unknown (no `hub_port_path`, nothing in sysfs). WipperSnapper Arduino
+jobs default to `secrets_storage: "auto"`: boards without a USB drive get
+secrets.json as LittleFS, the rest on the drive (`msc` / `littlefs` pin it).
+Firmware jobs check the board's MAC before writing when the device record has
+one (`params.verify_identity`, see `docs/api.md` "Board identity check").
+
 `cancel_job` invokes normal controller cleanup. Submissions are not automatically
 retried: a connection failure may occur after acceptance. Check existing jobs
 before retrying. `upload_firmware` and `read_asset` are bounded to 2 MiB; larger

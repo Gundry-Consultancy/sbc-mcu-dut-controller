@@ -34,6 +34,7 @@ import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.constructor import DuplicateKeyError
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from hil_controller.topology.drift import SEEDED_FIELDS, _norm, compute_drift, flag_value
 from hil_controller.topology.export import build_export_dict
@@ -53,6 +54,8 @@ EXTRA_FIELDS: dict[str, dict[str, Any]] = {
         "bootsel_channel": None,
         "bootsel_inverted": None,
         "build_target": None,
+        "mac": None,
+        "chip": None,
         "peripheral_ids": None,
     },
     "auxes": {"status": "available"},
@@ -210,6 +213,22 @@ def _default(section: str, field: str, row: dict[str, Any]) -> Any:
     return EXTRA_FIELDS[section].get(field)
 
 
+def _yaml11_safe(value: Any) -> Any:
+    """Quote a string the seeder's YAML 1.1 reader would not read back as itself.
+
+    ruamel writes YAML 1.2, but the seeder loads the file with PyYAML (YAML 1.1),
+    which reads e.g. an unquoted MAC made only of digits (``10:06:12:18:34:56``)
+    as a base-60 integer, and ``yes`` / ``on`` as booleans.
+    """
+    if not isinstance(value, str) or isinstance(value, DoubleQuotedScalarString):
+        return value
+    try:
+        same = yaml.safe_load(value) == value
+    except yaml.YAMLError:
+        same = False
+    return value if same else DoubleQuotedScalarString(value)
+
+
 def _sync_row(section: str, target: CommentedMap, db_row: dict[str, Any]) -> list[str]:
     """Bring one existing YAML row in line with its DB row; returns changed fields."""
     changed: list[str] = []
@@ -222,11 +241,11 @@ def _sync_row(section: str, target: CommentedMap, db_row: dict[str, Any]) -> lis
             if db_value is None or _same(section, field, db_value, default):
                 del target[field]
             else:
-                target[field] = db_value
+                target[field] = _yaml11_safe(db_value)
             changed.append(field)
         elif db_value is not None and not _same(section, field, db_value, default):
             # Before the row's last key: comments trailing a row belong to what follows.
-            target.insert(max(len(target) - 1, 1), field, db_value)
+            target.insert(max(len(target) - 1, 1), field, _yaml11_safe(db_value))
             changed.append(field)
     return changed
 
@@ -241,7 +260,7 @@ def _new_row(section: str, db_row: dict[str, Any]) -> CommentedMap:
                 flow = CommentedSeq(value)
                 flow.fa.set_flow_style()  # [a, b] like hand-written rows
                 value = flow
-            row[field] = value
+            row[field] = _yaml11_safe(value)
     return row
 
 

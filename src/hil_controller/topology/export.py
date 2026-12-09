@@ -66,7 +66,7 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                                   "serial_port", "flasher", "camera_id", "qr_identifier",
                                   "hub_host_id", "hub_port_path", "solenoid_channel",
                                   "usb_serial", "bootsel_channel", "build_target",
-                                  "power_control")
+                                  "power_control", "mac", "chip")
                     }
                 )
                 if r.get("bootsel_inverted"):

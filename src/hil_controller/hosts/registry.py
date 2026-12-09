@@ -21,6 +21,18 @@ def is_esp_bridge_host(host: dict[str, Any]) -> bool:
     return (host.get("transport") or "") == TRANSPORT_ESP_USBIP_BRIDGE
 
 
+def dut_host_id(device: dict[str, Any], host_id: str | None = None) -> str:
+    """The host that owns *device*'s USB port: where its serial_port / by-path
+    nodes live and where firmware-bench runs esptool (``hub_host_id``, else the
+    matched *host_id*, else the device's own ``host_id``).
+
+    For an esp-usbip-bridge host the port is reached over USB/IP from a
+    receiver instead (:meth:`RealHostRegistry.make_adapter`); callers that need
+    a shell on it must refuse that case.
+    """
+    return str(device.get("hub_host_id") or host_id or device.get("host_id") or "")
+
+
 class HostRegistry:
     #: target.requires[].kind values that denote an I2C-strand prerequisite.
     STRAND_REQUIRE_KINDS = frozenset({"i2c_strand", "strand", "component"})
@@ -461,7 +473,7 @@ class RealHostRegistry(HostRegistry):
             # Flash/serial/MSC act on the DUT's USB-server host; protomq runs on
             # the controller (LocalTransport). Solenoid power-control lives on the
             # same hub host as the DUT.
-            hub_host_id = device.get("hub_host_id") or host["id"]
+            hub_host_id = dut_host_id(device, host["id"])
             dut_host = next((h for h in self._hosts if h["id"] == hub_host_id), host)
             dut_transport = self._build_transport(dut_host)
             hub_transport = dut_transport
@@ -517,7 +529,7 @@ class RealHostRegistry(HostRegistry):
             # regardless of where the DUT's USB physically lives. The DUT's
             # USB-server host (hub_host_id, default the device's host_id) is the
             # "dut-host" transport and the usbip attach target.
-            hub_host_id = device.get("hub_host_id") or host["id"]
+            hub_host_id = dut_host_id(device, host["id"])
             dut_host = next((h for h in self._hosts if h["id"] == hub_host_id), host)
             dut_transport = self._build_transport(dut_host)
 

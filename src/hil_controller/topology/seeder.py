@@ -11,6 +11,7 @@ from typing import Any
 import aiosqlite
 import yaml
 
+from hil_controller.adapters.board_identity import normalize_chip, normalize_mac
 from hil_controller.usb_protection import device_protected_hit, normalise_protected
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,10 @@ _RUNTIME_PRESERVED_DEVICE_FIELDS = (
     "serial_port",
     # arduino-cli build target: set on the bench or seeded; topology fills blanks.
     "build_target",
+    # Board identity (factory MAC + esptool chip family) recorded from a survey
+    # or an identify; topology fills blanks, never overwrites a surveyed value.
+    "mac",
+    "chip",
 )
 
 
@@ -64,9 +69,11 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
         log.warning("Topology file not found: %s", path)
         return
 
-    data = yaml.safe_load(path.read_text()) or {}
+    text = path.read_text()
+    data = yaml.safe_load(text) or {}
     hosts = data.get("hosts", [])
     devices = data.get("devices", [])
+    _restore_raw_macs(devices, text)
     auxes = data.get("auxes", [])
     cameras = data.get("cameras", [])
     connections = data.get("connections", [])
@@ -172,8 +179,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
-                     force_power_probe, power_hub_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     force_power_probe, power_hub_json, mac, chip)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -193,7 +200,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     power_control=excluded.power_control,
                     build_target=excluded.build_target,
                     force_power_probe=excluded.force_power_probe,
-                    power_hub_json=excluded.power_hub_json
+                    power_hub_json=excluded.power_hub_json,
+                    mac=excluded.mac,
+                    chip=excluded.chip
                 """,
                 (
                     d["id"],
@@ -218,6 +227,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     runtime_values["build_target"],
                     1 if d.get("force_power_probe") else 0,
                     await hub_ctx.seed(d, runtime_values, existing),
+                    runtime_values["mac"],
+                    runtime_values["chip"],
                 ),
             )
             if existing:
@@ -520,6 +531,8 @@ def _merge_runtime_device_fields(
         "bootsel_inverted": int(bool(device.get("bootsel_inverted", False))),
         "serial_port": device.get("serial_port"),
         "build_target": device.get("build_target"),
+        "mac": _seed_mac(device),
+        "chip": normalize_chip(device.get("chip")),
     }
     if not existing:
         return seeded
@@ -544,6 +557,8 @@ def _runtime_device_field_drift(
         "bootsel_inverted": int(bool(device.get("bootsel_inverted", False))),
         "serial_port": device.get("serial_port"),
         "build_target": device.get("build_target"),
+        "mac": _seed_mac(device),
+        "chip": normalize_chip(device.get("chip")),
     }
     for field in _RUNTIME_PRESERVED_DEVICE_FIELDS:
         db_value = existing.get(field)
@@ -554,6 +569,84 @@ def _runtime_device_field_drift(
             continue
         drift[field] = {"db": db_value, "seed": seed_value}
     return drift
+
+
+def _raw_device_macs(text: str) -> dict[str, str]:
+    """``devices[*].mac`` exactly as written in the YAML text, keyed by device id.
+
+    PyYAML (YAML 1.1) types an unquoted MAC made only of digits before the
+    seeder sees it: ``10:06:12:18:34:56`` becomes a base-60 int,
+    ``001122334455`` an octal one, ``101122334455`` a decimal one. The int alone
+    cannot say which, so the scalar's own text is read from the node tree.
+    """
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        return {}
+    out: dict[str, str] = {}
+    if not isinstance(root, yaml.MappingNode):
+        return out
+    for key, value in root.value:
+        if not (isinstance(key, yaml.ScalarNode) and key.value == "devices"):
+            continue
+        if not isinstance(value, yaml.SequenceNode):
+            continue
+        for item in value.value:
+            if not isinstance(item, yaml.MappingNode):
+                continue
+            fields = {k.value: v for k, v in item.value if isinstance(k, yaml.ScalarNode)}
+            node_id, node_mac = fields.get("id"), fields.get("mac")
+            if isinstance(node_id, yaml.ScalarNode) and isinstance(node_mac, yaml.ScalarNode):
+                out[str(node_id.value)] = str(node_mac.value)
+    return out
+
+
+def _restore_raw_macs(devices: Any, text: str) -> None:
+    """Put back the written text of any device ``mac`` YAML 1.1 read as a number."""
+    if not isinstance(devices, list):
+        return
+    numeric = [
+        d for d in devices
+        if isinstance(d, dict)
+        and isinstance(d.get("mac"), int | float)
+        and not isinstance(d.get("mac"), bool)
+    ]
+    if not numeric:
+        return
+    raw = _raw_device_macs(text)
+    for d in numeric:
+        written = raw.get(str(d.get("id")))
+        if written is not None:
+            log.warning(
+                "device %s: quote mac %s in the topology file (YAML 1.1 reads it as a "
+                "number); seeded from its text",
+                d.get("id"), written,
+            )
+            d["mac"] = written
+
+
+def _seed_mac(device: dict[str, Any]) -> str | None:
+    """The YAML ``mac`` in canonical form.
+
+    An unparseable string is kept as written (a job then fails with a clear
+    "recorded mac is not a MAC address" infra error). A number whose written
+    text is unknown (YAML 1.1 typed an unquoted digit-only MAC, see
+    :func:`_raw_device_macs`) is refused with an error and not seeded: guessing
+    its base would record a wrong but valid-looking MAC.
+    """
+    raw = device.get("mac")
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        log.error(
+            "device %s: mac was read as the number %r, not a MAC address; quote it in "
+            "the topology file (mac: \"aa:bb:cc:dd:ee:ff\"). Not seeded",
+            device.get("id"), raw,
+        )
+        return None
+    try:
+        return normalize_mac(raw)
+    except ValueError:
+        log.warning("device %s: mac %r is not a MAC address", device.get("id"), raw)
+        return str(raw)
 
 
 def _is_present(value: Any) -> bool:

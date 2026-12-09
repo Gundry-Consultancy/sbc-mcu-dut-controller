@@ -131,6 +131,10 @@ bumps an interactive hold's lease `expires_at` (body `{ "minutes": N }`).
 Lists/streams the run's captured artifacts: `serial.log`, `flash.log`,
 `protomq.log` (each line/command **UTC-ms timestamped** so they correlate), plus
 the linked `firmware`. CI pulls these as proof instead of scraping the UI.
+ESP flash jobs also save `identity.json` (the [board identity
+check](#board-identity-check-esp-devices)) and, when secrets went into a LittleFS
+image, `littlefs-secrets.json` (partition + `secrets.json` with credential values
+masked to their last 4 characters).
 
 ### `GET /v1/devices/{id}` · `PATCH /v1/devices/{id}`
 
@@ -146,7 +150,49 @@ response is the updated detail. Edits live in the DB; a restart reseeds from
 | `power_hub` | object \| null | `power_control: um-hub` only: `{"url": "http://192.168.1.108", "port": 1..6}`, the Smart USB Hub's API port (= USB port - 1). Port 0 / USB port 1 is the hub's own ESP32-S3 and is rejected (422), and so is a `port` that does not match `hub_port_path` (which must end `.<port+1>`). Validated on the merged row, so a PATCH of `hub_port_path` alone is checked too. |
 | `usb` | object \| null | Primary USB id `{"vid": "303a", "pid": "1001"}` (hex, stored lower-case). Extra ids: `POST /v1/devices/{id}/usb-ids`. |
 | `usb_serial`, `hub_host_id`, `hub_port_path`, `solenoid_channel`, `bootsel_channel` | | USB wiring; `GET` returns all of them, plus `unavailable_kind` / `unavailable_reason`. |
+| `mac` | string | Factory MAC of the board on this port (`aa:bb:cc:dd:ee:ff`; `-`, `.` or no separators accepted and normalised; an 8-byte EUI-64 with `ff:fe` folds to its 6-byte base). ESP jobs check it before writing: see [Board identity check](#board-identity-check-esp-devices). `null` clears it. |
+| `chip` | string | esptool chip family (`esp32`, `esp32s2`, `esp32s3`, `esp32c6`, ...; `ESP32-S3` accepted). Checked with the MAC. |
 | `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). Unlike the global `HIL_AVAIL_FORCE_POWER_PROBE`, it also lets the probe switch a solenoid channel shared with other device records. `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
+
+`GET` also returns `mac`, `chip` and `build_target`. `mac` and `chip` round-trip through `topology.yaml`
+(seed, export, drift, save); like `usb_serial`, a value set in the DB survives a
+restart even when the YAML leaves it blank. Extra USB ids (bootloader/app
+VID:PID pairs) are added with `POST /v1/devices/{id}/usb-ids`, not `PATCH`.
+
+### `POST /v1/devices/{id}/identify` — what board is on this port?
+
+Read-only survey: reads the chip type and factory MAC of the board on the
+device's port, on the host that owns it (`hub_host_id`, else `host_id`, as
+firmware-bench), and compares them with the record. Nothing is written. Body
+(optional): `{"esptool": "auto" | "always" | "never", "sudo": false}` (`sudo`
+as a job's `params.sudo`; esptool always runs at 115200). MCP:
+`identify_device`.
+
+| What the host's sysfs shows at `hub_port_path` | How it is read |
+|---|---|
+| Espressif USB-Serial/JTAG `303a:1001` (S3 / C3 / C5 / C6 / H2) | its USB iSerial **is** the MAC: no esptool, no reset (`esptool: always` adds an esptool read for the chip, which **resets the running app**) |
+| Espressif ROM over USB-OTG `303a:0002` (S2/S3 already in download mode) | `esptool --before no_reset --after no_reset --no-stub read_mac` (stays in the ROM) |
+| UART bridge (CP210x / CH34x / FTDI) | `esptool read_mac` with its default reset: **the running app restarts**, nothing is written |
+| nothing, unreadable, or no `hub_port_path` on record | **422** (USB mode unknown: it could be a native-USB board that esptool's reset would reboot) |
+| a native-USB TinyUSB app (Adafruit S2/S3 VIDs) or TinyUF2 | **422**: esptool would need a 1200-baud touch. A firmware-bench job's identity check reads these |
+
+The call holds an exclusive device lease (**409** while a job has the device),
+**422** for hosts with no shell (esp-usbip-bridge), **502** when esptool cannot
+connect, **422** for a recorded `mac` that is not a MAC address. Response:
+
+```json
+{"device_id": "mcu-feather-oled-fw-128x64", "port": "/dev/serial/by-path/...-port0",
+ "verdict": "unrecorded", "observed": {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"},
+ "recorded": {"mac": null, "chip": null},
+ "detail": "board at ... is esp32 with MAC cc:db:a7:0c:73:a0; the device record has no MAC yet",
+ "record_with": {"method": "PATCH", "path": "/v1/devices/mcu-feather-oled-fw-128x64",
+                 "json": {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"}},
+ "method": "esptool read_mac (--before default_reset --after hard_reset, resets the running app)",
+ "usb": {"vid": "10c4", "pid": "ea60", "serial": "022AF71E"}}
+```
+
+`verdict` is `match`, `mismatch` (`detail`: `wrong board at <port>: expected
+<mac>, saw <mac>`), `unrecorded` or `unreadable`.
 
 ### `GET|POST /v1/devices/{id}/power` · `GET /v1/hosts/{id}/power-hubs` — manual power
 
@@ -193,12 +239,13 @@ Nothing else is reachable from the controller's client.
 |---|---|---|
 | `enter_bootloader` | get the chip into ROM download mode (1200-touch → USB-JTAG reset → hub recovery) | `attempts`, `reset_attempts` |
 | `erase` | `esptool erase_flash` | `before`/`after` (default `no_reset`) |
-| `flash` | `esptool write_flash <offset>` | `offset`, `path`, `before`/`after` |
+| `flash` | `esptool write_flash <offset>`. `littlefs_secrets: true` adds the job's `secrets.json`, as a LittleFS image of the board's filesystem partition, as a second segment of the same `write_flash` (`write_flash 0x0 fw.bin <fs_offset> littlefs.bin`: one esptool session, only the partition image uploaded, nothing padded; a later `verify` checks the firmware). A firmware that reaches into the partition is refused. Boards with no USB drive; see `write_secrets_littlefs` and [`secrets_storage`](#secrets-on-boards-with-no-usb-drive-paramssecrets_storage) | `offset`, `path`, `before`/`after`, `littlefs_secrets`, `secrets_extra`, `fs_offset`/`fs_size` |
 | `verify` | `esptool verify_flash` | `offset`, `path` |
 | `launch_protomq` | stand up a per-job broker on the controller (auto-inserted before the first `flash` when secrets are written) | — |
 | `start_serial_log` | attach serial capture (auto-inserted before the first `power_cycle`) | — |
 | `power_cycle` | solenoid (or esp-usbip-bridge hub port, `power_control: bridge-port`) cold-boot; **awaits the DUT's USB node disappearing then re-enumerating** (detection, not fixed timers) | `off_s`, `settle_s`, `await_enumeration`, `disappear_timeout_s`, `reappear_timeout_s` |
-| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume (needs the app booted → run a `power_cycle` first). `secrets_extra` deep-merges other WipperSnapper keys (e.g. `{"network_type_wifi": {"network_country": "GB"}}`); credential/broker fields from `secrets` always win and extra values are never logged | `msc_filter` (else derived), `secrets_extra` |
+| `write_secrets_msc` | drop `secrets.json` on the DUT's MSC volume (needs the app booted → run a `power_cycle` first). On a board with no USB drive, `params.secrets_storage: auto` (default) turns it into the LittleFS form, see [below](#secrets-on-boards-with-no-usb-drive-paramssecrets_storage). `secrets_extra` deep-merges other WipperSnapper keys (e.g. `{"network_type_wifi": {"network_country": "GB"}}`); credential/broker fields from `secrets` always win and extra values are never logged | `msc_filter` (else derived), `secrets_extra` |
+| `write_secrets_littlefs` | `secrets.json` for a board with **no USB drive** (WipperSnapper on Huzzah32, Feather ESP32 V2, QT Py ESP32 Pico, ESP32-C3 / C5 / C6): builds a LittleFS image holding `/secrets.json` (same JSON as `write_secrets_msc`) for the board's filesystem partition and writes it with its own `esptool write_flash`, releasing the serial capture for its esptool sessions. Place it after `flash`, before `power_cycle`, with `before`/`after: no_reset` in a no-reset chain, or after a `power_cycle` with esptool's default reset. Partition: stage `fs_offset`/`fs_size`, else the partition table inside the job's firmware (0x8000 of a merged image), else the WS boards definition (`0x3D0000`/128 KiB on 4 MB boards, `0x670000`/1.5 MiB on 8 MB ESP32 boards). A native-USB ESP32-S2 is refused (download mode does not survive a second session): use `littlefs_secrets: true` on its `flash` | `before`/`after`, `secrets_extra`, `fs_offset`/`fs_size`, `io_url`/`io_port` |
 | `print_boot_log` | dump `wipper_boot_out.txt` from the MSC (auto-inserted after the last `power_cycle`) | — |
 | `verify_checkin` | wait for the DUT to check in to the broker; logs `CHECKIN_VERDICT ok=true\|false` (lightweight smoke test, no injection). Listens only under the job's IO user (`<user>/ws-d2b/#`, `<user>/wprsnpr/#`, plus protoMQ `state/clients` for a device that connected first) and accepts only the DUT's uid: WipperSnapper uids are `<board id><MAC digits>` (v1 `io-wipper-…`), matched against the board id / MAC from the DUT's own `wipper_boot_out.txt` (`print_boot_log`; read here once if not yet known) or the device record's `ws_board_id` / `mac_address`. Other boards are logged as `ignoring <uid>` and never pass; `ok=false` lines list them as `ignored=`. If the boot_out and the record both give a board id or MAC and they differ, the stage fails (`boot_out identity … doesn't match record … (check msc_filter …)`). After a stage that resets the DUT while the broker is up (flash, erase, verify, power_cycle, bootloader / rescue stages), only a check-in published while the watcher listens counts: `state/clients` (which has no connect time and can list the DUT's pre-reset session) and retained messages are ignored. The same filter applies to inject stages that wait for their own check-in | `checkin_timeout_s`, `proto` (`v1`/`v2`/`auto`), `soft`, `io_username`, `expect_board_id`, `expect_mac`, `expect_uid`, `match_identity` (`false`: user filter only), `fresh_checkin` (`true`/`false`: force or skip the fresh-check-in rule) |
 | `inject_pixelwrite` | the #926/#927 regression: fire a v1 pixelWrite, detect crash-vs-graceful; logs `PIXELWRITE_VERDICT rebooted=true\|false` | `pin`, `color`, `checkin_timeout_s`, `observe_s` |
@@ -220,7 +267,75 @@ Nothing else is reachable from the controller's client.
 | `bossac_rescue` | **rescue.** Run `bossac` against a SAM (SAMD21/SAMD51) DUT: `info` (`bossac -i`, device parsed into `BOSSAC_VERDICT`), `erase` (`-e` above the app offset — the bootloader region is never touched), `write` (staged firmware via the combined `-e -w -v [-b -R] --offset=<app>` call; `reset: false` stays in SAM-BA for chained ops). Bootloader entry reuses the SAM 1200-baud-touch ladder | `action`, `bootloader_entry` (auto \| skip), `reset` (true), `require_port` |
 
 `launch_protomq` / `start_serial_log` / `print_boot_log` are inserted
-automatically at the right moments unless you place them explicitly.
+automatically at the right moments unless you place them explicitly
+(`launch_protomq` also for `write_secrets_littlefs` and `flash` with
+`littlefs_secrets`).
+
+### Board identity check (ESP devices)
+
+`params.verify_identity` picks the mode (also honoured by arduino-ws
+host-local flashes):
+
+| Value | What happens |
+|---|---|
+| `auto` (default) | `enforce` when the device record has a `mac`, else `off` |
+| `enforce` | read, and stop the job on a mismatch (or on no readable MAC when one is recorded) |
+| `observe` | read, log the `BOARD_IDENTITY` line and write `identity.json`, never stop the job (a mismatch is a `WARNING` line) |
+| `off` | no read, no extra esptool session |
+
+`true` / `false` mean `enforce` / `off`; any other value fails the job before
+it starts. So a device with no recorded MAC gets no extra esptool session
+unless the job asks for `observe` (the way to learn a MAC from a job).
+
+When it reads, it does so before the first stage that erases or writes an ESP
+chip over esptool (`erase`, `flash`, `esptool_rescue` `erase_flash`/`write`,
+`write_secrets_littlefs`), once, on the DUT's own host: `esptool --baud 115200
+--before <that stage's before> --after no_reset --no-stub read_mac`. The ROM
+answers without a stub, so the chip stays in download mode (a stub exit would
+drop a native-USB ESP32-S2 out of it). The read is always at 115200, whatever
+`esptool_baud` says: above 115200 esptool switches the ROM's baud, and with
+`--no-stub --after no_reset` nothing resets it, so the next `--before
+no_reset` session (the erase) would not reach a UART-bridge chip. The job's
+own sessions keep `esptool_baud`. Then:
+
+- **Record's `mac` (or `chip`) differs:** the job stops with `wrong board at
+  <port>: expected <mac>, saw <mac>` before anything is erased or written, with
+  no retry, recovery or power cycle. The job ends in state `error` (an infra
+  error, not a test verdict). Fix the cabling or the record.
+- **Record has no `mac`** (`enforce` / `observe` only): the job logs what it
+  saw and continues. The `identity.json` asset carries the `PATCH
+  /v1/devices/{id}` body that records it.
+- **esptool printed no MAC:** `enforce` fails closed when the record has a
+  `mac` (`could not read the board identity ...`), else warns and continues.
+- **The record's `mac` is not a MAC address:** `enforce` stops with `the
+  recorded mac ... is not a MAC address` (infra error); `observe` warns.
+
+The log line is `BOARD_IDENTITY verdict=match|mismatch|unrecorded|unreadable
+mac=<mac> chip=<chip> port=<port> mode=<mode>`. A matching or unrecorded read
+also gives `verify_checkin` the DUT's MAC before any boot_out read. Flashers
+other than esptool (`uf2-msc`, `bossac`, `picotool`, `pio`) and
+`bridge_rescue` are not checked.
+
+### Secrets on boards with no USB drive (`params.secrets_storage`)
+
+WipperSnapper Arduino on a chip with no USB-OTG (classic ESP32 incl.
+Huzzah32, Feather ESP32 V2 / PICO, ESP32-C3 / C5 / C6 / H2) has no USB drive:
+it reads `/secrets.json` from LittleFS. `params.secrets_storage`:
+
+| Value | What happens |
+|---|---|
+| `auto` (default) | the bench decides per board: the record's `chip` when set, else the WS LittleFS boards table (`build_target` / `model` / `id`), else the ESP32 part named in `esptool_chip` or `model` (`Feather ESP32-C6`, `Huzzah32 ESP32 Feather v1`). No-OTG families get LittleFS; S2 / S3 / P4, SAMD, RP2040 and non-esptool flashers keep the drive |
+| `msc` | never convert: `write_secrets_msc` stays |
+| `littlefs` | always convert |
+
+Converting rewrites each `write_secrets_msc` before the run (so existing
+callers such as the WS-Arduino CI chain need no edits): it becomes
+`littlefs_secrets: true` on the last esptool `flash` of the job's own
+firmware before it (the secrets stage and a `power_cycle` it leaves doubled
+are dropped), or, with no such flash, a `write_secrets_littlefs` in its
+place. `io_url` / `io_port` / `secrets_extra` go with it. The `bench` log
+says which and why. The controller needs the `littlefs` extra (`pip install
+-e '.[littlefs]'`); without it these jobs fail with that hint.
 
 ### Board rescue (`params.bare: true`)
 

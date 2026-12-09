@@ -43,6 +43,7 @@ from hil_controller.adapters.bench_stages import (
     validate_stages,
     walk_stages,
 )
+from hil_controller.adapters.board_identity import resolve_identity_mode
 from hil_controller.adapters.esp_native_usb import (
     check_no_reset_after_erase,
     fold_s2_erase_into_flash,
@@ -50,6 +51,7 @@ from hil_controller.adapters.esp_native_usb import (
 )
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
+from hil_controller.adapters.littlefs_secrets import apply_secrets_storage
 from hil_controller.adapters.protomq_launcher import ProtomqLauncher
 from hil_controller.adapters.serial_capture import SerialCaptureAdapter
 
@@ -102,6 +104,13 @@ _HOST_UNREACHABLE_MARKERS = (
     "ssh connection",
     "could not connect",
 )
+
+
+def _writes_secrets(stage: dict[str, Any]) -> bool:
+    """A stage that writes the job's secrets.json (MSC drive or LittleFS image)."""
+    return stage.get("type") in ("write_secrets_msc", "write_secrets_littlefs") or bool(
+        stage.get("type") == "flash" and stage.get("littlefs_secrets")
+    )
 
 
 def _is_host_unreachable_error(exc: BaseException) -> bool:
@@ -188,6 +197,8 @@ class FirmwareBenchAdapter:
         self._flash_log_path: Path | None = None
         self._probe_log_path: Path | None = None
         self._proto_echo_path: Path | None = None
+        self._identity_path: Path | None = None
+        self._littlefs_secrets_path: Path | None = None
 
         # surfaced to the worker's post-run log scrape (kept empty: we stream live)
         self._deploy_stdout = ""
@@ -317,6 +328,8 @@ class FirmwareBenchAdapter:
         self._flash_log_path = local_log_dir / "flash.log"
         self._probe_log_path = local_log_dir / "serial-probe.log"
         self._proto_echo_path = local_log_dir / "proto-echo.jsonl"
+        self._identity_path = local_log_dir / "identity.json"
+        self._littlefs_secrets_path = local_log_dir / "littlefs-secrets.json"
 
         if bridge_only:
             flash_port = log_port = ""
@@ -335,6 +348,17 @@ class FirmwareBenchAdapter:
 
         stages = self._build_stages(log_port=log_port)
         validate_stages(stages)
+        # Board identity check before the first esptool write: params.verify_identity
+        # auto (default: enforce when the record has a MAC, else off) /
+        # enforce / observe / off. Bad values fail here, before anything runs.
+        verify_identity = self.params.get("verify_identity", "auto")
+        try:
+            identity_mode = resolve_identity_mode(verify_identity, self.device.get("mac"))
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        self._sink(
+            "bench", f"board identity check: {identity_mode} (verify_identity={verify_identity})"
+        )
         family = native_usb_family(self.device, self.params.get("esptool_chip"))
         try:
             # ESP32-S2 first: a separate erase session would blank the chip and
@@ -404,6 +428,11 @@ class FirmwareBenchAdapter:
             host_peer_nodes=list(self._peer_nodes),
             usb_on_dut_host=not self.usbip_server_addr,
             protected_usb_paths=list(self._protected_usb_paths),
+            verify_identity=identity_mode,
+            identity_path=str(self._identity_path) if self._identity_path else "",
+            littlefs_secrets_path=(
+                str(self._littlefs_secrets_path) if self._littlefs_secrets_path else ""
+            ),
         )
         try:
             await run_stages(stages, ctx)
@@ -864,6 +893,23 @@ class FirmwareBenchAdapter:
         ):
             stages.insert(0, {"type": "select_i2c_strand", "strand_id": self._auto_strand_id})
 
+        # Boards whose WipperSnapper build has no USB drive (classic ESP32 /
+        # Huzzah32 / Feather V2, C3 / C5 / C6 ...) read secrets.json from
+        # LittleFS: params.secrets_storage auto (default) / msc / littlefs turns a
+        # caller's write_secrets_msc into the LittleFS form, so existing callers
+        # work unchanged. Before the protomq decision (the new form needs it too).
+        try:
+            stages, storage_notes = apply_secrets_storage(
+                stages,
+                self.device,
+                mode=self.params.get("secrets_storage", "auto"),
+                esptool_chip=self.params.get("esptool_chip"),
+            )
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        for note in storage_notes:
+            self._sink("bench", note)
+
         # Only launch the local protomq for a write_secrets_msc that relies on it
         # (no explicit io_url). A write_secrets_msc pointing at an EXTERNAL broker
         # (e.g. io.adafruit.com for an AirLift board) doesn't need it — skipping
@@ -871,8 +917,7 @@ class FirmwareBenchAdapter:
         bare = bool(self.params.get("bare", False))
         need_protomq = not bare and (
             any(
-                s.get("type") == "write_secrets_msc" and not s.get("io_url")
-                for s in walk_stages(stages)
+                _writes_secrets(s) and not s.get("io_url") for s in walk_stages(stages)
             )
             or bool(self.params.get("launch_protomq", False))
         )
@@ -889,6 +934,8 @@ class FirmwareBenchAdapter:
             idx = self._first_index(stages, "flash")
             if idx is None:
                 idx = self._first_index(stages, "write_secrets_msc")
+            if idx is None:
+                idx = self._first_index(stages, "write_secrets_littlefs")
             stages.insert(idx if idx is not None else len(stages), {"type": "launch_protomq"})
         elif not need_protomq:
             self._sink(
@@ -1310,6 +1357,8 @@ class FirmwareBenchAdapter:
         await self._register_log_asset(self._protomq_log_path, "protomq")
         await self._register_log_asset(self._probe_log_path, "serial-probe")
         await self._register_log_asset(self._proto_echo_path, "proto-echo")
+        await self._register_log_asset(self._identity_path, "identity")
+        await self._register_log_asset(self._littlefs_secrets_path, "littlefs-secrets")
         await self._flush_logs()
         if self._drain_task is not None:
             self._drain_task.cancel()

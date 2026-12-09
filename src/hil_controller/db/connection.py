@@ -270,6 +270,9 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         # arduino-cli build-target name (e.g. "qtpy_esp32s3_n4r2") so /v1/targets
         # keys match the build job's artifacts; see docs/device-availability.md.
         ("build_target", "TEXT"),
+        # Board identity checked by esptool before writing (adapters/board_identity.py).
+        ("mac", "TEXT"),
+        ("chip", "TEXT"),
     ]:
         try:
             await db.execute(f"ALTER TABLE devices ADD COLUMN {col} {defn}")

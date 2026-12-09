@@ -48,6 +48,15 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from hil_controller.adapters.board_identity import (
+    MISMATCH,
+    UNREADABLE,
+    UNRECORDED,
+    compare_identity,
+    normalize_mac,
+    resolve_identity_mode,
+)
+from hil_controller.adapters.device_identify import read_identity_text
 from hil_controller.adapters.esp_native_usb import (
     ROM,
     USB_JTAG,
@@ -55,6 +64,7 @@ from hil_controller.adapters.esp_native_usb import (
     enter_rom_download,
     native_usb_family,
 )
+from hil_controller.adapters.flashers.base import FlasherError
 from hil_controller.adapters.flashers.esptool import EsptoolFlasher, stty_1200_touch_argv
 from hil_controller.adapters.git_deploy import GitDeployAdapter
 from hil_controller.adapters.usbip_bridge import UsbipBridge
@@ -277,6 +287,7 @@ class ArduinoWsExecAdapter:
             await flasher.force_download_via_reset(on_line=notes.append)
         elif mode.kind not in (ROM, USB_JTAG):
             notes.append(f"USB mode {mode.label()}: trying esptool's own entry")
+        await self._check_board_identity(flasher, port, notes)
         result = await flasher.write_segments(
             [(int(off, 0), str(remote_dir / name)) for off, name in layout],
             before="no_reset",
@@ -288,6 +299,72 @@ class ArduinoWsExecAdapter:
             f"--after watchdog_reset\n" + result.raw_stdout
         )
         self._deploy_stderr += result.raw_stderr
+
+    async def _check_board_identity(
+        self, flasher: EsptoolFlasher, port: str, notes: list[str]
+    ) -> None:
+        """Right board on this port? Read its MAC (ROM-only at 115200, chip stays in
+        download mode) and compare with the record before anything is written.
+
+        ``params.verify_identity`` as for firmware-bench: ``auto`` (enforce when
+        the record has a MAC, else no read), ``enforce``, ``observe``, ``off``.
+        Enforced: a mismatch, or no readable MAC when the record has one, is a
+        RuntimeError and nothing is written. No MAC on record: noted, the flash
+        goes on.
+        """
+        raw_expected = self.device.get("mac")
+        try:
+            mode = resolve_identity_mode(
+                (self.params or {}).get("verify_identity"), raw_expected
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if mode == "off":
+            return
+        enforce = mode == "enforce"
+
+        def _fail(msg: str, exc: BaseException | None = None) -> None:
+            self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
+            raise RuntimeError(
+                f"{msg}. Nothing was written (infra error, not a test verdict)"
+            ) from exc
+
+        try:
+            expected = normalize_mac(raw_expected)
+        except ValueError:
+            msg = f"the recorded mac {raw_expected!r} is not a MAC address (fix the device record)"
+            if enforce:
+                _fail(msg)
+            notes.append(f"WARNING: {msg}; observing without it")
+            expected = None
+        try:
+            text = await read_identity_text(flasher, before="no_reset")
+        except FlasherError as exc:
+            if enforce and expected:
+                _fail(
+                    f"could not read the board identity at {port} (record expects "
+                    f"{expected}): {exc}",
+                    exc,
+                )
+            notes.append(f"WARNING: board identity unreadable at {port} ({exc}); continuing")
+            return
+        check = compare_identity(
+            port=port, text=text, expected_mac=expected, expected_chip=self.device.get("chip")
+        )
+        notes.append(
+            f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} "
+            f"chip={check.observed_chip} port={port} mode={mode}"
+        )
+        if check.verdict == MISMATCH or (check.verdict == UNREADABLE and expected):
+            if enforce:
+                _fail(check.detail)
+            notes.append(f"WARNING: {check.detail} (verify_identity=observe: continuing)")
+            return
+        if check.verdict == UNRECORDED:
+            notes.append(
+                f"{check.detail}: record it with PATCH /v1/devices/{self.device.get('id')} "
+                f'{{"mac": "{check.observed_mac}"}}'
+            )
 
     async def _flash_usbip(self) -> None:
         # The job's exclusive_device lease is held by the scheduler for the

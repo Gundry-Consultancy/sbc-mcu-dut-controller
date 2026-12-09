@@ -120,7 +120,13 @@ CREATE TABLE IF NOT EXISTS devices (
     -- power_control 'um-hub': {"url": "http://<hub>", "port": n} where n is the
     -- Unexpected Maker Smart USB Hub API port 1..6 (= USB port n+1). See
     -- adapters/um_smart_hub.py.
-    power_hub_json      TEXT
+    power_hub_json      TEXT,
+    -- Board identity read by esptool before any erase/flash/secrets write (see
+    -- adapters/board_identity.py): factory MAC "aa:bb:cc:dd:ee:ff" and the
+    -- esptool --chip family ("esp32s3"). NULL = not recorded (identity check
+    -- off by default); a mismatch aborts the job before writing.
+    mac                 TEXT,
+    chip                TEXT
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).

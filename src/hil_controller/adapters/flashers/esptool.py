@@ -122,8 +122,6 @@ def stty_1200_touch_argv(port: str) -> list[str]:
 _CHIP_RE = re.compile(
     r"(?:Chip is|Chip type:|Detecting chip type\.*:?)\s+(ESP[\w\-]+)", re.IGNORECASE
 )
-# "MAC: 7c:df:a1:b2:c3:d4" — 6 colon-separated hex pairs
-_MAC_RE = re.compile(r"^MAC:\s+([0-9a-fA-F:]{17})\s*$", re.MULTILINE)
 # "Detected flash size: 8MB"
 _FLASH_SIZE_RE = re.compile(r"Detected flash size:\s*(\d+)\s*MB", re.IGNORECASE)
 # "Wrote 123456 bytes ..." (one per write_flash segment)
@@ -137,9 +135,15 @@ def parse_chip_family(text: str) -> str | None:
 
 
 def parse_mac(text: str) -> str | None:
-    """Return the (lowercased) MAC address from esptool output, or ``None``."""
-    m = _MAC_RE.search(text or "")
-    return m.group(1).lower() if m else None
+    """Return the (lowercased) factory MAC from esptool output, or ``None``.
+
+    Handles esptool v4 (``MAC: aa:..``) and v5 (``MAC:    aa:..``) and the
+    ``BASE MAC`` / EUI-64 lines of C5 / C6 / H2 (see
+    :func:`hil_controller.adapters.board_identity.parse_base_mac`).
+    """
+    from hil_controller.adapters.board_identity import parse_base_mac
+
+    return parse_base_mac(text)
 
 
 def parse_flash_size_bytes(text: str) -> int | None:

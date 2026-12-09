@@ -134,7 +134,7 @@ cd sbc-mcu-dut-controller && git submodule update --init
 cp -a ../usbip-hil-controller/run/. run/        # jobs.db, jobs/, uploads, controller.env, live topology
 git status --short run/                          # only run/topology.yaml may show as modified
 git diff run/topology.yaml                       # live file (incl. any unpushed local commit) vs public
-python3.12 -m venv .venv && .venv/bin/pip install -e ".[mcp,camera]"
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[mcp,camera,littlefs]"
 grep -nE 'HIL_(TOPOLOGY_FILE|DB_PATH)|usbip-hil-controller' run/controller.env   # fix absolute paths
 ```
 
