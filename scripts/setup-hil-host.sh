@@ -26,7 +26,11 @@
 # OPTIONAL capabilities (opt in via env var):
 #   HIL_SOLENOID_HUB=1        Install Blinka + MCP23017 libs and deploy the solenoid
 #                             CLI to /opt/hil (controls a USB hub's power buttons),
-#                             plus ~/turn_on.sh ~/turn_off.sh ~/all_on.sh ~/all_off.sh.
+#                             plus ~/turn_on.sh ~/turn_off.sh ~/all_on.sh. No
+#                             all_off.sh: a bulk OFF here cannot know the host's
+#                             hub-feed channels (rpi-hil003 ch0 powers a whole hub);
+#                             use the controller's All OFF button (verified, skips
+#                             hub feeds and protected devices) or turn_off.sh <ch>.
 #     HIL_SOLENOID_I2C_ADDRESS=0x20   MCP23017 address (A0/A1/A2 jumpers; default 0x20).
 #     HIL_SOLENOID_CHANNELS="0 1 2 3 4 5 6 7"   channels ~/all_on.sh pulses.
 #   HIL_CAMERA_SERVER=1       Install picamera2/opencv + deploy the snapshot server
@@ -507,23 +511,28 @@ PYVERIFY
         install -m 0644 "$SRC_DIR/vendor/hil-detection/usb_hub.py" /opt/hil/usb_hub.py
         echo "  solenoid CLI + driver deployed to /opt/hil"
         # Operator bench scripts (rpi-displays layout): ~/turn_on.sh <ch>, ~/turn_off.sh <ch>,
-        # ~/all_on.sh, ~/all_off.sh -> /opt/hil. turn_*.sh find the CLI next to their real path.
+        # ~/all_on.sh -> /opt/hil. turn_*.sh find the CLI next to their real path.
         install -m 0755 "$SRC_DIR/scripts/turn_on.sh" /opt/hil/turn_on.sh
         install -m 0755 "$SRC_DIR/scripts/turn_off.sh" /opt/hil/turn_off.sh
         SOLENOID_CHANNELS="${HIL_SOLENOID_CHANNELS:-0 1 2 3 4 5 6 7}"
-        # all_off.sh runs the turn_off.sh sequence (normalise ON, then one long press) on
-        # each channel in turn, ~15 s per channel. Not the CLI's all_off: that sends
-        # short-then-long on every channel.
-        printf '%s\n' '#!/usr/bin/env bash' '# Managed by setup-hil-host.sh — send OFF to every solenoid-hub channel.' \
-            "for ch in $SOLENOID_CHANNELS; do /opt/hil/turn_off.sh \"\$ch\" \"\$@\"; done" > /opt/hil/all_off.sh
+        # No all_off.sh: a host-side bulk OFF would also cut hub-feed channels (it cannot
+        # see the topology's hub_feed_channels). Remove a copy an older setup installed
+        # (only ours: the managed header), and its ~ symlink.
+        if [[ -f /opt/hil/all_off.sh ]] && grep -q 'Managed by setup-hil-host.sh' /opt/hil/all_off.sh; then
+            rm -f /opt/hil/all_off.sh
+            echo "  removed /opt/hil/all_off.sh (bulk OFF: use the controller's All OFF button)"
+        fi
+        if [[ -L "$HOME_DIR/all_off.sh" && "$(readlink "$HOME_DIR/all_off.sh")" == /opt/hil/all_off.sh ]]; then
+            rm -f "$HOME_DIR/all_off.sh"
+        fi
         printf '%s\n' '#!/usr/bin/env bash' '# Managed by setup-hil-host.sh — pulse every solenoid-hub channel ON.' \
             "for ch in $SOLENOID_CHANNELS; do /opt/hil/turn_on.sh \"\$ch\"; sleep 0.3; done" > /opt/hil/all_on.sh
-        chmod 0755 /opt/hil/all_on.sh /opt/hil/all_off.sh
-        for s in turn_on turn_off all_on all_off; do
+        chmod 0755 /opt/hil/all_on.sh
+        for s in turn_on turn_off all_on; do
             ln -sfn "/opt/hil/$s.sh" "$HOME_DIR/$s.sh"
             chown -h "$HIL_USER:$HIL_USER" "$HOME_DIR/$s.sh"
         done
-        echo "  bench scripts: ~/turn_on.sh ~/turn_off.sh ~/all_on.sh ~/all_off.sh -> /opt/hil (channels: $SOLENOID_CHANNELS)"
+        echo "  bench scripts: ~/turn_on.sh ~/turn_off.sh ~/all_on.sh -> /opt/hil (channels: $SOLENOID_CHANNELS)"
     else
         echo "  WARNING: solenoid_hub_cli.py not found next to this script — deploy /opt/hil manually" >&2
     fi
