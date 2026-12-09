@@ -169,8 +169,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
-                     force_power_probe)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     force_power_probe, power_hub_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -189,7 +189,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     bootsel_inverted=excluded.bootsel_inverted,
                     power_control=excluded.power_control,
                     build_target=excluded.build_target,
-                    force_power_probe=excluded.force_power_probe
+                    force_power_probe=excluded.force_power_probe,
+                    power_hub_json=excluded.power_hub_json
                 """,
                 (
                     d["id"],
@@ -213,6 +214,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     d.get("power_control"),
                     runtime_values["build_target"],
                     1 if d.get("force_power_probe") else 0,
+                    _seed_power_hub(d, runtime_values["hub_port_path"]),
                 ),
             )
             if existing:
@@ -382,6 +384,25 @@ async def _existing_device_row(db: aiosqlite.Connection, device_id: str) -> dict
     async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
         row = await cur.fetchone()
     return dict(row) if row else None
+
+
+def _seed_power_hub(device: dict[str, Any], hub_port_path: str | None) -> str | None:
+    """``power_hub`` as stored JSON; an invalid one is logged and not seeded.
+
+    The Smart USB Hub's controller port (port 0 / USB port 1) and a port that
+    does not match ``hub_port_path`` are refused here as well as in the API, so
+    a YAML typo can never point power at the hub's own ESP32-S3.
+    """
+    from hil_controller.adapters.um_smart_hub import validate_device_power
+
+    try:
+        hub = validate_device_power(
+            device.get("power_control"), device.get("power_hub"), hub_port_path=hub_port_path
+        )
+    except ValueError as exc:
+        log.error("topology seed: device %s power_hub not seeded: %s", device.get("id"), exc)
+        return None
+    return json.dumps(hub) if hub else None
 
 
 def _merge_runtime_device_fields(

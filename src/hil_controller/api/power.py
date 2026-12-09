@@ -1,0 +1,143 @@
+"""Manual power control and power read-back.
+
+- ``GET  /v1/devices/{id}/power``      backend + read-back (Smart USB Hub port
+                                        state incl. its start-up ``power_mode``)
+- ``POST /v1/devices/{id}/power``      ``{"action": "on" | "off" | "cycle"}``
+- ``GET  /v1/hosts/{id}/power-hubs``   read-only status of every Smart USB Hub
+                                        the host's devices are powered from
+
+One device's own port per call: there is no bulk switch. A device with a
+running job is refused (409) unless ``force`` is set. Every action is audited.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from hil_controller.auth.principal import Principal
+from hil_controller.auth.tokens import require_auth
+from hil_controller.db.connection import get_db
+
+router = APIRouter(tags=["power"])
+Auth = Annotated[Principal, Depends(require_auth)]
+
+
+class PowerAction(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    action: Literal["on", "off", "cycle"]
+    #: ``cycle`` only: seconds the port stays off.
+    off_s: float = Field(default=2.0, ge=0.0, le=30.0)
+    #: Allow switching a device a running job holds (default: refuse with 409).
+    force: bool = False
+
+
+async def _device(db_path: str, device_id: str) -> dict[str, Any]:
+    async with get_db(db_path) as db:
+        async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return dict(row)
+
+
+async def _running_job(db_path: str, device_id: str) -> str | None:
+    async with get_db(db_path) as db:
+        async with db.execute(
+            "SELECT id FROM jobs WHERE assigned_device = ? "
+            "AND state NOT IN ('finished','error','timeout','cancelled') LIMIT 1",
+            (device_id,),
+        ) as cur:
+            row = await cur.fetchone()
+    return row["id"] if row else None
+
+
+def _resolve(request: Request, device: dict[str, Any], source: str) -> Any:
+    from hil_controller.device_power import NoPowerControlError, resolve_device_power
+
+    try:
+        return resolve_device_power(
+            device,
+            getattr(request.app.state, "host_registry", None),
+            db_path=request.app.state.db_path,
+            source=source,
+        )
+    except NoPowerControlError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except KeyError as exc:
+        raise HTTPException(status_code=409, detail=f"unknown hub host: {exc}") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get("/v1/devices/{device_id}/power")
+async def get_device_power(request: Request, device_id: str, _auth: Auth) -> dict[str, Any]:
+    """The device's power backend and its read-back (read-only, switches nothing)."""
+    device = await _device(request.app.state.db_path, device_id)
+    power = _resolve(request, device, "api:read")
+    return {"device_id": device_id, **(await power.state())}
+
+
+@router.post("/v1/devices/{device_id}/power")
+async def post_device_power(
+    request: Request, device_id: str, body: PowerAction, auth: Auth
+) -> dict[str, Any]:
+    """Switch the device's own port on / off, or power-cycle it (audited).
+
+    A Smart USB Hub switch is only reported as done when the hub's read-back
+    agrees; on any hub error the response is 502 and no state change is claimed.
+    """
+    from hil_controller.device_power import DevicePowerError, audit_manual
+
+    db_path: str = request.app.state.db_path
+    device = await _device(db_path, device_id)
+    job = await _running_job(db_path, device_id)
+    if job and not body.force:
+        raise HTTPException(
+            status_code=409,
+            detail=f"device {device_id} is held by running job {job}; send force=true to "
+            "switch it anyway",
+        )
+    source = f"api:{auth.subject or auth.kind}"
+    power = _resolve(request, device, source)
+    try:
+        await power.act(body.action, off_s=body.off_s)
+    except DevicePowerError as exc:
+        await audit_manual(db_path, power, body.action, source=source, ok=False, error=str(exc))
+        raise HTTPException(
+            status_code=502, detail=f"{power.label}: {body.action} failed: {exc}"
+        ) from None
+    await audit_manual(db_path, power, body.action, source=source, ok=True)
+    return {
+        "device_id": device_id,
+        "action": body.action,
+        "ok": True,
+        "state": await power.state(),
+    }
+
+
+@router.get("/v1/hosts/{host_id}/power-hubs")
+async def get_host_power_hubs(request: Request, host_id: str, _auth: Auth) -> dict[str, Any]:
+    """Read-only status of the Smart USB Hubs powering this host's devices.
+
+    Per hub: fw, uptime, reset reason, ``s3_usb_connected`` and every port's
+    ``enabled`` / ``occupied`` / ``fault`` / volts / mA and start-up
+    ``power_mode`` (``manual`` | ``boot`` | ``connect``). The controller never
+    writes ``power_mode``; it is an operator setting on the hub.
+    """
+    from hil_controller.adapters.um_smart_hub import um_hub_ports_for_host, um_hub_status
+
+    db_path: str = request.app.state.db_path
+    async with get_db(db_path) as db:
+        async with db.execute("SELECT 1 FROM hosts WHERE id = ?", (host_id,)) as cur:
+            if await cur.fetchone() is None:
+                raise HTTPException(status_code=404, detail="Host not found")
+    ports = await um_hub_ports_for_host(db_path, host_id)
+    by_url: dict[str, list[dict[str, Any]]] = {}
+    for p in ports:
+        by_url.setdefault(p["url"], []).append(p)
+    hubs = [await um_hub_status(url, devices=devs) for url, devs in by_url.items()]
+    return {"host_id": host_id, "hubs": hubs}

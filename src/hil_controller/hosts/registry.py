@@ -339,7 +339,7 @@ class RealHostRegistry(HostRegistry):
                 "SELECT status, unavailable_reason, serial_port, hub_host_id, "
                 "hub_port_path, solenoid_channel, bootsel_channel, bootsel_inverted, "
                 "flasher, usb_serial, build_target, "
-                "power_control FROM devices WHERE id=?",
+                "power_control, power_hub_json FROM devices WHERE id=?",
                 (device["id"],),
             )
             drow = await cur.fetchone()

@@ -120,6 +120,28 @@ boards holding a latched I2C mux need `power_cycle` with
 `reset_via: "esptool"` — a soft reset that keeps the solenoid mapped (see
 hil-i2c-strands).
 
+### Smart USB Hub ports (`power_control: um-hub`)
+
+rpi-hil003's DUTs at `1-1.1.1.2`..`.7` sit behind an Unexpected Maker Smart
+USB Hub (`http://192.168.1.108`, fw 2.3.0). `uhubctl` does **not** cut their
+power (the hub reports ganged power; it only detaches logically): the hub's
+HTTP API does, per port, with read-back. API port `n` = USB port - 1.
+
+- **Never** touch `1-1.1.1.1` (n=0): it is the hub's own ESP32-S3. esptool,
+  serial open, reset or uhubctl on it reboots the hub controller and drops
+  all six DUT ports. The controller refuses it in every path.
+- Read first: `GET /v1/devices/{id}/power` (port state, mA, `power_mode`) or
+  `GET /v1/hosts/rpi-hil003/power-hubs` (all six ports). A port that is `on`
+  with ~0 mA and `occupied: false` has nothing plugged in.
+- Switch one port: `POST /v1/devices/{id}/power {"action": "on"|"off"|"cycle"}`
+  (MCP `device_power`, or the device's buttons in the web UI). Audited.
+- Never bulk-OFF; never change the hub's `power_mode` or other settings from
+  scripts (an operator decision; the ports are set to `boot`, all on at hub
+  start-up).
+- Devices: `power_control: um-hub` + `power_hub: {url, port}` (PATCH or the
+  device form). Jobs leave an on port on; the presence probe restores a port
+  it switched on back to off.
+
 ## Board rescue (probe → BOOTSEL → reflash)
 
 When a DUT itself is the problem (dead firmware, bricked app, unknown state),

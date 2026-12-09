@@ -882,6 +882,9 @@ async def edit_device_form(
     usb = json.loads(d.pop("usb_json") or "null") or {}
     d["usb_vid"] = usb.get("vid", "")
     d["usb_pid"] = usb.get("pid", "")
+    hub = json.loads(d.get("power_hub_json") or "null") or {}
+    d["power_hub_url"] = hub.get("url", "")
+    d["power_hub_port"] = hub.get("port", "")
     hosts = await _hosts(db_path)
     cameras = await _cameras(db_path)
     roi = dict(roi_row) if roi_row else None
@@ -1025,12 +1028,31 @@ async def create_device(
     bootsel_inverted: Annotated[str, Form()] = "",
     power_control: Annotated[str, Form()] = "",
     power_control_present: Annotated[str, Form()] = "",
+    power_hub_url: Annotated[str, Form()] = "",
+    power_hub_port: Annotated[str, Form()] = "",
     unavailable_kind: Annotated[str, Form()] = "",
     unavailable_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
     db_path: str = request.app.state.db_path
+    try:
+        power_hub_json = await _form_power_hub(
+            db_path, power_control, power_hub_url, power_hub_port,
+            hub_port_path=hub_port_path, hub_host_id=hub_host_id or host_id,
+        )
+    except ValueError as exc:
+        return _tr(
+            request,
+            "devices_form.html",
+            {
+                "device": None,
+                "hosts": await _hosts(db_path),
+                "cameras": await _cameras(db_path),
+                "token": hil_token,
+                "error": str(exc),
+            },
+        )
     if not id or not host_id:
         hosts = await _hosts(db_path)
         cameras = await _cameras(db_path)
@@ -1069,8 +1091,8 @@ async def create_device(
                     pool, status, serial_port, flasher, camera_id, qr_identifier,
                     manual_focus, illuminator_brightness,
                     hub_host_id, hub_port_path, solenoid_channel, usb_serial,
-                    bootsel_channel, bootsel_inverted, power_control)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    bootsel_channel, bootsel_inverted, power_control, power_hub_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     id,
                     host_id,
@@ -1093,6 +1115,7 @@ async def create_device(
                     bootsel_val,
                     bootsel_inv,
                     _power_control_value(power_control),
+                    power_hub_json,
                 ),
             )
             await _apply_availability(db, id, status, unavailable_kind, unavailable_reason)
@@ -1148,7 +1171,40 @@ async def _apply_availability(db, device_id: str, status: str, kind: str, reason
 
 
 #: ``devices.power_control`` choices offered by the device form ('' = solenoid / none).
-POWER_CONTROL_CHOICES = ("", "bridge-port", "bridge-port:force")
+POWER_CONTROL_CHOICES = ("", "bridge-port", "bridge-port:force", "um-hub")
+
+
+async def _form_power_hub(
+    db_path: str,
+    power_control: str,
+    url: str,
+    port: str,
+    *,
+    hub_port_path: str,
+    hub_host_id: str,
+) -> str | None:
+    """The form's Smart USB Hub fields as ``power_hub_json`` (None unless um-hub).
+
+    Same validation as PATCH /v1/devices: port 1..6, never the hub's own
+    ESP32-S3 (port 0 / USB port 1), ``hub_port_path`` = USB port n+1.
+    """
+    from hil_controller.adapters.um_smart_hub import (
+        host_protected_usb_paths,
+        validate_device_power,
+    )
+
+    pc = _power_control_value(power_control)
+    hub: dict[str, Any] | None = None
+    if (url or "").strip() or (port or "").strip():
+        hub = {"url": url.strip(), "port": port.strip() or None}
+    if pc != "um-hub":
+        hub = None  # the hub fields only mean something for um-hub
+    async with get_db(db_path) as db:
+        protected = await host_protected_usb_paths(db, hub_host_id)
+    value = validate_device_power(
+        pc, hub, hub_port_path=hub_port_path or None, protected_paths=protected
+    )
+    return json.dumps(value) if value else None
 
 
 def _power_control_value(raw: str) -> str | None:
@@ -1184,12 +1240,41 @@ async def update_device(
     bootsel_inverted: Annotated[str, Form()] = "",
     power_control: Annotated[str, Form()] = "",
     power_control_present: Annotated[str, Form()] = "",
+    power_hub_url: Annotated[str, Form()] = "",
+    power_hub_port: Annotated[str, Form()] = "",
     unavailable_kind: Annotated[str, Form()] = "",
     unavailable_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
     db_path: str = request.app.state.db_path
+    power_hub_json: str | None = None
+    if power_control_present:
+        try:
+            power_hub_json = await _form_power_hub(
+                db_path, power_control, power_hub_url, power_hub_port,
+                hub_port_path=hub_port_path, hub_host_id=hub_host_id or host_id,
+            )
+        except ValueError as exc:
+            async with get_db(db_path) as db:
+                async with db.execute("SELECT * FROM devices WHERE id = ?", (device_id,)) as cur:
+                    row = await cur.fetchone()
+            d = dict(row) if row else {"id": device_id}
+            if row is not None:
+                d["capabilities"] = json.loads(d.pop("capabilities_json", "[]"))
+            d.update(power_control=power_control, power_hub_url=power_hub_url,
+                     power_hub_port=power_hub_port, hub_port_path=hub_port_path)
+            return _tr(
+                request,
+                "devices_form.html",
+                {
+                    "device": d,
+                    "hosts": await _hosts(db_path),
+                    "cameras": await _cameras(db_path),
+                    "token": hil_token,
+                    "error": str(exc),
+                },
+            )
     usb_json = json.dumps({"vid": usb_vid, "pid": usb_pid}) if (usb_vid or usb_pid) else None
     focus_val = _parse_optional_float(manual_focus)
     brightness_val = _parse_optional_int(illuminator_brightness)
@@ -1231,7 +1316,8 @@ async def update_device(
                manual_focus=?, illuminator_brightness=?,
                hub_host_id=?, hub_port_path=?, solenoid_channel=?, usb_serial=?,
                bootsel_channel=?, bootsel_inverted=?,
-               power_control=CASE WHEN ? THEN ? ELSE power_control END
+               power_control=CASE WHEN ? THEN ? ELSE power_control END,
+               power_hub_json=CASE WHEN ? THEN ? ELSE power_hub_json END
                WHERE id=?""",
             (
                 host_id,
@@ -1256,6 +1342,8 @@ async def update_device(
                 # Only the device form sends the marker; other callers keep the value.
                 bool(power_control_present),
                 _power_control_value(power_control),
+                bool(power_control_present),
+                power_hub_json,
                 device_id,
             ),
         )
@@ -4834,10 +4922,55 @@ async def _solenoid_for_device(request: Request, device_id: str):
     return (hub, int(channel), hub_host_id), None
 
 
+async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLResponse:
+    """UI on/off/cycle for a ``power_control`` device (um-hub or bridge-port)."""
+    from hil_controller.device_power import (
+        DevicePowerError,
+        NoPowerControlError,
+        audit_manual,
+        resolve_device_power,
+    )
+
+    db_path: str = request.app.state.db_path
+    try:
+        power = resolve_device_power(
+            device,
+            getattr(request.app.state, "host_registry", None),
+            db_path=db_path,
+            source="web-ui",
+        )
+    except (NoPowerControlError, ValueError, KeyError) as exc:
+        return _bench_result_panel(
+            ok=False, title="Power control not usable", body_html=html.escape(str(exc))
+        )
+    try:
+        await power.act(verb)
+    except DevicePowerError as exc:
+        await audit_manual(db_path, power, verb, source="web-ui", ok=False, error=str(exc))
+        return _bench_result_panel(
+            ok=False, title=f"Power {verb} failed", body_html=html.escape(str(exc))
+        )
+    await audit_manual(db_path, power, verb, source="web-ui", ok=True)
+    state = await power.state()
+    note = (
+        f"Read back: {'on' if state.get('powered') else 'off'}"
+        if state.get("readable")
+        else "No read-back for this backend."
+    )
+    return _bench_result_panel(
+        ok=True, title=f"Power {verb}: {power.label}", body_html=html.escape(note)
+    )
+
+
 async def _solenoid_action(request, device_id, hil_token, verb):
     """Shared handler for the on/off/cycle solenoid UI buttons."""
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
+    device = await _device_row(request.app.state.db_path, device_id)
+    if device is not None and device.get("power_control"):
+        # Smart USB Hub / bridge port: the shared manual-power path (read-back,
+        # controller-port guard, audit), same as POST /v1/devices/{id}/power.
+        return await _port_power_action(request, device, verb)
     got, err = await _solenoid_for_device(request, device_id)
     if err is not None:
         return err

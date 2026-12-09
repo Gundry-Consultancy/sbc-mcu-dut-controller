@@ -47,6 +47,7 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
         "camera_id": None,
         "qr_identifier": None,
         "power_control": None,
+        "power_hub": None,
         # Boolean; the export emits it only when true, so false == unset.
         "force_power_probe": None,
     },
@@ -125,6 +126,21 @@ def _strand_parts(strand: dict[str, Any], key: str) -> Any:
     )
 
 
+def _power_hub_seed_form(device: dict[str, Any]) -> Any:
+    """What the seeder stores for a YAML ``power_hub`` (normalized url, int port;
+    None when invalid, since the seeder refuses it)."""
+    from hil_controller.adapters.um_smart_hub import validate_device_power
+
+    try:
+        return validate_device_power(
+            device.get("power_control"),
+            device.get("power_hub"),
+            hub_port_path=device.get("hub_port_path"),
+        )
+    except ValueError:
+        return None
+
+
 def _row_diff(section: str, db_row: dict[str, Any], yaml_row: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for field, default in SEEDED_FIELDS[section].items():
@@ -137,6 +153,8 @@ def _row_diff(section: str, db_row: dict[str, Any], yaml_row: dict[str, Any]) ->
                 yaml_v = _norm(_addr(yaml_row.get(field)))
             if section == "devices" and field == "host_id":
                 yaml_v = _norm(yaml_row.get("host_id"))
+            if section == "devices" and field == "power_hub":
+                yaml_v = _norm(_power_hub_seed_form(yaml_row))
         if db_v != yaml_v:
             out[field] = {"db": db_v, "yaml": yaml_v}
     return out
