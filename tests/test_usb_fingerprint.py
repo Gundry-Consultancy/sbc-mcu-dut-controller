@@ -126,6 +126,7 @@ async def test_fingerprint_classifies_bootloader_vs_runtime(app):
             [
                 {"busid": "1-1.1.3", "vid": "239a", "pid": "0035", "description": "UF2"}
             ],  # bootloader after first power-on
+            [],  # reset-cycle OFF verified: the port left the bus
             [
                 {"busid": "1-1.1.3", "vid": "239a", "pid": "8053", "description": "WipperSnapper"}
             ],  # runtime after reset
@@ -142,6 +143,62 @@ async def test_fingerprint_classifies_bootloader_vs_runtime(app):
     roles = {r["pid"]: r["role"] for r in rows}
     assert roles.get("0035") == "bootloader"
     assert roles.get("8053") == "runtime"
+
+
+_UF2 = {"busid": "1-1.1.3", "vid": "239a", "pid": "0035", "description": "UF2"}
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_fails_when_all_off_left_the_port_up(app):
+    """The solenoid did nothing: the port is still listed after all_off, so the
+    learn fails as power_control_ineffective (and the channel is pressed back ON)
+    instead of recording a 'fresh' appearance that never happened."""
+    from hil_controller.adapters.usb_fingerprint import (
+        FingerprintError,
+        UsbFingerprintAdapter,
+    )
+
+    fake_hub = FakeHub(sequence=[[_UF2]] * 50)
+    adapter = UsbFingerprintAdapter(
+        db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
+    )
+    with pytest.raises(FingerprintError, match="power-off had no effect on dev1 at 1-1.1.3"):
+        await adapter.learn(device_id="dev1", job_id="learn-noop")
+    assert fake_hub.calls[0] == "all_off"
+    assert fake_hub.calls[-1] == "port_on:3"  # restored to the known-ON state
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_fails_when_reset_cycle_off_had_no_effect(app):
+    from hil_controller.adapters.usb_fingerprint import (
+        FingerprintError,
+        UsbFingerprintAdapter,
+    )
+
+    fake_hub = FakeHub(sequence=[[], *([[_UF2]] * 50)])
+    adapter = UsbFingerprintAdapter(
+        db_path=app.state._test_db, hub=fake_hub, scan_fn=fake_hub.scan, settle_s=0
+    )
+    with pytest.raises(FingerprintError, match="power_control_ineffective"):
+        await adapter.learn(device_id="dev1", job_id="learn-noop2", include_reset_cycle=True)
+    assert fake_hub.calls.count("port_off:3") == 1
+    assert fake_hub.calls[-1] == "port_on:3"
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_tolerates_no_power_drop_when_not_required(app):
+    from hil_controller.adapters.usb_fingerprint import UsbFingerprintAdapter
+
+    fake_hub = FakeHub(sequence=[[_UF2]] * 50)
+    adapter = UsbFingerprintAdapter(
+        db_path=app.state._test_db,
+        hub=fake_hub,
+        scan_fn=fake_hub.scan,
+        settle_s=0,
+        require_power_drop=False,
+    )
+    rows = await adapter.learn(device_id="dev1", job_id="learn-tolerant")
+    assert [r["pid"] for r in rows] == ["0035"]
 
 
 @pytest.mark.asyncio

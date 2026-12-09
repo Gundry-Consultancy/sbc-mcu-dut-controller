@@ -1,44 +1,60 @@
 #!/usr/bin/env bash
 #
-# turn_off.sh <channel 0-7> [off_hold_seconds]
+# turn_off.sh <channel 0-7> [off_hold_seconds] [post_off_seconds]
 #
-# Power a solenoid-hub USB port OFF with a *generous, state-resetting* sequence,
-# because the soft-latch buttons toggle and their exact timing varies — a single
-# blind OFF press can land in the wrong state or not fully depower a board whose
-# USB has wedged. The sequence (all via the vendored solenoid_hub_cli.py, which
-# owns the MCP23017 timing):
+# Power a solenoid-hub USB port OFF. The solenoid presses the hub port's soft
+# power button: a SHORT press turns the port ON (idempotent), a LONG press turns
+# it OFF. So the OFF first puts the latch in a known state, then sends one
+# isolated long press:
 #
-#   1. short press      → turn ON (normalise the latch to a known powered state)
-#   2. wait             → let it settle
-#   3. press and hold   → the OFF press (off_hold_seconds, default 3.0)
-#   4. release + wait   → let the port fully depower (capacitors discharge)
+#   1. short press x N   → ON, ON (normalise to the known-ON state;
+#                          N = $HIL_SOLENOID_NORMALISE_PRESSES, default 2,
+#                          $HIL_SOLENOID_NORMALISE_GAP_S apart, default 3.0)
+#   2. wait              → $HIL_SOLENOID_PRE_OFF_WAIT_S (default 3.0), so the
+#                          hub never reads the presses as one gesture
+#   3. ONE long press    → the OFF (off_hold_seconds, default
+#                          $HIL_SOLENOID_OFF_HOLD_S or 3.0)
+#   4. wait              → post_off_seconds (default = the hold) so the port
+#                          fully depowers (capacitors discharge)
 #
-# The optional 2nd arg is the OFF-press hold in seconds; the depower wait scales
-# with it. A long hold (e.g. `turn_off.sh 4 10`) is the most reliable way to
-# clear a wedged native-USB board.
+# Every press is the CLI's `port_on <ch> --on-duration <s>`: one plain HIGH
+# pulse. The CLI's own `port_off` is NOT used: it always sends a short press
+# 0.5 s before the hold (short-then-long), which this sequence replaces. Works
+# with every deployed solenoid_hub_cli.py.
 #
-# Resolve the CLI relative to this script's real location (follows symlinks,
-# e.g. ~/turn_off.sh -> repo scripts/), falling back to the /opt/hil/ deploy path.
+# This script only SENDS the OFF. Check the device actually left the bus
+# (e.g. `test -e /dev/serial/by-path/...`); the controller does, and fails
+# with "power-off had no effect" when it did not.
+#
+# A long hold (e.g. `turn_off.sh 4 10`) is the most reliable way to clear a
+# wedged native-USB board. Resolves the CLI relative to this script's real
+# location (follows symlinks, e.g. ~/turn_off.sh -> repo scripts/), falling
+# back to the /opt/hil/ deploy path.
 
 set -euo pipefail
 
 usage() {
-    echo "usage: $(basename "$0") <channel 0-7> [off_hold_seconds]" >&2
+    echo "usage: $(basename "$0") <channel 0-7> [off_hold_seconds] [post_off_seconds]" >&2
     exit 2
 }
 
 ch="${1:-}"
 [ -n "$ch" ] || usage
-hold="${2:-3.0}"
+hold="${2:-${HIL_SOLENOID_OFF_HOLD_S:-3.0}}"
+post="${3:-$hold}"
+on_s="${HIL_SOLENOID_ON_PRESS_S:-0.2}"
+presses="${HIL_SOLENOID_NORMALISE_PRESSES:-2}"
+gap="${HIL_SOLENOID_NORMALISE_GAP_S:-3.0}"
+pre="${HIL_SOLENOID_PRE_OFF_WAIT_S:-3.0}"
 
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cli="$here/solenoid_hub_cli.py"
 [ -f "$cli" ] || cli="/opt/hil/solenoid_hub_cli.py"
 
-# on_first (short ON, ~0.3s) resets the latch to ON; sleep-between (2.0s) waits;
-# off-duration is the held OFF press; post-off-s waits for full depower.
-exec python3 "$cli" port_off "$ch" \
-    --on-duration 0.3 \
-    --sleep-between 2.0 \
-    --off-duration "$hold" \
-    --post-off-s "$hold"
+for ((i = 1; i <= presses; i++)); do
+    [ "$i" -gt 1 ] && sleep "$gap"
+    python3 "$cli" port_on "$ch" --on-duration "$on_s"   # short press = ON
+done
+[ "$presses" -gt 0 ] && sleep "$pre"
+python3 "$cli" port_on "$ch" --on-duration "$hold"       # ONE long press = OFF
+sleep "$post"

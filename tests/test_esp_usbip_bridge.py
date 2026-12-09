@@ -377,3 +377,50 @@ def test_describe_exhaustion_recent_event_without_before_snapshot():
     from hil_controller.adapters.esp_usbip_bridge import describe_channel_exhaustion
 
     assert describe_channel_exhaustion(None, _claims(1, ms_ago=5_000)) is not None
+
+
+async def test_power_cycle_off_without_effect_raises_when_required():
+    """The bridge accepts the OFF but the DUT never leaves the bus: with
+    require_power_drop the cycle fails as power_control_ineffective after
+    requesting power back on, instead of a silent False."""
+    from hil_controller.adapters.power_verify import PowerOffIneffectiveError
+
+    fake = FakeBridge()
+    fake._set_power = lambda *_: None  # the port never actually switches
+    lines: list[str] = []
+    power = BridgePortPower(fake.client(), "1-1.1")
+    with pytest.raises(PowerOffIneffectiveError) as info:
+        await power.power_cycle(
+            off_s=0,
+            settle_s=0,
+            disappear_timeout_s=0,
+            reappear_timeout_s=0,
+            on_line=lines.append,
+            require_power_drop=True,
+            device="mcu-s3",
+        )
+    assert str(info.value).startswith(
+        "power-off had no effect on mcu-s3 (bridge port 1-1.1): device still enumerated"
+    )
+    assert [p for p, _ in fake.posts()] == ["/api/ports/1-1.1/off", "/api/ports/1-1.1/on"]
+    assert any(line.startswith("ERROR: power-off had no effect") for line in lines)
+
+
+async def test_power_cycle_unverified_power_but_device_gone_is_not_ineffective():
+    """Read-back outage after the OFF: the DUT cannot be shown present, so the
+    old 'cannot pass' False stands even with require_power_drop."""
+    fake = FakeBridge()
+    original = fake.handle
+
+    def lose_observation(request):
+        if request.method == "GET" and fake.posts():
+            return httpx.Response(503, json={"error": "host busy"})
+        return original(request)
+
+    client = EspUsbipBridgeClient(
+        BASE_URL, client=httpx.AsyncClient(transport=httpx.MockTransport(lose_observation))
+    )
+    assert not await BridgePortPower(client, "1-1.1").power_cycle(
+        off_s=0, settle_s=0, disappear_timeout_s=0, reappear_timeout_s=0,
+        require_power_drop=True,
+    )

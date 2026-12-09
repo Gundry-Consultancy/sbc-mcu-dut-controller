@@ -313,6 +313,8 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         ("power_up_json", "TEXT"),
         # USB busids the controller never touches (usb_protection.py).
         ("protected_usb_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+        # Solenoid press timings (adapters/solenoid_hub.py SolenoidTiming).
+        ("solenoid_timing_json", "TEXT"),
     ]:
         try:
             await db.execute(f"ALTER TABLE hosts ADD COLUMN {col} {defn}")

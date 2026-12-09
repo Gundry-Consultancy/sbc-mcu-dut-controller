@@ -61,6 +61,28 @@ def hub_feed_channels(host: dict[str, Any]) -> list[int]:
     return sorted({int(str(ch).strip(), 0) for ch in raw})
 
 
+def solenoid_timing_json(host: dict[str, Any]) -> str | None:
+    """The host's ``solenoid_timing`` as JSON (None when unset or invalid).
+
+    Only the keys given are stored (the rest keep their defaults), so the
+    topology export round-trips. An invalid mapping is logged and ignored: the
+    host then uses the default timings rather than failing start-up.
+    """
+    raw = host.get("solenoid_timing")
+    if not raw:
+        return None
+    from hil_controller.adapters.solenoid_hub import SolenoidTiming
+
+    try:
+        if not isinstance(raw, dict):
+            raise ValueError(f"expected a mapping, got {type(raw).__name__}")
+        SolenoidTiming.from_mapping(raw)
+    except (ValueError, TypeError) as exc:
+        log.error("host %s: invalid solenoid_timing ignored: %s", host.get("id"), exc)
+        return None
+    return json.dumps(raw, sort_keys=True)
+
+
 async def seed_topology(db_path: str, topology_file: str) -> None:
     if not topology_file:
         return
@@ -89,8 +111,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                 INSERT INTO hosts
                     (id, role, addr, transport, ssh_user, ssh_key_path,
                      max_concurrent_jobs, capabilities_json, status, api_url, token_env,
-                     hub_feed_channels_json, power_up_json, protected_usb_paths_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     hub_feed_channels_json, power_up_json, protected_usb_paths_json,
+                     solenoid_timing_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     role=excluded.role, addr=excluded.addr,
                     transport=excluded.transport, ssh_user=excluded.ssh_user,
@@ -100,7 +123,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     api_url=excluded.api_url, token_env=excluded.token_env,
                     hub_feed_channels_json=excluded.hub_feed_channels_json,
                     power_up_json=excluded.power_up_json,
-                    protected_usb_paths_json=excluded.protected_usb_paths_json
+                    protected_usb_paths_json=excluded.protected_usb_paths_json,
+                    solenoid_timing_json=excluded.solenoid_timing_json
                 """,
                 (
                     h["id"],
@@ -118,6 +142,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     json.dumps(hub_feed_channels(h)),
                     json.dumps(h["power_up"]) if h.get("power_up") else None,
                     json.dumps(normalise_protected(h.get("protected_usb_paths"))),
+                    solenoid_timing_json(h),
                 ),
             )
 

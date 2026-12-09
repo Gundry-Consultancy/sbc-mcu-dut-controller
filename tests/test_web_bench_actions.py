@@ -23,6 +23,11 @@ TOKEN = "test-token-for-ci"
 COOKIE = {"hil_token": TOKEN}
 
 
+def _long_press(argv: list[str], ch: str) -> bool:
+    """The solenoid OFF: one CLI ``port_on <ch> --on-duration <hold>`` press."""
+    return argv[2:4] == ["port_on", ch] and "--on-duration" in argv
+
+
 def _result(exit_status: int = 0, stdout: str = "", stderr: str = "") -> MagicMock:
     r = MagicMock(spec=ExecResult)
     r.exit_status = exit_status
@@ -128,9 +133,9 @@ async def test_reset_calls_solenoid_port_off_then_port_on(bench_client) -> None:
     assert "Power-cycled channel 3" in r.text
 
     argvs = [c.args[0] for c in app.state.stub_transport.exec.call_args_list]
-    # power_cycle = port_off followed by port_on
-    assert any(a[2:4] == ["port_off", "3"] for a in argvs if len(a) > 3)
-    assert any(a[2:4] == ["port_on", "3"] for a in argvs if len(a) > 3)
+    # power_cycle = OFF (one long press) followed by a short ON press
+    assert any(_long_press(a, "3") for a in argvs)
+    assert argvs[-1][2:] == ["port_on", "3"]
 
 
 @pytest.mark.asyncio
@@ -198,7 +203,7 @@ async def test_power_off_presses_port_off(bench_client) -> None:
     assert r.status_code == 200
     assert "Powered OFF channel 3" in r.text
     argvs = [c.args[0] for c in app.state.stub_transport.exec.call_args_list]
-    assert any(a[2:4] == ["port_off", "3"] for a in argvs if len(a) > 3)
+    assert any(_long_press(a, "3") for a in argvs)
 
 
 @pytest.mark.asyncio
@@ -253,7 +258,11 @@ async def test_host_solenoid_all_off(bench_client) -> None:
     assert r.status_code == 200
     assert "All channels OFF" in r.text
     argvs = [c.args[0] for c in app.state.stub_transport.exec.call_args_list]
-    assert any(a[-1] == "all_off" for a in argvs)
+    # one long (OFF) press per bank-A channel, never the CLI's short-long all_off
+    assert [a[3] for a in argvs if len(a) > 3 and _long_press(a, a[3])] == [
+        str(c) for c in range(8)
+    ]
+    assert not any(a[-1] == "all_off" for a in argvs)
 
 
 @pytest.mark.asyncio
@@ -265,7 +274,7 @@ async def test_host_solenoid_bootsel_holds_bank_b_and_cycles_bank_a(bench_client
     argvs = [c.args[0] for c in app.state.stub_transport.exec.call_args_list]
     # held B10 (2+8), cycled A2 (off then on), released B10
     assert any(a[2:4] == ["port_on", "10"] for a in argvs if len(a) > 3)
-    assert any(a[2:4] == ["port_off", "2"] for a in argvs if len(a) > 3)
+    assert any(_long_press(a, "2") for a in argvs)
     assert any(a[2:4] == ["port_on", "2"] for a in argvs if len(a) > 3)
     assert any(a[2:4] == ["port_off", "10"] for a in argvs if len(a) > 3)
 

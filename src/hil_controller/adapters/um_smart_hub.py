@@ -688,6 +688,8 @@ class UmHubPortPower:
         disappear_timeout_s: float = 10.0,
         reappear_timeout_s: float = 30.0,
         poll_s: float = 0.5,
+        require_power_drop: bool = False,
+        device: str | None = None,
     ) -> bool:
         """Off -> (await gone) -> off_s -> on -> (await back) -> settle.
 
@@ -696,6 +698,12 @@ class UmHubPortPower:
         already proves the port's VBUS was switched. Returns True when the
         device was seen to go and come back (or no presence check was given).
         Power is always requested back on after a successful off.
+
+        With ``require_power_drop`` a DUT that was present and is still present
+        ``disappear_timeout_s`` after the OFF (VBUS off by read-back, yet the
+        board stays up: powered from elsewhere) raises
+        :class:`~hil_controller.adapters.power_verify.PowerOffIneffectiveError`
+        after power is switched back on.
         """
         was_present = await present() if present is not None else None
         if was_present is not None:
@@ -716,6 +724,15 @@ class UmHubPortPower:
                     else f"WARNING: device still present {disappear_timeout_s:.0f}s after "
                     "power-off"
                 )
+                if not gone_ok and require_power_drop:
+                    from hil_controller.adapters.power_verify import PowerOffIneffectiveError
+
+                    # the finally below switches the port back on first
+                    raise PowerOffIneffectiveError(
+                        device=device or "the DUT",
+                        backend=self.label,
+                        timeout_s=disappear_timeout_s,
+                    )
             remaining = off_s - (time.monotonic() - started)
             if remaining > 0:
                 await asyncio.sleep(remaining)

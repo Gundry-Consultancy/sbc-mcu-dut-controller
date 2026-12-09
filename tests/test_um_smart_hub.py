@@ -1075,3 +1075,65 @@ async def test_power_state_needs_the_rails(api, hub):
     assert "main 5V absent" in state["note"]
     r = await c.post("/v1/devices/mcu-c5/power", json={"action": "on"})
     assert r.status_code == 502 and "not powered" in r.text
+
+
+class _BackPoweredHost(LinkedHost):
+    """The board stays enumerated whatever the hub port does (powered from elsewhere)."""
+
+    async def exec(self, argv: list[str], **_kw: Any) -> _R:
+        self.calls.append(" ".join(argv))
+        return _R(0, "")
+
+
+async def test_power_cycle_stage_fails_when_dut_survives_the_off(hub, no_sleep):
+    """VBUS read back off, yet the DUT never leaves the bus: the OFF had no
+    effect on the DUT. Fail as power_control_ineffective, port back on."""
+    from hil_controller.adapters.bench_stages import (
+        BenchContext,
+        HostUsbWedgedError,
+        PowerControlIneffectiveError,
+        _stage_power_cycle,
+    )
+
+    ssh = _BackPoweredHost(hub, 3)
+    ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
+                       log_serial_port=NODE, device=_device())
+    with pytest.raises(PowerControlIneffectiveError, match="power-off had no effect") as info:
+        # short window: um-hub's wait is wall-clock and sleep is stubbed here
+        await _stage_power_cycle({"type": "power_cycle", "disappear_timeout_s": 0.2}, ctx)
+    assert not isinstance(info.value, HostUsbWedgedError)
+    assert "um-hub" in str(info.value)
+    assert [q["on"] for _p, q in hub.posts()] == ["0", "1"]
+    assert hub.enabled[3] is True
+
+
+async def test_power_cycle_stage_back_powered_tolerated_when_not_required(hub, no_sleep):
+    from hil_controller.adapters.bench_stages import BenchContext, _stage_power_cycle
+
+    ssh = _BackPoweredHost(hub, 3)
+    lines: list[str] = []
+    ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
+                       log_serial_port=NODE, device=_device(), emit=lines.append)
+    await _stage_power_cycle(
+        {"type": "power_cycle", "require_power_drop": False, "disappear_timeout_s": 0.2,
+         "reappear_timeout_s": 0.2},
+        ctx,
+    )
+    assert hub.enabled[3] is True
+    assert any("still present" in ln for ln in lines)
+
+
+async def test_recovery_cycle_through_hub_fails_when_dut_survives_the_off(hub, no_sleep):
+    from hil_controller.adapters.bench_stages import (
+        BenchContext,
+        PowerControlIneffectiveError,
+        _hub_power_cycle,
+        _port_power,
+    )
+
+    ssh = _BackPoweredHost(hub, 3)
+    ctx = BenchContext(dut_transport=ssh, hub_transport=ssh, flash_serial_port=NODE,
+                       log_serial_port=NODE, device=_device())
+    with pytest.raises(PowerControlIneffectiveError):
+        await _hub_power_cycle(ctx, _port_power(ctx), off_s=0.1, settle_s=0, stage={})
+    assert hub.enabled[3] is True

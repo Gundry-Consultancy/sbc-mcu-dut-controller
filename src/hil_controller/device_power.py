@@ -15,6 +15,12 @@ safety checks whatever powers the DUT:
   whole hub (rpi-hil003 ch0, the Smart USB Hub's supply) is refused outright:
   switching it would cut every board behind that hub, and the hub itself.
 
+An ``off`` or ``cycle`` is verified when the device has a ``serial_port`` on a
+known host: if the DUT was enumerated before the OFF and still is 10 s after
+it, the OFF had no effect. Power goes back ON and the action fails with
+``power-off had no effect on <device> (<backend>): device still enumerated``
+(``power_control_ineffective``).
+
 Only ever one device's own port. There is no bulk on/off here, and nothing
 that touches a hub's controller port. Every action is written to the audit log
 (``power.manual``) and the Smart USB Hub switches also as
@@ -25,9 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from hil_controller.adapters.power_verify import PowerOffIneffectiveError, await_absent
 from hil_controller.adapters.um_smart_hub import (
     UmHubError,
     UmHubPortPower,
@@ -59,6 +67,29 @@ class DevicePower:
     device_id: str
     impl: Any
     channel: int | None = None
+    #: ``test -e <serial_port>`` on the device's host, for OFF verification
+    #: (None = cannot be checked). Raises when the check itself fails.
+    present: Callable[[], Awaitable[bool]] | None = None
+    disappear_timeout_s: float = 10.0
+
+    async def _off_verified(
+        self, off: Callable[[], Awaitable[Any]], on: Callable[[], Awaitable[Any]]
+    ) -> None:
+        """``off()``, then fail (after ``on()``) if the DUT stayed enumerated."""
+        was_present = False
+        if self.present is not None:
+            try:
+                was_present = await self.present()
+            except Exception:  # noqa: BLE001 — unknown pre-state: cannot verify
+                was_present = False
+        await off()
+        if was_present and self.present is not None and not await await_absent(
+            self.present, timeout_s=self.disappear_timeout_s
+        ):
+            await on()  # back to the known-ON state
+            raise PowerOffIneffectiveError(
+                device=self.device_id, backend=self.label, timeout_s=self.disappear_timeout_s
+            )
 
     async def state(self) -> dict[str, Any]:
         """Read-back where the backend has one; ``readable: False`` otherwise."""
@@ -111,28 +142,37 @@ class DevicePower:
             raise ValueError(f"action must be one of {ACTIONS}")
         try:
             if self.kind == "solenoid":
-                assert self.channel is not None
+                channel = self.channel
+                assert channel is not None
                 if action == "on":
-                    await self.impl.port_on(self.channel)
-                elif action == "off":
-                    await self.impl.port_off(self.channel)
-                else:
-                    await self.impl.power_cycle(self.channel)
+                    await self.impl.port_on(channel)
+                    return
+                await self._off_verified(
+                    lambda: self.impl.port_off(channel), lambda: self.impl.port_on(channel)
+                )
+                if action == "cycle":
+                    await self.impl.port_on(channel)
                 return
             if action == "on":
                 await self.impl.on()
             elif action == "off":
-                await self.impl.off()
+                await self._off_verified(self.impl.off, self.impl.on)
             else:
-                try:
-                    await self.impl.off()
-                except UmHubError:
-                    await self.impl.restore_on_after_failed_off()
-                    raise
+
+                async def _off() -> None:
+                    try:
+                        await self.impl.off()
+                    except UmHubError:
+                        await self.impl.restore_on_after_failed_off()
+                        raise
+
+                await self._off_verified(_off, self.impl.on)
                 try:
                     await asyncio.sleep(off_s)
                 finally:
                     await self.impl.on()
+        except PowerOffIneffectiveError as exc:
+            raise DevicePowerError(str(exc)) from exc
         except (UmHubError, ValueError) as exc:
             raise DevicePowerError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 — bridge / solenoid errors, reported as-is
@@ -152,10 +192,11 @@ async def resolve_device_power(
     be read, so the hub-feed guard would be silently off (refused instead).
     """
     dev_id = str(device.get("id") or "")
+    present = _presence_probe(device, registry)
     if uses_um_hub_power(device):
         hub = port_power_for_device(device, source=source, audit=db_audit(db_path))
         assert hub is not None
-        return DevicePower("um-hub", hub.label, dev_id, hub)
+        return DevicePower("um-hub", hub.label, dev_id, hub, present=present)
     hub_host_id = device.get("hub_host_id") or device.get("host_id")
     from hil_controller.adapters.esp_usbip_bridge import BridgePortPower, bridge_power_force
 
@@ -173,7 +214,7 @@ async def resolve_device_power(
                 "hub host and a hub_port_path"
             )
         bridge = BridgePortPower(client, str(port), force=force)
-        return DevicePower("bridge-port", bridge.label, dev_id, bridge)
+        return DevicePower("bridge-port", bridge.label, dev_id, bridge, present=bridge.present)
     channel = device.get("solenoid_channel")
     if channel is None:
         raise NoPowerControlError(
@@ -198,8 +239,37 @@ async def resolve_device_power(
             "(hub_feed_channels); it is never switched by hand or by the controller"
         )
     return DevicePower(
-        "solenoid", f"solenoid ch {channel} on {hub_host_id}", dev_id, adapter, int(channel)
+        "solenoid",
+        f"solenoid ch {channel} on {hub_host_id}",
+        dev_id,
+        adapter,
+        int(channel),
+        present=present,
     )
+
+
+def _presence_probe(
+    device: dict[str, Any], registry: Any
+) -> Callable[[], Awaitable[bool]] | None:
+    """``test -e <serial_port>`` on the device's own host, or None."""
+    node = device.get("serial_port")
+    if not node or registry is None:
+        return None
+    try:
+        transport = registry.transport_for(device.get("host_id"))
+    except (KeyError, AttributeError):
+        return None
+    if transport is None or not hasattr(transport, "exec"):
+        return None
+
+    async def present() -> bool:
+        res = await transport.exec(["test", "-e", str(node)])
+        status = getattr(res, "exit_status", None)
+        if status not in (0, 1):
+            raise RuntimeError(f"test -e {node} exited {status}")
+        return bool(status == 0)
+
+    return present
 
 
 async def audit_manual(

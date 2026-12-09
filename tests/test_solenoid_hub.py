@@ -10,10 +10,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from hil_controller.adapters import solenoid_hub as solenoid_mod
+from hil_controller.adapters.power_verify import PowerOffIneffectiveError
 from hil_controller.adapters.solenoid_hub import (
     DEFAULT_CLI_PATH,
     SolenoidHubAdapter,
     SolenoidHubError,
+    SolenoidTiming,
     _channel_arg,
 )
 from hil_controller.hosts.base import ExecResult
@@ -67,12 +70,44 @@ def test_default_cli_path_is_opt_hil() -> None:
 # --------------------------------------------------------------------------- #
 
 
+CLI = ["python3", DEFAULT_CLI_PATH]
+
+
+def _short(ch: int) -> list[str]:
+    return [*CLI, "port_on", str(ch)]
+
+
+def _long(ch: int, hold: float = 3.0) -> list[str]:
+    return [*CLI, "port_on", str(ch), "--on-duration", str(hold)]
+
+
+def _off_seq(ch: int, hold: float = 3.0) -> list[list[str]]:
+    """The bank-A OFF: two normalising short ONs, then one isolated long press."""
+    return [_short(ch), _short(ch), _long(ch, hold)]
+
+
+def _record_sleeps(monkeypatch) -> list[float]:
+    waits: list[float] = []
+
+    async def fake_sleep(s: float) -> None:
+        waits.append(s)
+
+    monkeypatch.setattr(solenoid_mod, "_sleep", fake_sleep)
+    return waits
+
+
 @pytest.mark.asyncio
-async def test_all_off_argv() -> None:
+async def test_all_off_round_robin_normalise_then_one_long_press_each(monkeypatch) -> None:
+    waits = _record_sleeps(monkeypatch)
     tp = _transport()
     hub = SolenoidHubAdapter(transport=tp)
-    await hub.all_off()
-    assert _argvs(tp) == [["python3", DEFAULT_CLI_PATH, "all_off"]]
+    assert await hub.all_off() == list(range(8))
+    argvs = _argvs(tp)
+    # never the CLI's blanket all_off (its port_off sends short-then-long)
+    assert all(a[2] != "all_off" and a[2] != "port_off" for a in argvs)
+    chans = list(range(8))
+    assert argvs == [_short(c) for c in chans] * 2 + [_long(c) for c in chans]
+    assert waits == [3.0, 3.0]  # between the ON passes, then before the long presses
 
 
 @pytest.mark.asyncio
@@ -84,40 +119,72 @@ async def test_port_on_argv() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_off_argv_includes_off_duration() -> None:
+async def test_port_off_normalises_on_then_one_isolated_long_press(monkeypatch) -> None:
+    waits = _record_sleeps(monkeypatch)
     tp = _transport()
     hub = SolenoidHubAdapter(transport=tp)
-    await hub.port_off(5)  # default hold_s=1.0; latch double-press (presses=2)
-    off = ["python3", DEFAULT_CLI_PATH, "port_off", "5", "--off-duration", "1.0"]
+    await hub.port_off(5)
+    # 2 short ONs 3 s apart, >= 3 s wait, ONE long press (default hold 3.0 s);
+    # never the CLI's port_off (it forces a short press 0.5 s before the hold)
+    assert _argvs(tp) == _off_seq(5)
+    assert waits == [3.0, 3.0]
+
+
+@pytest.mark.asyncio
+async def test_port_off_custom_hold_and_post_off(monkeypatch) -> None:
+    waits = _record_sleeps(monkeypatch)
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    await hub.port_off(0, hold_s=4.5, post_off_s=2.0)
+    assert _argvs(tp) == _off_seq(0, 4.5)
+    assert waits == [3.0, 3.0, 2.0]  # the depower settle comes after the long press
+
+
+@pytest.mark.asyncio
+async def test_port_off_uses_host_timing(monkeypatch) -> None:
+    waits = _record_sleeps(monkeypatch)
+    tp = _transport()
+    timing = {"off_hold_s": 5.0, "normalise_presses": 3, "normalise_gap_s": 4.0,
+              "pre_off_wait_s": 6.0, "on_press_s": 0.25}
+    hub = SolenoidHubAdapter(transport=tp, timing=timing)
+    await hub.port_off(2)
+    short = [*CLI, "port_on", "2", "--on-duration", "0.25"]
+    assert _argvs(tp) == [short, short, short, _long(2, 5.0)]
+    assert waits == [4.0, 4.0, 6.0]
+
+
+@pytest.mark.asyncio
+async def test_port_off_without_normalise_is_a_single_long_press(monkeypatch) -> None:
+    waits = _record_sleeps(monkeypatch)
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp, timing=SolenoidTiming(normalise_presses=0))
+    await hub.port_off(1)
+    assert _argvs(tp) == [_long(1)]
+    assert waits == []
+
+
+@pytest.mark.asyncio
+async def test_port_off_bank_b_keeps_legacy_cli_release(monkeypatch) -> None:
+    """Bank B (BOOTSEL presses) is not a latching power button: unchanged."""
+    waits = _record_sleeps(monkeypatch)
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    await hub.port_off(12)
+    off = [*CLI, "port_off", "12", "--off-duration", "1.0"]
     assert _argvs(tp) == [off, off]
+    assert waits == [0.12]
 
 
-@pytest.mark.asyncio
-async def test_port_off_custom_hold() -> None:
-    tp = _transport()
-    hub = SolenoidHubAdapter(transport=tp)
-    await hub.port_off(0, hold_s=0.3, presses=1)  # single press for argv-content focus
-    assert _argvs(tp) == [["python3", DEFAULT_CLI_PATH, "port_off", "0", "--off-duration", "0.3"]]
-
-
-@pytest.mark.asyncio
-async def test_port_off_double_press_with_gap_and_post_off_on_last(monkeypatch) -> None:
-    import asyncio
-
-    gaps: list[float] = []
-
-    async def fake_sleep(s):
-        gaps.append(s)
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-    tp = _transport()
-    hub = SolenoidHubAdapter(transport=tp)
-    await hub.port_off(4, hold_s=3.0, post_off_s=2.0)  # defaults: presses=2, gap=0.12
-    argvs = _argvs(tp)
-    assert len(argvs) == 2  # pressed twice for a reliable latch
-    assert gaps == [0.12]  # one 120 ms gap between the presses
-    assert "--post-off-s" not in argvs[0]  # depower settle only after the LAST press
-    assert argvs[1][-2:] == ["--post-off-s", "2.0"]
+def test_timing_from_mapping_validates() -> None:
+    assert SolenoidTiming.from_mapping(None) == SolenoidTiming()
+    assert SolenoidTiming.from_json('{"off_hold_s": 4}').off_hold_s == 4.0
+    with pytest.raises(ValueError, match="unknown key"):
+        SolenoidTiming.from_mapping({"hold": 3})
+    with pytest.raises(ValueError, match="off_hold_s"):
+        SolenoidTiming.from_mapping({"off_hold_s": 0})
+    with pytest.raises(ValueError, match="normalise_presses"):
+        SolenoidTiming.from_mapping({"normalise_presses": -1})
+    assert SolenoidTiming().off_sequence_s() == pytest.approx(0.2 * 2 + 3.0 + 3.0 + 3.0)
 
 
 @pytest.mark.asyncio
@@ -145,8 +212,8 @@ async def test_custom_cli_path_and_python() -> None:
         cli_path="/home/pi/dev/solenoid.py",
         python="python3.11",
     )
-    await hub.all_off()
-    assert _argvs(tp) == [["python3.11", "/home/pi/dev/solenoid.py", "all_off"]]
+    await hub.port_on(0)
+    assert _argvs(tp) == [["python3.11", "/home/pi/dev/solenoid.py", "port_on", "0"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +234,7 @@ async def test_error_message_includes_stderr_summary() -> None:
     tp = _transport(_result(2, stderr="missing adafruit_mcp230xx"))
     hub = SolenoidHubAdapter(transport=tp)
     try:
-        await hub.all_off()
+        await hub.port_on(0)
     except SolenoidHubError as exc:
         assert "missing adafruit_mcp230xx" in str(exc)
     else:
@@ -192,18 +259,75 @@ async def test_invalid_channel_raises_before_transport_call() -> None:
 async def test_power_cycle_calls_port_off_then_port_on() -> None:
     tp = _transport()
     hub = SolenoidHubAdapter(transport=tp)
-    await hub.power_cycle(4)
-    calls = _argvs(tp)
-    # port_off is now a latch double-press (2x) then port_on once.
-    assert [c[2] for c in calls] == ["port_off", "port_off", "port_on"]
-    assert all(c[3] == "4" for c in calls)
+    assert await hub.power_cycle(4) is None  # no presence probe: nothing verified
+    assert _argvs(tp) == [*_off_seq(4), _short(4)]
 
 
 @pytest.mark.asyncio
-async def test_power_cycle_passes_off_s_through() -> None:
+async def test_power_cycle_passes_off_s_through_as_the_hold() -> None:
     tp = _transport()
     hub = SolenoidHubAdapter(transport=tp)
-    await hub.power_cycle(2, off_s=0.3)
-    off_argv = _argvs(tp)[0]
-    assert "--off-duration" in off_argv
-    assert off_argv[off_argv.index("--off-duration") + 1] == "0.3"
+    await hub.power_cycle(2, off_s=4.0)
+    assert _argvs(tp)[2] == _long(2, 4.0)
+
+
+def _presence(states: list[bool]):
+    """A presence probe answering *states* in turn (the last one repeats)."""
+    seen: list[bool] = []
+
+    async def present() -> bool:
+        v = states[min(len(seen), len(states) - 1)]
+        seen.append(v)
+        return v
+
+    return present, seen
+
+
+@pytest.mark.asyncio
+async def test_power_cycle_verified_when_device_disappears() -> None:
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    present, _ = _presence([True, True, False])
+    assert await hub.power_cycle(3, present=present, disappear_timeout_s=5) is True
+    assert _argvs(tp) == [*_off_seq(3), _short(3)]
+
+
+@pytest.mark.asyncio
+async def test_power_cycle_off_without_effect_restores_on_and_raises() -> None:
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    present, seen = _presence([True])  # never leaves the bus
+    with pytest.raises(PowerOffIneffectiveError) as ei:
+        await hub.power_cycle(
+            2, present=present, disappear_timeout_s=10, device="mcu-metro-lcd-16x2"
+        )
+    msg = str(ei.value)
+    assert msg.startswith(
+        "power-off had no effect on mcu-metro-lcd-16x2 (solenoid ch 2): device still enumerated"
+    )
+    assert "infra error, not a test verdict" in msg
+    assert ei.value.code == "power_control_ineffective"
+    # pressed back to the known-ON state after the ineffective OFF, nothing else
+    assert _argvs(tp) == [*_off_seq(2), _short(2)]
+    assert len(seen) == 1 + 21  # pre-check + polls across the 10 s window (0.5 s)
+
+
+@pytest.mark.asyncio
+async def test_power_cycle_off_without_effect_tolerated_when_not_required() -> None:
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    present, _ = _presence([True])
+    ok = await hub.power_cycle(2, present=present, require_power_drop=False)
+    assert ok is False
+    assert _argvs(tp) == [*_off_seq(2), _short(2)]
+
+
+@pytest.mark.asyncio
+async def test_power_cycle_absent_device_is_not_verified() -> None:
+    """A DUT already off the bus cannot prove anything: no failure, no claim."""
+    tp = _transport()
+    hub = SolenoidHubAdapter(transport=tp)
+    present, seen = _presence([False])
+    assert await hub.power_cycle(2, present=present) is None
+    assert seen == [False]
+    assert _argvs(tp) == [*_off_seq(2), _short(2)]

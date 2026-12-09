@@ -109,13 +109,18 @@ async def test_adapter_all_off_skips_hub_feeds() -> None:
     calls = _cli_calls(t)
     assert ["all_off"] not in calls
     assert {c[1] for c in calls} == {"1", "2", "3", "4", "5", "6", "7"}
-    assert all(c[0] == "port_off" for c in calls)
+    # OFF = normalising short presses then one long press: all CLI port_on pulses
+    assert all(c[0] == "port_on" for c in calls)
+    assert [c[1] for c in calls if "--on-duration" in c] == ["1", "2", "3", "4", "5", "6", "7"]
 
 
-async def test_adapter_without_feeds_keeps_cli_all_off() -> None:
+async def test_adapter_without_feeds_presses_every_channel() -> None:
+    """No more CLI blanket all_off: it sends short-then-long on each channel."""
     t = _transport()
-    await SolenoidHubAdapter(transport=t).all_off()
-    assert _cli_calls(t) == [["all_off"]]
+    assert await SolenoidHubAdapter(transport=t).all_off() == list(range(8))
+    calls = _cli_calls(t)
+    assert ["all_off"] not in calls
+    assert [c[1] for c in calls if "--on-duration" in c] == [str(c) for c in range(8)]
 
 
 async def test_adapter_allows_on_pulse_on_a_feed() -> None:
@@ -202,7 +207,11 @@ async def test_web_host_channel_off_still_works_on_device_channel(feed_app) -> N
     client, app = feed_app
     r = await client.post("/ui/hosts/rpi-hil003/solenoid/ch/2/off", cookies=COOKIE)
     assert "alert-success" in r.text
-    assert any(c[:2] == ["port_off", "2"] for c in _cli_calls(app.state.stub_transport))
+    # the long (OFF) press on ch 2
+    assert any(
+        c[:2] == ["port_on", "2"] and "--on-duration" in c
+        for c in _cli_calls(app.state.stub_transport)
+    )
 
 
 @pytest.mark.parametrize("route", ["power/off", "reset"])

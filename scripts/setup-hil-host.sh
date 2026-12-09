@@ -511,8 +511,11 @@ PYVERIFY
         install -m 0755 "$SRC_DIR/scripts/turn_on.sh" /opt/hil/turn_on.sh
         install -m 0755 "$SRC_DIR/scripts/turn_off.sh" /opt/hil/turn_off.sh
         SOLENOID_CHANNELS="${HIL_SOLENOID_CHANNELS:-0 1 2 3 4 5 6 7}"
+        # all_off.sh runs the turn_off.sh sequence (normalise ON, then one long press) on
+        # each channel in turn, ~15 s per channel. Not the CLI's all_off: that sends
+        # short-then-long on every channel.
         printf '%s\n' '#!/usr/bin/env bash' '# Managed by setup-hil-host.sh — send OFF to every solenoid-hub channel.' \
-            'exec python3 /opt/hil/solenoid_hub_cli.py all_off "$@"' > /opt/hil/all_off.sh
+            "for ch in $SOLENOID_CHANNELS; do /opt/hil/turn_off.sh \"\$ch\" \"\$@\"; done" > /opt/hil/all_off.sh
         printf '%s\n' '#!/usr/bin/env bash' '# Managed by setup-hil-host.sh — pulse every solenoid-hub channel ON.' \
             "for ch in $SOLENOID_CHANNELS; do /opt/hil/turn_on.sh \"\$ch\"; sleep 0.3; done" > /opt/hil/all_on.sh
         chmod 0755 /opt/hil/all_on.sh /opt/hil/all_off.sh

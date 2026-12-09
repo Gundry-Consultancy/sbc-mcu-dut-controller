@@ -106,7 +106,8 @@ the thin async wrapper that calls it on a timer.
      unavailable with `presence pre-check failed on <host> (<error>) ...` and
      the reconciler tries again on its next pass.
    - **Absent → active probe.** Solenoid channel: on → await enumeration
-     (≤25 s) → dmesg clean → off. Bridge port: the probe reads the port's
+     (≤25 s) → dmesg clean → off (verified: see "Power-off verification"
+     below). Bridge port: the probe reads the port's
      power first. Already on → observe only and leave it on. Off → on → await
      the busid → off. **Unknown** (the bridge's hub listing failed or does not
      show the port) → passive check only, no power calls.
@@ -163,6 +164,56 @@ the thin async wrapper that calls it on a timer.
 Live presence can also be updated *opportunistically*: any job that flashes /
 serial-captures a device reports success/failure back, nudging availability
 without waiting for the reconciler tick.
+
+### Power-off verification (`power_control_ineffective`)
+
+A power switch can accept an OFF and do nothing. A solenoid that no longer
+actuates, a port that ignores the request, or a board powered from elsewhere
+all look like success to the caller. On rpi-hil003 (2026-12-09) no solenoid
+OFF dropped any port. `power_cycle` only warned "device still enumerated" and
+carried on, so a smoke run made two no-op power cycles and then reported a
+false pass. Now every power-off-then-on path checks that the device left the
+bus.
+
+**The rule.** If the DUT was enumerated before the OFF (its by-path node, or
+its busid on a bridge) and is still enumerated `disappear_timeout_s` (10 s)
+after it, the OFF had no effect. Then:
+
+1. Power goes back to the known-ON state (a short ON press, or the port on).
+2. The path reports `power-off had no effect on <device> (<backend>
+   <channel/port>): device still enumerated ...`, which is
+   `power_control_ineffective`.
+
+**What each path does with it:**
+
+| Path | Result |
+|---|---|
+| `power_cycle` stage (solenoid, bridge, `um-hub`), recovery power-cycles inside `enter_bootloader` / `flash`, SAM tier 2, `enter_bootsel` and the native-USB BOOT strap | Fail with `PowerControlIneffectiveError`, an infra `StageError`. It is raised before any host-wedge classification, so a host is never flagged or rebooted for it. |
+| Job teardown (on-demand OFF) | Logs `INFRA WARNING at teardown: ...` in the job log. Never says "de-energised". The verdict already stands. |
+| Reconciler probe (`validate_presence_active`) | The device still counts as present (it is there; its switch is the problem). The message becomes the heal reason. |
+| Post-reboot sequential bring-up | Recorded in `PowerUpResult.power_off_ineffective` and in the summary. This is not a failed power-up. |
+| learn-usb (`UsbFingerprintAdapter`) | Fails with the message. No IDs are recorded from a cycle that never happened. |
+| Web Off / Cycle buttons | Show "OFF had no effect". Verified when the device (or the one device on that channel) has a `serial_port`. |
+| `POST /v1/devices/{id}/power` `off`/`cycle` (and MCP `device_power`) | The action fails with the message (any backend). Verified by the device's `serial_port`, or by the busid on a bridge. |
+
+A DUT that was absent before the OFF cannot prove anything, so it is logged
+as unverified and not failed. A check that cannot run (SSH error) counts as
+"still present", never as proof that the power dropped.
+
+**Opt out per stage** with `require_power_drop: false`, for a board known to
+keep power from another source (a barrel jack, VIN, a back-powering shield).
+The miss is then only logged and the run continues.
+
+**Solenoid OFF sequence.** A short press turns the hub port ON and a long
+press turns it OFF, so an OFF is sent as:
+
+1. 2 short ON presses, 3 s apart, to normalise the latch.
+2. A wait of 3 s.
+3. ONE isolated long press, 3.0 s.
+
+The timings are per host (topology `solenoid_timing`; see the
+hil-bench-recovery skill). The old short-long-short-long pattern (CLI
+`port_off` called twice) is gone. `turn_off.sh` sends the same sequence.
 
 ## API
 
@@ -228,6 +279,7 @@ skipped.
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
 | `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
+| `HIL_SOLENOID_*` (on the bench host, read by `turn_off.sh`) | see `turn_off.sh` | `OFF_HOLD_S` 3.0, `NORMALISE_PRESSES` 2, `NORMALISE_GAP_S` 3.0, `PRE_OFF_WAIT_S` 3.0, `ON_PRESS_S` 0.2; the controller sets them from the host's `solenoid_timing` |
 | `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery reboot the host (reboot → sequential/cascade power-up with hub verification; hub-feed channels never pressed; no pre-reboot OFF unless `power_up.pre_off`) |
 
 ## Status / scope
