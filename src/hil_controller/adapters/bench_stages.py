@@ -234,6 +234,10 @@ class BenchContext:
     protomq_host: str = ""
     protomq_port: int = 0
     protomq_uid: str = ""
+    #: The IO username a ``verify_checkin`` actually saw the DUT check in under
+    #: (the topic prefix). Inject stages default to it, then to the job's
+    #: ``IO_USERNAME`` secret, so they publish where the DUT listens.
+    protomq_io_user: str = ""
     #: uid of a v1 (``<user>/wprsnpr/<uid>/...``) check-in seen by verify_checkin,
     #: kept apart from the v2 ``protomq_uid`` so a v1 send never hits a v2 topic.
     protomq_uid_v1: str = ""
@@ -842,6 +846,22 @@ async def _retry_step(
                 f"{label} attempt {attempt} failed ({exc}); retrying (≥{min_s:.0f}s window)"
             )
             await asyncio.sleep(backoff)
+
+
+def _job_io_user(ctx: BenchContext, stage: dict[str, Any] | None = None) -> str:
+    """The IO username a broker stage should use for the DUT's topics.
+
+    In order: the stage's explicit ``io_username``; the user a ``verify_checkin``
+    saw the DUT check in under; the ``IO_USERNAME`` written to the DUT's
+    secrets for this job (for a local broker with placeholder creds that is the
+    job-derived anonymous user, see ``FirmwareBenchAdapter._maybe_derive_anon_io_creds``);
+    ``"hil"`` only when there is nothing else. The DUT builds its topics from the
+    username in its secrets, so a fixed ``"hil"`` published to the wrong topic.
+    """
+    explicit = (stage or {}).get("io_username")
+    if explicit:
+        return str(explicit)
+    return ctx.protomq_io_user or (ctx.secrets or {}).get("IO_USERNAME") or "hil"
 
 
 def _reset_flags(stage: dict[str, Any]) -> str:
@@ -2002,7 +2022,7 @@ async def _stage_inject_pixelwrite(stage: dict[str, Any], ctx: BenchContext) -> 
         )
     pin = str(stage.get("pin", "D0"))
     color = int(stage.get("color", 200))
-    io_user = ctx.secrets.get("IO_USERNAME") or "hil"
+    io_user = _job_io_user(ctx)
     api_url = stage.get("protomq_api_url") or getattr(ctx, "protomq_api_url", "") or None
     injector = WsSignalInjector(
         broker_host=ctx.protomq_host,
@@ -2088,7 +2108,7 @@ async def _stage_inject_i2c_probe(stage: dict[str, Any], ctx: BenchContext) -> N
     scan_bus = bool(stage.get("scan_bus", True))
     checkin_timeout = float(stage.get("checkin_timeout_s", 150.0))
     observe_s = float(stage.get("observe_s", 15.0))
-    io_user = ctx.secrets.get("IO_USERNAME") or "hil"
+    io_user = _job_io_user(ctx)
     api_url = stage.get("protomq_api_url") or getattr(ctx, "protomq_api_url", "") or None
     injector = WsI2cProbeInjector(
         broker_host=ctx.protomq_host,
@@ -2189,7 +2209,7 @@ async def _stage_inject_i2c_scan_v1(stage: dict[str, Any], ctx: BenchContext) ->
     freq = int(stage.get("freq", 100000))
     checkin_timeout = float(stage.get("checkin_timeout_s", 150.0))
     observe_s = float(stage.get("observe_s", 15.0))
-    io_user = ctx.secrets.get("IO_USERNAME") or "hil"
+    io_user = _job_io_user(ctx)
     api_url = stage.get("protomq_api_url") or getattr(ctx, "protomq_api_url", "") or None
     injector = WsSignalInjector(
         broker_host=ctx.protomq_host,
@@ -2260,7 +2280,7 @@ async def _stage_inject_i2c_settings(stage: dict[str, Any], ctx: BenchContext) -
     default_period = float(stage.get("period", 1.0))
     checkin_timeout = float(stage.get("checkin_timeout_s", 150.0))
     observe_s = float(stage.get("observe_s", 12.0))
-    io_user = ctx.secrets.get("IO_USERNAME") or "hil"
+    io_user = _job_io_user(ctx)
     api_url = stage.get("protomq_api_url") or getattr(ctx, "protomq_api_url", "") or None
     injector = WsI2cProbeInjector(
         broker_host=ctx.protomq_host,
@@ -2365,7 +2385,7 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
 
     if not ctx.protomq_host or not ctx.protomq_port:
         raise StageError("verify_checkin needs protomq running (launch_protomq before this stage)")
-    io_user = ctx.secrets.get("IO_USERNAME") or "hil"
+    io_user = _job_io_user(ctx)
     checkin_timeout = float(stage.get("checkin_timeout_s", 120.0))
     # Watch for a check-in on EITHER the v1 topic (<user>/wprsnpr/# pinConfig
     # Complete) or the v2 topic (<user>/ws-d2b/<uid> ws.checkin) and take the
@@ -2409,6 +2429,8 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         f"CHECKIN_VERDICT ok={'true' if ok else 'false'} uid={uid or ''} proto={matched or proto}"
     )
     ctx.checkin_ok = ok  # type: ignore[attr-defined]
+    if ok:
+        ctx.protomq_io_user = io_user  # the topic user the DUT really uses
     if ok and matched == "v2":
         # Reuse this check-in's uid: a later inject_protobuf publishes to
         # <user>/ws-b2d/<uid> straight away instead of waiting for a *new*
@@ -2471,7 +2493,10 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
                     and append a record to the ``proto-echo.jsonl`` asset.
       uid / topic   target override; otherwise the check-in uid (v2, or v1 for
                     v1 messages) from verify_checkin, or wait for a check-in.
-      checkin_timeout_s (150), settle_s (post-send hold, 0), io_username ("hil").
+      checkin_timeout_s (150), settle_s (post-send hold, 0).
+      io_username   topic user override; default: the user verify_checkin saw
+                    the DUT check in under, else the IO_USERNAME written to the
+                    DUT's secrets for this job (see :func:`_job_io_user`).
       expect_i2c    optional reading bounds / sea-level reference assertion.
       observe_s     event observation window for expect_i2c (default 12).
 
@@ -2484,7 +2509,7 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
     from hil_controller.adapters import proto_send
     from hil_controller.adapters.ws_i2c_inject import WsI2cProbeInjector
 
-    io_user = stage.get("io_username") or "hil"
+    io_user = _job_io_user(ctx, stage)
     checkin_timeout = float(stage.get("checkin_timeout_s", 150.0))
     settle = float(stage.get("settle_s", 0.0))
     api_url = stage.get("protomq_api_url") or getattr(ctx, "protomq_api_url", "") or None
