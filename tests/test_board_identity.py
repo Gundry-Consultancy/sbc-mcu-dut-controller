@@ -14,6 +14,7 @@ from hil_controller.adapters.board_identity import (
     normalize_mac,
     parse_base_mac,
     parse_chip,
+    resolve_identity_mode,
 )
 
 ESPTOOL_V4_ESP32 = """esptool.py v4.7.0
@@ -167,3 +168,26 @@ def test_compare_unreadable() -> None:
         port="p", text="A fatal error occurred", expected_mac="aa:bb:cc:dd:ee:ff"
     )
     assert check.verdict == UNREADABLE
+
+
+@pytest.mark.parametrize(
+    ("value", "mac", "want"),
+    [
+        (None, None, "off"),
+        ("", "aa:bb:cc:dd:ee:ff", "enforce"),
+        ("auto", "", "off"),
+        ("AUTO", "aa:bb:cc:dd:ee:ff", "enforce"),
+        ("enforce", None, "enforce"),
+        ("observe", "aa:bb:cc:dd:ee:ff", "observe"),
+        ("off", "aa:bb:cc:dd:ee:ff", "off"),
+        (True, None, "enforce"),
+        (False, "aa:bb:cc:dd:ee:ff", "off"),
+    ],
+)
+def test_resolve_identity_mode(value: object, mac: str | None, want: str) -> None:
+    assert resolve_identity_mode(value, mac) == want
+
+
+def test_resolve_identity_mode_rejects_unknown() -> None:
+    with pytest.raises(ValueError, match="verify_identity must be one of"):
+        resolve_identity_mode("strict", None)

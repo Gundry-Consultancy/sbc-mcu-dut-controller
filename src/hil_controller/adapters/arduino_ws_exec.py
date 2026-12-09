@@ -53,6 +53,8 @@ from hil_controller.adapters.board_identity import (
     UNREADABLE,
     UNRECORDED,
     compare_identity,
+    normalize_mac,
+    resolve_identity_mode,
 )
 from hil_controller.adapters.device_identify import read_identity_text
 from hil_controller.adapters.esp_native_usb import (
@@ -301,22 +303,49 @@ class ArduinoWsExecAdapter:
     async def _check_board_identity(
         self, flasher: EsptoolFlasher, port: str, notes: list[str]
     ) -> None:
-        """Right board on this port? Read its MAC (ROM-only, chip stays in download
-        mode) and compare with the record before anything is written.
+        """Right board on this port? Read its MAC (ROM-only at 115200, chip stays in
+        download mode) and compare with the record before anything is written.
 
-        Mismatch, or no readable MAC when the record has one: RuntimeError and
-        nothing is written. No MAC on record: noted, and the flash goes on.
+        ``params.verify_identity`` as for firmware-bench: ``auto`` (enforce when
+        the record has a MAC, else no read), ``enforce``, ``observe``, ``off``.
+        Enforced: a mismatch, or no readable MAC when the record has one, is a
+        RuntimeError and nothing is written. No MAC on record: noted, the flash
+        goes on.
         """
-        expected = self.device.get("mac")
+        raw_expected = self.device.get("mac")
+        try:
+            mode = resolve_identity_mode(
+                (self.params or {}).get("verify_identity"), raw_expected
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if mode == "off":
+            return
+        enforce = mode == "enforce"
+
+        def _fail(msg: str, exc: BaseException | None = None) -> None:
+            self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
+            raise RuntimeError(
+                f"{msg}. Nothing was written (infra error, not a test verdict)"
+            ) from exc
+
+        try:
+            expected = normalize_mac(raw_expected)
+        except ValueError:
+            msg = f"the recorded mac {raw_expected!r} is not a MAC address (fix the device record)"
+            if enforce:
+                _fail(msg)
+            notes.append(f"WARNING: {msg}; observing without it")
+            expected = None
         try:
             text = await read_identity_text(flasher, before="no_reset")
         except FlasherError as exc:
-            if expected:
-                self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
-                raise RuntimeError(
+            if enforce and expected:
+                _fail(
                     f"could not read the board identity at {port} (record expects "
-                    f"{expected}): {exc}. Nothing was written (infra error, not a test verdict)"
-                ) from exc
+                    f"{expected}): {exc}",
+                    exc,
+                )
             notes.append(f"WARNING: board identity unreadable at {port} ({exc}); continuing")
             return
         check = compare_identity(
@@ -324,13 +353,13 @@ class ArduinoWsExecAdapter:
         )
         notes.append(
             f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} "
-            f"chip={check.observed_chip} port={port}"
+            f"chip={check.observed_chip} port={port} mode={mode}"
         )
         if check.verdict == MISMATCH or (check.verdict == UNREADABLE and expected):
-            self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
-            raise RuntimeError(
-                f"{check.detail}. Nothing was written (infra error, not a test verdict)"
-            )
+            if enforce:
+                _fail(check.detail)
+            notes.append(f"WARNING: {check.detail} (verify_identity=observe: continuing)")
+            return
         if check.verdict == UNRECORDED:
             notes.append(
                 f"{check.detail}: record it with PATCH /v1/devices/{self.device.get('id')} "

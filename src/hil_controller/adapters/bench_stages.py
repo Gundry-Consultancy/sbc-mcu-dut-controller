@@ -40,7 +40,9 @@ from hil_controller.adapters.board_identity import (
     UNREADABLE,
     UNRECORDED,
     compare_identity,
+    normalize_mac,
     parse_base_mac,
+    resolve_identity_mode,
 )
 from hil_controller.adapters.circuitpython import (
     assert_serial,
@@ -392,8 +394,10 @@ class BenchContext:
     #: Board identity check (see :func:`_ensure_board_identity`): done once per
     #: job, before the first erase / flash / secrets write over esptool. The
     #: result is written to ``identity_path`` (controller-local JSON, registered
-    #: as the ``identity.json`` job asset). ``verify_identity`` False skips it.
-    verify_identity: bool = True
+    #: as the ``identity.json`` job asset). ``verify_identity`` is the job's
+    #: ``params.verify_identity``: ``"auto"`` (enforce when the record has a MAC,
+    #: else off), ``"enforce"``, ``"observe"`` or ``"off"`` (bools: enforce/off).
+    verify_identity: str | bool = "auto"
     identity_checked: bool = False
     identity_path: str = ""
     #: Controller-local JSON describing the LittleFS secrets image a job wrote
@@ -1305,44 +1309,71 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
 
     Called by every stage that erases or writes an ESP chip over esptool
     (``erase``, ``flash``, ``esptool_rescue`` erase/write,
-    ``write_secrets_littlefs``). Reads chip + MAC with one esptool session on
-    the DUT's own host and compares them with the device record:
+    ``write_secrets_littlefs``). ``ctx.verify_identity`` (job
+    ``params.verify_identity``) picks the mode, see
+    :func:`board_identity.resolve_identity_mode`:
 
-    * mismatch: :class:`WrongBoardError` ``wrong board at <port>: expected
-      <mac>, saw <mac>``. Nothing has been written and no power is switched;
-    * the record has no MAC: log what was seen and continue (the
-      ``identity.json`` asset holds the ``PATCH`` body that records it);
-    * MAC unreadable: fail closed if the record has one, else warn and continue.
+    * ``off`` (the default when the record has no MAC): no esptool session;
+    * ``enforce`` (the default when it has one): read chip + MAC with one
+      ROM-only esptool session at 115200 on the DUT's own host and compare.
+      Mismatch: :class:`WrongBoardError` ``wrong board at <port>: expected
+      <mac>, saw <mac>``, nothing written, no power switched. Unreadable while
+      the record has a MAC: :class:`BoardIdentityError` (fail closed);
+    * ``observe``: the same read, logged and written to ``identity.json``,
+      never fatal (a mismatch is a WARNING line).
 
     Not wrapped in a retry or hub-power recovery: a failed read must never turn
     into a power cycle of a board that may not be ours.
     """
-    if ctx.identity_checked or not ctx.verify_identity:
+    if ctx.identity_checked:
         return
-    ctx.identity_checked = True
     device = ctx.device or {}
     device_id = str(device.get("id") or "")
+    try:
+        mode = resolve_identity_mode(ctx.verify_identity, device.get("mac"))
+    except ValueError as exc:
+        raise StageError(str(exc)) from exc
+    if mode == "off":
+        return
+    ctx.identity_checked = True
+    enforce = mode == "enforce"
     port = ctx.flash_serial_port
-    expected_mac, expected_chip = device.get("mac"), device.get("chip")
+    raw_mac = device.get("mac")
+    try:
+        expected_mac = normalize_mac(raw_mac)
+    except ValueError:
+        msg = (
+            f"device {device_id}: the recorded mac {raw_mac!r} is not a MAC address; fix "
+            f"it with PATCH /v1/devices/{device_id} {{\"mac\": \"aa:bb:cc:dd:ee:ff\"}} "
+            "or null"
+        )
+        if enforce:
+            raise BoardIdentityError(
+                f"{msg}. Nothing was written (infra error, not a test verdict)"
+            ) from None
+        ctx.log_line(f"WARNING: {msg}; observing without it")
+        expected_mac = None
+    expected_chip = device.get("chip")
     flasher = ctx.make_flasher("esptool")
     ctx.log_line(
-        f"board identity: reading chip + MAC at {port} (record: mac={expected_mac or 'none'}"
-        f", chip={expected_chip or 'none'})"
+        f"board identity ({mode}): reading chip + MAC at {port} (record: "
+        f"mac={expected_mac or 'none'}, chip={expected_chip or 'none'})"
     )
     try:
         # ``before`` is the destructive stage's own: no_reset when an earlier
-        # stage already holds the chip in the ROM, else esptool's reset.
+        # stage already holds the chip in the ROM, else esptool's reset. The read
+        # itself always ends without a reset and runs at 115200.
         text = await read_identity_text(flasher, before=stage.get("before"))
     except FlasherError as exc:
         text = f"{getattr(exc, 'stdout', '') or ''}\n{getattr(exc, 'stderr', '') or ''}"
         if not parse_base_mac(text):
             doc = {
-                "device_id": device_id, "port": port, "verdict": "unreadable",
+                "device_id": device_id, "port": port, "verdict": "unreadable", "mode": mode,
                 "recorded": {"mac": expected_mac, "chip": expected_chip},
                 "detail": f"esptool could not read the board: {exc}",
             }
             _write_json_asset(ctx.identity_path, doc)
-            if expected_mac:
+            if enforce and expected_mac:
                 raise BoardIdentityError(
                     f"could not read the board identity at {port} (record expects "
                     f"{expected_mac}): {exc}. Nothing was written (infra error, not a "
@@ -1355,24 +1386,31 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
     )
     doc = check.as_dict(device_id)
     doc["stage"] = stage.get("type")
+    doc["mode"] = mode
     _write_json_asset(ctx.identity_path, doc)
     ctx.log_line(
         f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} "
-        f"chip={check.observed_chip} port={port}"
+        f"chip={check.observed_chip} port={port} mode={mode}"
     )
     if check.verdict == MISMATCH:
-        raise WrongBoardError(
-            f"{check.detail}. Nothing was erased or written and power was not touched: "
-            "fix the cabling or the device record (infra error, not a test verdict)"
-        )
+        if enforce:
+            raise WrongBoardError(
+                f"{check.detail}. Nothing was erased or written and power was not touched: "
+                "fix the cabling or the device record (infra error, not a test verdict)"
+            )
+        ctx.log_line(f"WARNING: {check.detail} (verify_identity=observe: continuing)")
+        return
     if check.verdict == UNREADABLE:
-        if expected_mac:
+        if enforce and expected_mac:
             raise BoardIdentityError(
                 f"{check.detail}; the record expects {expected_mac}. Nothing was written "
                 "(infra error, not a test verdict)"
             )
         ctx.log_line(f"WARNING: {check.detail}; continuing without an identity check")
         return
+    if check.observed_mac and not ctx.dut_mac:
+        # verify_checkin can then match this board's check-in before a boot_out read.
+        ctx.dut_mac = check.observed_mac
     if check.verdict == UNRECORDED:
         ctx.log_line(
             f"{check.detail}: continuing. Record it with PATCH /v1/devices/{device_id} "
@@ -1407,7 +1445,7 @@ def _render_job_secrets(stage: dict[str, Any], ctx: BenchContext, label: str) ->
     io_port = stage.get("io_port") or ctx.protomq_port
     if not io_url or not io_port:
         raise StageError(
-            f"{label} needs a broker host+port â€” launch protomq before this stage, "
+            f"{label} needs a broker host+port, launch protomq before this stage, "
             "or set io_url/io_port on the stage"
         )
     return render_secrets_json(
@@ -1499,7 +1537,7 @@ async def _delete_secret_files(ctx: BenchContext, only: str | None = None) -> No
         parent = remote.rsplit("/", 1)[0]
         try:
             await ctx.dut_transport.exec(["rm", "-rf", parent])
-        except Exception:  # noqa: BLE001 â€” cleanup must not mask the stage result
+        except Exception:  # noqa: BLE001 - cleanup must not mask the stage result
             log.warning("could not remove %s on the DUT host", parent, exc_info=True)
 
 

@@ -224,6 +224,43 @@ def test_build_stages_launches_protomq_for_littlefs_secrets(tmp_path: Path) -> N
     assert "launch_protomq" not in [s["type"] for s in c._build_stages(log_port="")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("param", "mac", "want"),
+    [
+        (None, None, "off"),  # default: nothing recorded = no extra esptool session
+        (None, "cc:db:a7:0c:73:a0", "enforce"),  # default with a recorded MAC
+        ("observe", None, "observe"),
+        ("off", "cc:db:a7:0c:73:a0", "off"),
+        (True, None, "enforce"),
+    ],
+)
+async def test_verify_identity_param_reaches_the_stage_context(
+    tmp_path: Path, _patch_collaborators, param: Any, mac: str | None, want: str
+) -> None:
+    over = {} if param is None else {"verify_identity": param}
+    a = _adapter(tmp_path, **over)
+    if mac:
+        a.device["mac"] = mac
+    a.bind_runtime(emit=AsyncMock(), db_path=None, job_id="job-1")
+    try:
+        await a.flash({"kind": "firmware-bin"})
+        assert _patch_collaborators["ctx"].verify_identity == want
+    finally:
+        await a.release()
+
+
+@pytest.mark.asyncio
+async def test_verify_identity_rejects_unknown_values(tmp_path: Path) -> None:
+    a = _adapter(tmp_path, verify_identity="paranoid")
+    a.bind_runtime(emit=AsyncMock(), db_path=None, job_id="job-1")
+    try:
+        with pytest.raises(fb.StageError, match="verify_identity must be one of"):
+            await a.flash({"kind": "firmware-bin"})
+    finally:
+        await a.release()
+
+
 def test_anon_io_cred_from_job_id() -> None:
     full = "11f079bb-67e9-4a21-af8c-851cc8783449"
     assert FirmwareBenchAdapter.anon_io_cred(full) == "11f079bb67e94a21"

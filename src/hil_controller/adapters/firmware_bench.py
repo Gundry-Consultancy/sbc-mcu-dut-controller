@@ -43,6 +43,7 @@ from hil_controller.adapters.bench_stages import (
     validate_stages,
     walk_stages,
 )
+from hil_controller.adapters.board_identity import resolve_identity_mode
 from hil_controller.adapters.esp_native_usb import (
     check_no_reset_after_erase,
     fold_s2_erase_into_flash,
@@ -346,6 +347,17 @@ class FirmwareBenchAdapter:
 
         stages = self._build_stages(log_port=log_port)
         validate_stages(stages)
+        # Board identity check before the first esptool write: params.verify_identity
+        # auto (default: enforce when the record has a MAC, else off) /
+        # enforce / observe / off. Bad values fail here, before anything runs.
+        verify_identity = self.params.get("verify_identity", "auto")
+        try:
+            identity_mode = resolve_identity_mode(verify_identity, self.device.get("mac"))
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        self._sink(
+            "bench", f"board identity check: {identity_mode} (verify_identity={verify_identity})"
+        )
         family = native_usb_family(self.device, self.params.get("esptool_chip"))
         try:
             # ESP32-S2 first: a separate erase session would blank the chip and
@@ -415,6 +427,7 @@ class FirmwareBenchAdapter:
             host_peer_nodes=list(self._peer_nodes),
             usb_on_dut_host=not self.usbip_server_addr,
             protected_usb_paths=list(self._protected_usb_paths),
+            verify_identity=identity_mode,
             identity_path=str(self._identity_path) if self._identity_path else "",
             littlefs_secrets_path=(
                 str(self._littlefs_secrets_path) if self._littlefs_secrets_path else ""

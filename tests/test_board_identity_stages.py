@@ -78,12 +78,15 @@ class FakeHost:
 
 def _ctx(host: FakeHost, hub: AsyncMock, tmp_path: Path, **kw: Any) -> BenchContext:
     kw.setdefault("artifact", Artifact(path="/tmp/hil/job/firmware.bin", kind="bin", offset=0))
+    # Explicit enforce: these tests also cover records with no MAC (where the
+    # production default, auto, would skip the read).
+    kw.setdefault("verify_identity", "enforce")
     return BenchContext(
         dut_transport=host,
         hub_transport=hub,
         flash_serial_port=PORT,
         esptool_chip="auto",
-        identity_path=str(tmp_path / "identity.json"), verify_identity=True,
+        identity_path=str(tmp_path / "identity.json"),
         littlefs_secrets_path=str(tmp_path / "littlefs-secrets.json"),
         secrets=dict(SECRETS),
         **kw,
@@ -198,6 +201,65 @@ async def test_default_esp32_cycle_checks_identity_before_erase(tmp_path):
     await run_stages(stages, ctx)
     cmds = [a[-1] if "read_mac" in a else a[a.index("--after") + 2] for a in host.esptool()]
     assert cmds[0] == "read_mac" and cmds[1] == "erase_flash"
+
+
+async def test_observe_logs_a_mismatch_and_writes_anyway(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    lines: list[str] = []
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path, device={"id": "huzzah", "mac": "10:06:1c:18:cd:74"},
+        verify_identity="observe", emit=lines.append,
+    )
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert len(host.writes()) == 2
+    doc = json.loads((tmp_path / "identity.json").read_text())
+    assert doc["verdict"] == "mismatch" and doc["mode"] == "observe"
+    assert any("WARNING: wrong board" in ln and "observe" in ln for ln in lines)
+
+
+async def test_observe_reads_a_board_with_no_mac_on_record(tmp_path):
+    host = FakeHost(C6_V5_READ_MAC)
+    ctx = _ctx(host, AsyncMock(), tmp_path, device={"id": "c6"}, verify_identity="observe")
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert len([a for a in host.esptool() if "read_mac" in a]) == 1
+    assert json.loads((tmp_path / "identity.json").read_text())["verdict"] == "unrecorded"
+    assert ctx.dut_mac == "40:4c:ca:5a:75:04"  # handed on to verify_checkin
+
+
+async def test_auto_without_a_recorded_mac_runs_no_esptool_read(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(host, AsyncMock(), tmp_path, device={"id": "huzzah"}, verify_identity="auto")
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert not [a for a in host.argvs if "read_mac" in a]
+    assert len(host.writes()) == 2
+    assert not (tmp_path / "identity.json").exists()
+
+
+async def test_auto_with_a_recorded_mac_enforces(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path, device={"id": "huzzah", "mac": "10:06:1c:18:cd:74"},
+        verify_identity="auto",
+    )
+    with pytest.raises(WrongBoardError):
+        await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert host.writes() == []
+
+
+async def test_invalid_recorded_mac_is_a_clear_infra_error(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(host, AsyncMock(), tmp_path, device={"id": "huzzah", "mac": "not-a-mac"})
+    with pytest.raises(BoardIdentityError, match="recorded mac 'not-a-mac' is not a MAC"):
+        await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert host.esptool() == []  # refused before any esptool session
+    # observe: warned, then read and written as if unrecorded
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path, device={"id": "huzzah", "mac": "not-a-mac"},
+        verify_identity="observe",
+    )
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    assert len(host.writes()) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -383,7 +445,7 @@ async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeyp
     ctx = _s2_ctx(
         pi, device, esptool_cli="v5", local_firmware_path=str(fw),
         protomq_host="192.168.1.10", protomq_port=1884, secrets=dict(SECRETS),
-        identity_path=str(tmp_path / "identity.json"), verify_identity=True,
+        identity_path=str(tmp_path / "identity.json"), verify_identity="enforce",
     )
     stages = [
         {"type": "enter_bootloader", "entry": "native_usb"},
@@ -392,7 +454,7 @@ async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeyp
          "fs_size": 0x20000},
     ]
     await run_stages(stages, ctx)
-    esptool = pi.esptool()
+    esptool = pi.sessions()
     reads = [a for a in esptool if a[-1] == "read-mac"]
     writes = [a for a in esptool if "write-flash" in a]
     assert len(reads) == 1 and len(writes) == 1
@@ -416,7 +478,7 @@ async def test_s2_wrong_board_stops_before_the_erase_all_session(tmp_path, monke
     device = {**METRO, "mac": "84:f7:03:ef:bf:ba"}
     ctx = _s2_ctx(
         pi, device, esptool_cli="v5", identity_path=str(tmp_path / "identity.json"),
-        verify_identity=True,
+        verify_identity="enforce",
     )
     with pytest.raises(WrongBoardError, match="expected 84:f7:03:ef:bf:ba, saw 60:55:f9:da:ba:72"):
         await run_stages(
@@ -441,5 +503,28 @@ async def test_arduino_host_local_checks_identity_before_writing():
     # Matching record: the read comes first, then the single write.
     pi = S2Pi(APP, after_touch=ROM_OTG)
     await _arduino(controller, pi, {**METRO, "mac": "60:55:f9:da:ba:72"})._flash()
-    cmds = [a[-1] if a[-1] == "read-mac" else "write" for a in pi.esptool()]
+    cmds = [a[-1] if a[-1] == "read-mac" else "write" for a in pi.sessions()]
     assert cmds == ["read-mac", "write"]
+
+
+async def test_arduino_host_local_honours_verify_identity_param():
+    controller = AsyncMock()
+    controller.exec = AsyncMock(return_value=_result(0))
+    controller.copy_from = AsyncMock(return_value=None)
+    # off: no read even though the record has a (wrong) MAC
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    adapter = _arduino(controller, pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"})
+    adapter.params = {"verify_identity": "off"}
+    await adapter._flash()
+    assert pi.reads() == [] and len(pi.esptool()) == 1
+    # auto with no MAC on record: no read either
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    await _arduino(controller, pi, {**METRO, "mac": None})._flash()
+    assert pi.reads() == []
+    # observe: a mismatch is noted, the write goes ahead
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    adapter = _arduino(controller, pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"})
+    adapter.params = {"verify_identity": "observe"}
+    await adapter._flash()
+    assert len(pi.reads()) == 1 and len(pi.esptool()) == 1
+    assert "wrong board" in adapter._deploy_stdout

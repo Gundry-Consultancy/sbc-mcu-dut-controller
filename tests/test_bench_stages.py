@@ -48,18 +48,58 @@ def _argvs(t: AsyncMock) -> list[list[str]]:
     return [c.args[0] for c in t.exec.call_args_list]
 
 
+#: The MAC every ``_ctx`` device has on record, and what the fake esptool reads.
+TEST_MAC = "f4:12:fa:5a:35:b4"
+READ_MAC_OUT = f"Chip is ESP32-S3 (QFN56) (revision v0.2)\nMAC: {TEST_MAC}\n"
+
+
+def _is_read_mac(argv: list[str]) -> bool:
+    return "read_mac" in argv or "read-mac" in argv
+
+
+class _IdentityAnswering:
+    """The DUT transport as the stages see it: esptool ``read_mac`` (the board
+    identity check) is answered with :data:`READ_MAC_OUT` and kept in
+    ``identity_reads``; every other command goes to the test's own transport,
+    looked up at call time (tests re-point ``tp.exec`` after building the ctx).
+    So the production default (``verify_identity: auto`` with a recorded MAC =
+    enforce) runs in every test, and pinned ``_argvs(tp)`` lists stay exact.
+    """
+
+    def __init__(self, inner: AsyncMock) -> None:
+        self._inner = inner
+        self.identity_reads: list[list[str]] = []
+
+    async def exec(self, argv: list[str], **kw):
+        if _is_read_mac(argv):
+            self.identity_reads.append(list(argv))
+            return _result(0, stdout=READ_MAC_OUT)
+        return await self._inner.exec(argv, **kw)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 def _ctx(transport: AsyncMock, hub: AsyncMock | None = None, **kw) -> BenchContext:
-    # These tests pin exact esptool sequences; the board-identity read that
-    # precedes the first write has its own tests (test_board_identity_stages.py).
-    kw.setdefault("verify_identity", False)
+    # Production default: the device has a MAC on record, so the identity check
+    # is enforced before the first esptool write (fake esptool answers it).
+    kw.setdefault("verify_identity", "auto")
+    device = dict(kw.pop("device", None) or {})
+    device.setdefault("mac", TEST_MAC)
     return BenchContext(
-        dut_transport=transport,
+        dut_transport=_IdentityAnswering(transport),
         hub_transport=hub or transport,
         flash_serial_port="/dev/serial/by-id/usb-Adafruit_QT_Py-if00",
         artifact=Artifact(path="/tmp/combined.bin", kind="combined_bin", offset=0),
         esptool_chip="esp32s3",
+        device=device,
         **kw,
     )
+
+
+def _identity_reads(ctx: BenchContext) -> list[list[str]]:
+    """The board-identity ``read_mac`` sessions a ``_ctx`` pipeline ran."""
+    return ctx.dut_transport._inner.identity_reads  # _RecordingTransport -> proxy
 
 
 # --------------------------------------------------------------------------- #
@@ -297,6 +337,89 @@ async def test_flash_cycle_emits_expected_argv_in_order() -> None:
     # only falls back to hard_reset if the watchdog reset itself fails)
     assert "--after" in reset and reset[reset.index("--after") + 1] == "watchdog_reset"
     assert reset[-1] == "flash_id"
+
+
+@pytest.mark.asyncio
+async def test_flash_cycle_identity_read_at_115200_rest_at_job_baud() -> None:
+    """H1: the ROM-only identity read runs at 115200 (no CHANGE_BAUDRATE, so a
+    UART-bridge ROM is still at 115200 for the next --before no_reset session);
+    erase / flash / verify keep the job's 921600."""
+    tp = _transport()
+    cycle = [s for s in DEFAULT_FLASH_STAGES if s["type"] in ("erase", "flash", "verify")]
+    ctx = _ctx(tp, device={"flasher": "esptool"}, esptool_baud=921600)
+    await run_stages(cycle, ctx)
+    reads = _identity_reads(ctx)
+    assert len(reads) == 1
+    read = reads[0]
+    assert read[read.index("--baud") + 1] == "115200"
+    assert "--no-stub" in read
+    assert read[read.index("--before") + 1] == "no_reset"
+    assert read[read.index("--after") + 1] == "no_reset"
+    argvs = _argvs(tp)
+    assert [a[-3] if a[-3] == "verify_flash" else a[-1] for a in argvs][:1] == ["erase_flash"]
+    assert len(argvs) == 3
+    for argv in argvs:
+        assert argv[argv.index("--baud") + 1] == "921600"
+        assert "--no-stub" not in argv
+    # The read precedes the erase in the transcript.
+    cmds = [e["cmd"] for e in ctx.transcript]
+    assert cmds[0].endswith("read_mac") and cmds[1].endswith("erase_flash")
+
+
+@pytest.mark.asyncio
+async def test_identity_auto_is_off_without_a_recorded_mac() -> None:
+    """H2: no MAC on record = no extra esptool session (auto resolves to off)."""
+    tp = _transport()
+    ctx = _ctx(tp, device={"mac": None})
+    await run_stages([{"type": "flash", "offset": "0x0"}], ctx)
+    assert _identity_reads(ctx) == []
+    assert len(_argvs(tp)) == 1
+
+
+@pytest.mark.asyncio
+async def test_identity_off_skips_the_read_even_with_a_recorded_mac() -> None:
+    tp = _transport()
+    ctx = _ctx(tp, verify_identity="off")
+    await run_stages([{"type": "erase"}, {"type": "flash", "offset": "0x0"}], ctx)
+    assert _identity_reads(ctx) == []
+
+
+@pytest.mark.asyncio
+async def test_identity_rejects_unknown_mode() -> None:
+    ctx = _ctx(_transport(), verify_identity="strict")
+    with pytest.raises(StageError, match="verify_identity must be one of"):
+        await run_stages([{"type": "flash", "offset": "0x0"}], ctx)
+
+
+@pytest.mark.asyncio
+async def test_flash_recovery_reads_identity_once() -> None:
+    """A wedged write that goes through hub recovery and retries never re-reads."""
+    calls = {"n": 0}
+
+    async def dut_exec(argv, **kw):
+        if "write_flash" in argv:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _result(2, stderr="Chip is ESP32-S3\nA fatal error occurred: Write timeout")
+        return _result(0, stdout="Wrote 1000 bytes at 0x00000000 in 1.0 seconds")
+
+    dut = _transport()
+    dut.exec = AsyncMock(side_effect=dut_exec)
+    ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4})
+
+    async def _no_recover(stage, ctx, *, reason):
+        return None
+
+    import hil_controller.adapters.bench_stages as bs
+
+    orig = bs._recover_download_via_hub
+    bs._recover_download_via_hub = _no_recover  # type: ignore[assignment]
+    try:
+        await run_stages([{"type": "flash", "offset": "0x0", "min_retry_s": 0}], ctx)
+    finally:
+        bs._recover_download_via_hub = orig  # type: ignore[assignment]
+    assert calls["n"] == 2
+    assert len(_identity_reads(ctx)) == 1
 
 
 @pytest.mark.asyncio
@@ -789,8 +912,11 @@ async def test_transcript_captures_commands_and_output() -> None:
     ctx = _ctx(tp, device={}, emit=lines.append)
     await run_stages([{"type": "flash", "offset": "0x0"}], ctx)
 
-    assert len(ctx.transcript) == 1
-    entry = ctx.transcript[0]
+    # The board-identity read (enforced: the record has a MAC) is in the
+    # transcript too, ahead of the write.
+    assert len(ctx.transcript) == 2
+    assert ctx.transcript[0]["cmd"].endswith("read_mac")
+    entry = ctx.transcript[1]
     assert "write_flash 0x0 /tmp/combined.bin" in entry["cmd"]
     assert entry["exit"] == 0
     assert "Chip is ESP32-S3" in entry["stdout"]

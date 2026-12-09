@@ -45,6 +45,14 @@ UART_BRIDGE_VIDS = frozenset({"10c4", "1a86", "0403"})
 ESPTOOL_MODES = ("auto", "always", "never")
 
 
+#: Baud of every identity read. esptool sends the ROM a ``CHANGE_BAUDRATE``
+#: only when ``--baud`` is above 115200, and with ``--no-stub --after no_reset``
+#: nothing resets the ROM afterwards: a read at the job's flash baud (921600)
+#: would leave a UART-bridge chip's ROM at 921600 for the next ``--before
+#: no_reset`` session, which opens at 115200 and gets no answer.
+IDENTITY_BAUD = 115200
+
+
 async def read_identity_text(
     flasher: EsptoolFlasher, *, before: str | None, after: str = "no_reset"
 ) -> str:
@@ -54,9 +62,13 @@ async def read_identity_text(
     uploaded and none has to exit afterwards (a stub exit re-enumerates a
     native-USB ESP32-S2's USB-OTG ROM and loses download mode). With ``after``
     ``no_reset`` the chip stays in the loader for whatever comes next.
-    Raises :class:`FlasherError` when esptool fails.
+    Always at :data:`IDENTITY_BAUD`, whatever *flasher*'s own baud (which the
+    job's later sessions keep using). Raises :class:`FlasherError` when esptool
+    fails.
     """
     argv = flasher._base_argv(before=before, after=after)
+    i = argv.index("--baud")
+    argv[i + 1] = str(IDENTITY_BAUD)
     if "--no-stub" not in argv:
         argv.append("--no-stub")
     argv.append("read_mac")
@@ -180,6 +192,7 @@ async def identify_device(
 
 __all__ = [
     "ESPTOOL_MODES",
+    "IDENTITY_BAUD",
     "FlasherError",
     "IdentifyRefused",
     "identify_device",

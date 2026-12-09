@@ -5,7 +5,8 @@ A bench port can end up holding a different board than its device record says
 the wrong firmware, and the job's secrets, on someone else's board. So before
 any erase / flash / secrets write over esptool, firmware-bench reads the
 chip's MAC on the host that owns the port and compares it with the record's
-``mac`` (and ``chip``, when set). See ``bench_stages._verify_board_identity``.
+``mac`` (and ``chip``, when set). See ``bench_stages._ensure_board_identity``
+and :func:`resolve_identity_mode` (job ``params.verify_identity``).
 
 Everything here is pure (no I/O) so it is unit-testable without a bench.
 """
@@ -209,3 +210,36 @@ def compare_observed(
             "the device record has no MAC yet",
         )
     return _result(MATCH, f"board identity OK at {port}: {obs_mac} ({obs_chip or 'chip ?'})")
+
+
+#: ``params.verify_identity`` values (see :func:`resolve_identity_mode`).
+IDENTITY_MODES = ("auto", "enforce", "observe", "off")
+
+
+def resolve_identity_mode(value: Any, recorded_mac: Any) -> str:
+    """The identity-check mode a job runs with: ``enforce``, ``observe`` or ``off``.
+
+    * ``auto`` (also unset): ``enforce`` when the device record has a MAC, else
+      ``off`` (no extra esptool session for a board nobody has recorded yet);
+    * ``enforce``: read the board, fail on a mismatch (or on no readable MAC
+      when one is recorded);
+    * ``observe``: read the board, log it and write ``identity.json``, never fail;
+    * ``off``: no read.
+
+    ``True`` / ``False`` mean ``enforce`` / ``off``. Raises ``ValueError`` for
+    anything else.
+    """
+    if value is None or value == "":
+        value = "auto"
+    elif value is True:
+        value = "enforce"
+    elif value is False:
+        value = "off"
+    mode = str(value).strip().lower()
+    if mode not in IDENTITY_MODES:
+        raise ValueError(
+            f"verify_identity must be one of {', '.join(IDENTITY_MODES)} (got {value!r})"
+        )
+    if mode == "auto":
+        return "enforce" if str(recorded_mac or "").strip() else "off"
+    return mode
