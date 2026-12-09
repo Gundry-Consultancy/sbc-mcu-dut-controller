@@ -37,8 +37,12 @@ UPDATE devices SET retry_attempts = 0, retry_after = NULL
 WHERE status != 'available' AND unavailable_kind = 'temporary';
 ```
 
-Then watch `/v1/targets`: active probes are serialized and power-cycle each
-channel (~30–60s per device), so a full bench takes minutes, not one tick.
+Then watch `/v1/targets`. By default (`HIL_AVAIL_ACTIVE_PROBE` unset/false)
+the probe is **passive**: it never switches solenoids or bridge ports, so an
+idle-off on-demand DUT stays flagged with reason `... (passive probe; power not
+switched ...)` until a job or you power it. With `HIL_AVAIL_ACTIVE_PROBE=true`,
+active probes are serialized and power-cycle each channel (~30–60s per
+device), so a full bench takes minutes, not one tick.
 
 ### What the presence probe needs (or it can never pass)
 
@@ -55,9 +59,11 @@ hardware but are data problems:
    Restore them directly (`status='available'`, clear the unavailable columns)
    once you've confirmed host SSH works.
 
-Devices with a `solenoid_channel` are probed **actively** (power on → await
-enumeration ≤25s → dmesg clean → power off); channel-less MCUs are checked
-passively and are expected to be always-powered.
+Only with `HIL_AVAIL_ACTIVE_PROBE=true` are devices with a `solenoid_channel`
+probed **actively** (power on → await enumeration ≤25s → dmesg clean → power
+off) and `power_control: bridge-port` devices switched on and back to their
+prior port state. Default: everything is checked passively (no power
+switched); channel-less MCUs are expected to be always-powered.
 
 ## Power, BOOTSEL, and hands-on channel control
 
