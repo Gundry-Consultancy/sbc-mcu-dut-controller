@@ -170,6 +170,7 @@ class FirmwareBenchAdapter:
         self._serial_log_path: Path | None = None
         self._protomq_log_path: Path | None = None
         self._flash_log_path: Path | None = None
+        self._probe_log_path: Path | None = None
 
         # surfaced to the worker's post-run log scrape (kept empty: we stream live)
         self._deploy_stdout = ""
@@ -259,15 +260,30 @@ class FirmwareBenchAdapter:
         # enumerate. Idle DUTs (incl. a flaky/bad board) stay off the bus, so a
         # single misbehaving device can't storm dwc_otg and wedge the whole hub.
         await self._power_on_dut()
-        if self.usbip_server_addr:
+        requested = self.params.get("stages") or DEFAULT_FLASH_STAGES
+        # A job made only of bridge_rescue stages drives the DUT through the
+        # bridge's own API. The bridge refuses rescue while the device is
+        # imported over USB/IP, so such a job must not attach it, and there is no
+        # local tty or staged image either (the stage uploads the image itself).
+        bridge_only = self._bridge_only(requested)
+        if self.usbip_server_addr and not bridge_only:
             await self._attach_usbip()
+        elif bridge_only:
+            self._sink("bench", "bridge_rescue job: driving the DUT through its bridge "
+                       "(no usbip attach, no local serial)")
 
         work_root = PurePosixPath(f"/tmp/hil/{self.job_id}")
         # Explicit no-flash pipelines can deploy CircuitPython files or re-drive
         # installed firmware without staging an unrelated firmware artifact.
-        requested = self.params.get("stages") or DEFAULT_FLASH_STAGES
         needs_artifact = any(
-            s.get("type") in {"flash", "verify"} and not s.get("path") for s in requested
+            (
+                s.get("type") in {"flash", "verify"}
+                or (s.get("type") == "picotool_rescue" and s.get("action") == "load")
+                or (s.get("type") == "esptool_rescue" and s.get("action") == "write")
+                or (s.get("type") == "bossac_rescue" and s.get("action") == "write")
+            )
+            and not s.get("path")
+            for s in requested
         )
         remote_bin = await self._stage_firmware(work_root) if needs_artifact else None
 
@@ -279,17 +295,21 @@ class FirmwareBenchAdapter:
         self._serial_log_path = local_log_dir / "serial.log"
         self._protomq_log_path = local_log_dir / "protomq.log"
         self._flash_log_path = local_log_dir / "flash.log"
+        self._probe_log_path = local_log_dir / "serial-probe.log"
 
-        flash_port = await self._resolve_serial(
-            explicit=self.params.get("flash_serial_port"),
-            filt=self.params.get("flash_port_filter"),
-            fallback=self.device.get("serial_port") or self._usbip_tty or "",
-        )
-        log_port = await self._resolve_serial(
-            explicit=self.params.get("log_serial_port"),
-            filt=self.params.get("log_port_filter"),
-            fallback=flash_port,
-        )
+        if bridge_only:
+            flash_port = log_port = ""
+        else:
+            flash_port = await self._resolve_serial(
+                explicit=self.params.get("flash_serial_port"),
+                filt=self.params.get("flash_port_filter"),
+                fallback=self.device.get("serial_port") or self._usbip_tty or "",
+            )
+            log_port = await self._resolve_serial(
+                explicit=self.params.get("log_serial_port"),
+                filt=self.params.get("log_port_filter"),
+                fallback=flash_port,
+            )
         self._log_serial_port = log_port
 
         stages = self._build_stages(log_port=log_port)
@@ -327,9 +347,11 @@ class FirmwareBenchAdapter:
             pause_serial=self._pause_serial,
             resume_serial=self._resume_serial,
             serial_log_path=str(self._serial_log_path) if self._serial_log_path else "",
+            probe_log_path=str(self._probe_log_path) if self._probe_log_path else "",
             # Live-stream verbosity: "all" (default, everything) or "filtered"
             # (NOTABLE_LIVE_LINES allow-list). flash.log asset is always full.
             stream_log_level=str(self.params.get("log_level", "all")).lower(),
+            local_firmware_path=self._fw_local_path,
         )
         try:
             await run_stages(stages, ctx)
@@ -351,8 +373,14 @@ class FirmwareBenchAdapter:
 
         # Fallback: if no start_serial_log stage ran (e.g. a flash-only cycle
         # with no power-cycle), attach serial capture now so the hold still logs.
-        if self._serial is None:
+        if self._serial is None and not bridge_only:
             await self._start_serial(log_port)
+
+    @staticmethod
+    def _bridge_only(stages: list[dict[str, Any]]) -> bool:
+        """True when every stage is an on-bridge ``bridge_rescue`` stage."""
+        flat = list(walk_stages(list(stages)))
+        return bool(flat) and all(st.get("type") == "bridge_rescue" for st in flat)
 
     async def _flag_host_wedged(self, detail: str) -> None:
         """Flag the DUT's host reboot_required after a HostUsbWedgedError (best effort)."""
@@ -411,10 +439,11 @@ class FirmwareBenchAdapter:
         return BridgePortPower(client, str(port), force=force)
 
     async def _attach_usbip(self) -> None:
-        """Attach the bridge DUT's busid to the controller and keep it attached.
+        """Attach the bridge DUT's busid to its USB/IP receiver and keep it attached.
 
         The bridge always exports (no bind), so this is ``modprobe vhci-hcd`` +
-        ``usbip attach -r <bridge> -b <busid>`` on the controller, then the new
+        ``usbip attach -r <bridge> -b <busid>`` on the receiver (the device's SSH
+        host, else the controller), then the new
         ``/dev/tty*`` is remembered as the serial fallback. An
         :class:`UsbipAttachKeeper` re-attaches whenever the DUT re-enumerates
         (power-cycle, 1200-baud touch into the ROM) for the rest of the session.
@@ -426,6 +455,7 @@ class FirmwareBenchAdapter:
             diff_serial_ports,
         )
         from hil_controller.hosts.esp_bridge import bridge_client_of
+        from hil_controller.hosts.local import LocalTransport
 
         busid = self.device.get("hub_port_path")
         if not busid:
@@ -474,7 +504,8 @@ class FirmwareBenchAdapter:
         self._usbip_tty = diff_serial_ports(before, await bridge.list_serial_ports()) or ""
         self._sink(
             "bench",
-            f"usbip: {busid} from {self.usbip_server_addr} attached on the controller"
+            f"usbip: {busid} from {self.usbip_server_addr} attached on "
+            + ("the controller" if isinstance(self.dut_transport, LocalTransport) else "its host")
             + (f" → {self._usbip_tty}" if self._usbip_tty else " (no new tty appeared)"),
         )
         totals = ((await bridge_claims()) or {}).get("totals") or {}
@@ -604,6 +635,11 @@ class FirmwareBenchAdapter:
         never orphaned by an erase failure). ``start_serial_log`` is inserted
         before the first ``power_cycle`` so the reboot's boot log is captured.
         Both are skipped if the operator already placed them explicitly.
+
+        ``params.bare: true`` (rescue jobs) suppresses the ``launch_protomq``
+        auto-insert entirely — a probe/BOOTSEL/reflash rescue should never drag
+        the app broker in — while keeping the ``start_serial_log`` /
+        ``print_boot_log`` inserts (and the strand auto-mux) intact.
         """
         stages = [dict(s) for s in (self.params.get("stages") or DEFAULT_FLASH_STAGES)]
 
@@ -619,10 +655,14 @@ class FirmwareBenchAdapter:
         # (no explicit io_url). A write_secrets_msc pointing at an EXTERNAL broker
         # (e.g. io.adafruit.com for an AirLift board) doesn't need it — skipping
         # avoids a wasted ~60s clone/build + the strict-broker CONNECT-reject noise.
-        need_protomq = any(
-            s.get("type") == "write_secrets_msc" and not s.get("io_url")
-            for s in walk_stages(stages)
-        ) or bool(self.params.get("launch_protomq", False))
+        bare = bool(self.params.get("bare", False))
+        need_protomq = not bare and (
+            any(
+                s.get("type") == "write_secrets_msc" and not s.get("io_url")
+                for s in walk_stages(stages)
+            )
+            or bool(self.params.get("launch_protomq", False))
+        )
         # The local protomq broker (aedes) is ANONYMOUS — any username/key
         # authenticates. So for a local-broker secrets write with no real creds
         # supplied, derive a stable per-job identity from the job id (16 lowercase
@@ -638,7 +678,12 @@ class FirmwareBenchAdapter:
                 idx = self._first_index(stages, "write_secrets_msc")
             stages.insert(idx if idx is not None else len(stages), {"type": "launch_protomq"})
         elif not need_protomq:
-            self._sink("bench", "no secrets stage / launch_protomq → protomq will not be launched")
+            self._sink(
+                "bench",
+                "bare mode (rescue): protomq will not be launched"
+                if bare
+                else "no secrets stage / launch_protomq → protomq will not be launched",
+            )
 
         if log_port and not any(s.get("type") == "start_serial_log" for s in stages):
             pc = self._first_index(stages, "power_cycle")
@@ -1033,6 +1078,7 @@ class FirmwareBenchAdapter:
         await self._register_log_asset(self._flash_log_path, "flash")
         await self._register_log_asset(self._serial_log_path, "serial")
         await self._register_log_asset(self._protomq_log_path, "protomq")
+        await self._register_log_asset(self._probe_log_path, "serial-probe")
         await self._flush_logs()
         if self._drain_task is not None:
             self._drain_task.cancel()

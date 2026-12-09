@@ -76,6 +76,70 @@ boards holding a latched I2C mux need `power_cycle` with
 `reset_via: "esptool"` — a soft reset that keeps the solenoid mapped (see
 hil-i2c-strands).
 
+## Board rescue (probe → BOOTSEL → reflash)
+
+When a DUT itself is the problem (dead firmware, bricked app, unknown state),
+drive the **rescue stages** through a normal firmware-bench job instead of
+ad-hoc SSH: set `params.bare: true` (no protoMQ) and `window_minutes: 0`, or
+use the web page `/ui/rescue/{device}`. Work **non-destructively first**:
+
+1. **Probe** — `serial_probe` (preset `RESCUE_PROBE_STAGES`: start_serial_log +
+   pokes enter/ctrl-C/enter). The verdict classifies the console:
+   `circuitpython_repl` / `micropython_repl` → the board is alive, fix the code,
+   don't reflash; `circuitpython_safe_mode` → read the safe-mode reason in the
+   `serial-probe.log` asset; `boot_banner_detected` → boot-looping, go to step 2;
+   `silent` → USB/port/power problem first (triage order below), then step 2.
+2. **Bootloader entry** — still non-destructive:
+   - RP2040/RP2350: `picotool_rescue action: info` (its BOOTSEL fallback holds
+     the press solenoid + power-cycles when nothing answers), or `enter_bootsel`
+     directly. Needs `devices.bootsel_channel` (+ `bootsel_inverted` where the
+     rig presses on relay-OFF).
+   - ESP32 family: `esptool_rescue action: chip_id` — enters the ROM download
+     loader via the full 1200-touch → USB-JTAG reset → hub power-cycle ladder
+     and reads identity without touching flash.
+   - SAM/SAMD boards: `bossac_rescue action: info` — 1200-touch into SAM-BA
+     (`bootloader_entry: auto`) and read the device identity without touching
+     flash.
+3. **Reflash / erase** — only once identity reads back: `picotool_rescue
+   action: load` (or `erase`), `esptool_rescue action: erase_flash` /
+   `write` @ `address` (then a `power_cycle` to boot it), or `bossac_rescue action: write` (combined
+   erase+write+verify at the SAM app offset; the bootloader survives). Erase and write are
+   destructive; a rescue job failing at step 1–2 is an **infra signal**, not a
+   reason to erase.
+
+**picotool must be installed on every bench host that owns RP2040/RP2350 DUTs**
+(>= 2.0 for `erase`). Full stage opts: `docs/api.md` "Board rescue"; design +
+phase-2 (UART rescue of dead-USB ESP32s via a cross-wired CircuitPython helper
+running adafruit_miniesptool): `docs/notes/board-rescue.md`.
+
+### Bridge-hosted DUTs: rescue through the bridge
+
+For a DUT on an esp-usbip-bridge (its `hub_host_id` is a bridge host) the
+bridge itself can interrogate, reset, console-peek and flash it: the
+**Through the bridge** panel on `/ui/rescue/{device}`, Route **through the
+DUT's bridge** on `/ui/tools`, or a bare job with `bridge_rescue` stages
+(`docs/api.md` "On-bridge rescue"). Rules:
+
+- **Gate on capabilities, not firmware.** Check
+  `GET /v1/bridges/{host}/capabilities`: the action needs its feature
+  `usable` (`console`, `reset` + the mode in `reset.modes`, `flash_esp`,
+  `flash_picoboot`, `flash_samba`, `flash_uf2`, `device_info`). A bridge with
+  `pre_1_0: true` gets none of it even if you know its firmware has the
+  endpoints — use the USB/IP path (`esptool_rescue` etc.) there.
+- **USB/IP and on-bridge rescue exclude each other.** The bridge answers 409
+  while a client has the device imported (or a capture/job holds it): stop the
+  job/lease holding the attach, then retry. A `bridge_rescue`-only job never
+  attaches.
+- **Never changes port power.** Resets are the bridge's DTR/RTS / USB-JTAG /
+  1200-baud / PICOBOOT sequences. A DUT on a root port (`hub: null`, e.g. the
+  S31 on usbip-s31-d19bee `1-1`) has no switchable power at all; don't add a
+  `power_control` for it.
+- **The bridge HTTP server is single-threaded**: a console peek blocks its API
+  (not USB/IP) for up to 12 s. Don't poll other bridge endpoints in parallel.
+- **Capabilities fetch failed?** The host/USB-IP pages show a *stale* badge
+  with the error and keep the last good document; the host is not disabled.
+  Check reachability (`GET http://<bridge>/api/info`) before blaming the DUT.
+
 ## Host-level failures
 
 - **unreachable** (`No route to host`, SSH drop mid-stage): the host's devices
