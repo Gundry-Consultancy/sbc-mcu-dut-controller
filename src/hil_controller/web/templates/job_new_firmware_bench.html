@@ -99,7 +99,7 @@
     <label style="display:block;"><input type="checkbox" id="stage_power_boot" name="stage_power_boot" {% if form and form.stage_power_boot %}checked{% endif %}> Power-cycle <em>before</em> secrets (boot the app so its MSC drive enumerates)</label>
     <label style="display:block;"><input type="checkbox" id="stage_secrets" name="stage_secrets" {% if form and form.stage_secrets %}checked{% endif %} onchange="if(this.checked)document.getElementById('stage_power_boot').checked=true"> Write secrets.json to MSC drive <span class="form-hint">(needs the power-cycle above — auto-checked)</span></label>
     <label style="display:block;"><input type="checkbox" name="stage_power_final" {% if not form or form.stage_power_final %}checked{% endif %}> Power-cycle <em>after</em> (apply secrets / boot the flashed app)
-      <input type="text" name="power_off_s" value="{{ form.power_off_s if form else '1.0' }}" size="4" title="off seconds"></label>
+      <input type="text" name="power_off_s" value="{{ form.power_off_s if form else '' }}" size="4" placeholder="host" title="solenoid OFF (long press) hold in seconds; blank = the host's off_hold_s (3.0 s by default)"></label>
 
     <div class="form-group" style="margin-top:0.75rem;">
       <label for="advanced_stages">Advanced: stage JSON override</label>

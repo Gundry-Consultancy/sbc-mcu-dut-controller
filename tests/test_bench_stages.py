@@ -80,6 +80,25 @@ class _IdentityAnswering:
         return getattr(self._inner, name)
 
 
+def _is_long_press(argv: list[str], ch: int | str) -> bool:
+    """The solenoid OFF: one CLI ``port_on <ch> --on-duration <hold>`` press."""
+    return argv[2:4] == ["port_on", str(ch)] and "--on-duration" in argv
+
+
+class _SolenoidPower:
+    """Shared power state: a long press drops the DUT, a short press brings it
+    back; ``test -e`` on the DUT reports it. ``effective=False`` = presses do
+    nothing (the solenoid no longer actuates)."""
+
+    def __init__(self, *, effective: bool = True, powered: bool = True) -> None:
+        self.effective = effective
+        self.powered = powered
+
+    def press(self, argv: list[str]) -> None:
+        if self.effective and len(argv) > 2 and argv[2] == "port_on":
+            self.powered = "--on-duration" not in argv
+
+
 def _ctx(transport: AsyncMock, hub: AsyncMock | None = None, **kw) -> BenchContext:
     # Production default: the device has a MAC on record, so the identity check
     # is enforced before the first esptool write (fake esptool answers it).
@@ -531,12 +550,22 @@ async def test_recover_via_hub_reraises_generic_when_node_present() -> None:
         async def enter_download_mode(self, **kw):
             raise FlasherError("stuck")
 
+    power = _SolenoidPower()
+
     async def dut_exec(argv, **kw):
-        return _result(0)  # node present
+        if argv[:2] == ["test", "-e"]:
+            return _result(0 if power.powered else 1)  # node present once powered
+        return _result(0)
+
+    async def hub_exec(argv, **kw):
+        power.press(argv)
+        return _result(0)
 
     dut = _transport()
     dut.exec = AsyncMock(side_effect=dut_exec)
-    ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4})
+    hub = _transport()
+    hub.exec = AsyncMock(side_effect=hub_exec)
+    ctx = _ctx(dut, hub=hub, device={"solenoid_channel": 4})
     ctx.make_flasher = lambda which: _FakeFlasher()  # type: ignore[method-assign]
     with pytest.raises(FlasherError):
         await _recover_download_via_hub({}, ctx, reason="x")
@@ -556,12 +585,17 @@ async def test_power_cycle_uses_solenoid_when_channel_mapped() -> None:
     ctx = _ctx(dut, hub=hub, device={"solenoid_channel": 3})
     # await_enumeration:false → the timed power_cycle path (no presence probes).
     await run_stages(
-        [{"type": "power_cycle", "off_s": 1.0, "settle_s": 0, "await_enumeration": False}], ctx
+        [{"type": "power_cycle", "off_s": 4.0, "settle_s": 0, "await_enumeration": False}], ctx
     )
     hub_argvs = _argvs(hub)
-    # power_cycle == port_off then port_on on channel 3
-    assert any("port_off" in a and "3" in a for a in hub_argvs)
-    assert any("port_on" in a and "3" in a for a in hub_argvs)
+    # power_cycle == OFF (normalise ONs + one long press) then a short ON, channel 3;
+    # off_s may lengthen the host hold (3.0 s default), never shorten it
+    assert [a[2:] for a in hub_argvs] == [
+        ["port_on", "3"],
+        ["port_on", "3"],
+        ["port_on", "3", "--on-duration", "4.0"],
+        ["port_on", "3"],
+    ]
     assert dut.exec.await_count == 0  # no esptool fallback when channel exists
 
 
@@ -570,8 +604,9 @@ async def test_power_cycle_awaits_disappear_then_reappear() -> None:
     """Default path: confirm present → power off → await the by-path node vanish
     → power on → await it re-enumerate, all via `test -e` probes on the DUT."""
     hub = _transport()
-    # test -e exit codes: present (pre-check) → absent (disappeared) → present (back)
-    seq = iter([0, 1, 0])
+    # test -e exit codes: present (pre-OFF sample) → absent, and staying absent
+    # for the 4 s confirm window + the re-check before the ON → present (back)
+    seq = iter([0] + [1] * 10 + [0])
 
     async def dut_exec(argv, **kw):
         if argv[:2] == ["test", "-e"]:
@@ -581,10 +616,10 @@ async def test_power_cycle_awaits_disappear_then_reappear() -> None:
     dut = _transport()
     dut.exec = AsyncMock(side_effect=dut_exec)
     ctx = _ctx(dut, hub=hub, device={"solenoid_channel": 3})
-    await run_stages([{"type": "power_cycle", "off_s": 0, "settle_s": 0}], ctx)
+    await run_stages([{"type": "power_cycle", "off_s": 0.5, "settle_s": 0}], ctx)
     hub_argvs = _argvs(hub)
-    assert any("port_off" in a and "3" in a for a in hub_argvs)
-    assert any("port_on" in a and "3" in a for a in hub_argvs)
+    assert any(_is_long_press(a, 3) for a in hub_argvs)
+    assert hub_argvs[-1][2:] == ["port_on", "3"]
     # presence was probed (pre-check + disappear + reappear)
     probes = [a for a in _argvs(dut) if a[:2] == ["test", "-e"]]
     assert len(probes) >= 3
@@ -722,7 +757,12 @@ async def test_flash_recovers_via_power_cycle_after_write_wedge(
     monkeypatch.setattr(esptool_mod.asyncio, "sleep", _no_sleep)
     writes = {"n": 0}
 
+    power = _SolenoidPower()
+
     async def _exec(argv, **kw):
+        power.press(argv)
+        if argv[:2] == ["test", "-e"]:
+            return _result(0 if power.powered else 1)
         if "write_flash" in argv:
             writes["n"] += 1
             if writes["n"] == 1:  # non-transient fail → no internal retry, stage recovers
@@ -744,8 +784,8 @@ async def test_flash_recovers_via_power_cycle_after_write_wedge(
 
     assert writes["n"] == 2  # failed once, succeeded on the retry
     argvs = _argvs(tp)
-    assert any("port_off" in a and "4" in a for a in argvs)  # hub power-cycle happened
-    assert any("port_on" in a and "4" in a for a in argvs)
+    assert any(_is_long_press(a, 4) for a in argvs)  # hub power-cycle happened (OFF press)
+    assert any(a[2:] == ["port_on", "4"] for a in argvs)
     assert any("recovering" in ln for ln in lines)
 
 

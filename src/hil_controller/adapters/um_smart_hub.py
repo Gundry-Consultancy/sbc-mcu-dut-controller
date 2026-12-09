@@ -688,6 +688,9 @@ class UmHubPortPower:
         disappear_timeout_s: float = 10.0,
         reappear_timeout_s: float = 30.0,
         poll_s: float = 0.5,
+        require_power_drop: bool = False,
+        device: str | None = None,
+        absent_confirm_s: float = 4.0,
     ) -> bool:
         """Off -> (await gone) -> off_s -> on -> (await back) -> settle.
 
@@ -696,10 +699,38 @@ class UmHubPortPower:
         already proves the port's VBUS was switched. Returns True when the
         device was seen to go and come back (or no presence check was given).
         Power is always requested back on after a successful off.
+
+        "Gone" means continuously absent for ``absent_confirm_s``, and still
+        absent right before the power-on. With ``require_power_drop`` a DUT
+        that was present and does not stay gone (VBUS off by read-back, yet the
+        board stays up: back-powered, or the port mapping is wrong) raises
+        :class:`~hil_controller.adapters.power_verify.PowerBackfeedSuspectedError`
+        (``power_backfeed_suspected``, a ``PowerOffIneffectiveError``) after
+        power is switched back on.
         """
-        was_present = await present() if present is not None else None
-        if was_present is not None:
-            self._say(f"power-cycle {self.label}: device {'present' if was_present else 'absent'}")
+        from hil_controller.adapters.power_verify import (
+            PowerBackfeedSuspectedError,
+            PowerOffIneffectiveError,
+            await_absent,
+            probe_presence,
+            restore_after_ineffective,
+            still_absent,
+        )
+
+        was_present = await probe_presence(present) if present is not None else None
+        if present is not None:
+            if was_present is None:
+                self._say(
+                    f"power-cycle {self.label}: presence check failed before the OFF; "
+                    "the OFF cannot be verified"
+                )
+            elif was_present:
+                self._say(f"power-cycle {self.label}: device present")
+            else:
+                self._say(
+                    f"power-cycle {self.label}: device absent before the OFF; "
+                    "the OFF cannot be verified"
+                )
         started = time.monotonic()
         try:
             await self.off()
@@ -707,20 +738,49 @@ class UmHubPortPower:
             await self.restore_on_after_failed_off()
             raise
         gone_ok = True
+        label = device or "the DUT"
         try:
             if present is not None and was_present:
-                gone_ok = await _await(present, False, disappear_timeout_s, poll_s)
+                # The off read-back proved VBUS switched; a DUT that does not
+                # stay gone is back-powered or on another port.
+                gone_ok = await await_absent(
+                    present,
+                    timeout_s=disappear_timeout_s,
+                    poll_s=poll_s,
+                    confirm_s=absent_confirm_s,
+                )
                 self._say(
                     f"device disappeared after power-off (within {disappear_timeout_s:.0f}s)"
                     if gone_ok
                     else f"WARNING: device still present {disappear_timeout_s:.0f}s after "
-                    "power-off"
+                    "power-off (the hub read-back says the port is off)"
                 )
+                if not gone_ok and require_power_drop:
+                    raise PowerBackfeedSuspectedError(
+                        device=label, backend=self.label, timeout_s=disappear_timeout_s
+                    )
             remaining = off_s - (time.monotonic() - started)
             if remaining > 0:
                 await asyncio.sleep(remaining)
-        finally:
+            if gone_ok and present is not None and was_present and not await still_absent(
+                present
+            ):
+                gone_ok = False
+                self._say(
+                    "WARNING: device back on the bus before the power-on, with the port "
+                    "still off by read-back"
+                )
+                if require_power_drop:
+                    raise PowerBackfeedSuspectedError(
+                        device=label, backend=self.label, timeout_s=disappear_timeout_s
+                    )
+        except PowerOffIneffectiveError as err:
+            await restore_after_ineffective(self.on, err)  # back to the known-ON state
+            raise
+        except BaseException:
             await self.on()
+            raise
+        await self.on()
         back_ok = True
         if present is not None:
             back_ok = await _await(present, True, reappear_timeout_s, poll_s)

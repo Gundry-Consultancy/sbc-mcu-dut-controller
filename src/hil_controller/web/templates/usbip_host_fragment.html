@@ -5,7 +5,7 @@
     <button class="btn btn-sm btn-danger"
       hx-post="/ui/hosts/{{ host_id }}/solenoid/all-off"
       hx-target="#sol-result-{{ host_id }}" hx-swap="innerHTML"
-      hx-confirm="Send OFF to ALL solenoid channels on {{ host_id }}?">All OFF</button>
+      hx-confirm="Send one long OFF press to every bank-A channel on {{ host_id }} (hub feeds and protected devices skipped; nothing is pressed ON first). Each channel is reported verified or not.">All OFF</button>
     <span class="form-hint" style="font-size:0.74rem;">Bank A (0–7) = power · Bank B (8–15) = Pico BOOTSEL (B = A+8)</span>
   </div>
   <div id="sol-result-{{ host_id }}" style="margin:0.4rem 0;"></div>

@@ -3,14 +3,25 @@
 Workflow:
   1. Acquire exclusive_hub lease on the device's hub_host_id.
   2. (Optionally) snapshot baseline `usbip list -l`.
-  3. Solenoid all_off → wait for settle → solenoid port_on(channel).
+  3. Solenoid port_off(channel) (this device's own channel only; never a bulk
+     all_off) → wait for settle → solenoid port_on(channel).
   4. Scan for new VID/PIDs on the device's hub_port_path.
   5. (Optional reset cycle) reset the device, capture role='bootloader',
      wait for re-enum, capture role='runtime'.
   6. Release lease; upsert rows with source='learn-job'.
 
-The adapter takes a `hub` object exposing `all_off()`, `port_on(channel)`,
-and `port_off(channel)`, plus a `scan_fn` returning parsed `usbip list -l`
+Every OFF is verified: the device's port must leave the scan within
+``disappear_timeout_s`` and stay gone for ``absent_confirm_s`` (a port that
+blips and comes back is not "off"). A port still listed means the power-off had
+no effect (e.g. the solenoid no longer actuates): the channel is pressed back
+ON and the learn fails with a :class:`FingerprintError` naming
+``power_control_ineffective`` rather than recording IDs from a cycle that never
+happened (the device's ``require_power_drop: false``, or the adapter's
+``require_power_drop=False``, downgrades that to a warning).
+
+The adapter takes a `hub` object exposing `port_on(channel)` and
+`port_off(channel)` (and optionally `restore_on(channel)`), plus a `scan_fn`
+returning parsed `usbip list -l`
 output. In production these are wired to the SSH transport and the
 SolenoidHubController in vendor/hil-detection/usb_hub.py.
 """
@@ -25,6 +36,14 @@ from typing import Any
 
 import aiosqlite
 
+from hil_controller.adapters.power_verify import (
+    ABSENT_CONFIRM_S,
+    PowerOffIneffectiveError,
+    await_absent,
+    power_off_ineffective_message,
+    resolve_require_power_drop,
+    restore_after_ineffective,
+)
 from hil_controller.queue.leases import (
     LeaseConflict,
 )
@@ -49,7 +68,7 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-async def _await_maybe(value):
+async def _await_maybe(value: Any) -> Any:
     if asyncio.iscoroutine(value):
         return await value
     return value
@@ -64,12 +83,20 @@ class UsbFingerprintAdapter:
         scan_fn: ScanFn,
         settle_s: float = 2.0,
         reset_settle_s: float = 1.5,
+        disappear_timeout_s: float = 10.0,
+        poll_s: float = 0.5,
+        require_power_drop: bool = True,
+        absent_confirm_s: float = ABSENT_CONFIRM_S,
     ) -> None:
         self.db_path = db_path
         self.hub = hub
         self.scan_fn = scan_fn
         self.settle_s = settle_s
         self.reset_settle_s = reset_settle_s
+        self.disappear_timeout_s = disappear_timeout_s
+        self.poll_s = poll_s
+        self.require_power_drop = require_power_drop
+        self.absent_confirm_s = absent_confirm_s
 
     async def _scan(self) -> list[dict[str, Any]]:
         return await _await_maybe(self.scan_fn()) or []
@@ -78,8 +105,7 @@ class UsbFingerprintAdapter:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT hub_host_id, host_id, hub_port_path, solenoid_channel "
-                "FROM devices WHERE id=?",
+                "SELECT * FROM devices WHERE id=?",
                 (device_id,),
             ) as cur:
                 row = await cur.fetchone()
@@ -94,6 +120,53 @@ class UsbFingerprintAdapter:
     async def _capture_for_port(self, hub_port_path: str) -> list[dict[str, Any]]:
         entries = await self._scan()
         return [e for e in entries if e.get("busid") == hub_port_path]
+
+    async def _verify_power_dropped(
+        self,
+        *,
+        device_id: str,
+        channel: int,
+        port_path: str,
+        after: str,
+        required: bool | None = None,
+    ) -> None:
+        """Fail (after pressing the channel back ON) if *port_path* does not stay gone.
+
+        Called after an OFF; *after* names it for the message ("port_off", ...).
+        """
+
+        async def present() -> bool:
+            return bool(await self._capture_for_port(port_path))
+
+        if await await_absent(
+            present,
+            timeout_s=self.disappear_timeout_s,
+            poll_s=self.poll_s,
+            confirm_s=self.absent_confirm_s,
+        ):
+            return
+        backend = f"solenoid ch {channel}, {after}"
+        if self.require_power_drop if required is None else required:
+            err = PowerOffIneffectiveError(
+                device=f"{device_id} at {port_path}",
+                backend=backend,
+                timeout_s=self.disappear_timeout_s,
+            )
+            restore = getattr(self.hub, "restore_on", None) or self.hub.port_on
+            try:
+                # back to the known-ON state (keeping err if that fails too)
+                await restore_after_ineffective(
+                    lambda: _await_maybe(restore(channel)), err
+                )
+            except PowerOffIneffectiveError as exc:
+                raise FingerprintError(str(exc)) from exc
+            raise FingerprintError(str(err)) from err
+        log.warning(
+            "%s (require_power_drop=false: continuing)",
+            power_off_ineffective_message(
+                f"{device_id} at {port_path}", backend, self.disappear_timeout_s
+            ),
+        )
 
     async def _upsert(
         self,
@@ -156,6 +229,9 @@ class UsbFingerprintAdapter:
         hub_host_id = device["hub_host_id"]
         port_path = device["hub_port_path"]
         channel = device["solenoid_channel"]
+        # The device's own require_power_drop (topology), unless the adapter
+        # was built with require_power_drop=False.
+        required = self.require_power_drop and resolve_require_power_drop(None, device)
 
         # Try to claim the hub exclusively. Conflicts surface to the caller.
         try:
@@ -171,13 +247,20 @@ class UsbFingerprintAdapter:
         lease_id = lease["id"]
         upserted: list[dict[str, Any]] = []
         try:
-            await _await_maybe(self.hub.all_off())
-            await asyncio.sleep(self.settle_s)
-            # Baseline scan (informational only; we capture new appearances next).
-            try:
-                await self._capture_for_port(port_path)
-            except Exception as exc:
-                log.debug("baseline scan failed: %s", exc)
+            # Only this device's own channel is switched: never a bulk all_off
+            # (that is a manual web action, and it would cut other DUTs).
+            if channel is not None:
+                await _await_maybe(self.hub.port_off(channel))
+                await asyncio.sleep(self.settle_s)
+                # Baseline: the port must be empty with its channel off, else the
+                # capture below would not be a fresh appearance.
+                await self._verify_power_dropped(
+                    device_id=device_id,
+                    channel=channel,
+                    port_path=port_path,
+                    after="port_off",
+                    required=required,
+                )
 
             if channel is not None:
                 await _await_maybe(self.hub.port_on(channel))
@@ -194,6 +277,13 @@ class UsbFingerprintAdapter:
                 # in real deployments a bossac double-tap would happen here.
                 if channel is not None:
                     await _await_maybe(self.hub.port_off(channel))
+                    await self._verify_power_dropped(
+                        device_id=device_id,
+                        channel=channel,
+                        port_path=port_path,
+                        after="reset-cycle port_off",
+                        required=required,
+                    )
                     await asyncio.sleep(self.reset_settle_s)
                     await _await_maybe(self.hub.port_on(channel))
                     await asyncio.sleep(self.reset_settle_s)

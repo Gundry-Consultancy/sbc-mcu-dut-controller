@@ -52,10 +52,19 @@ from hil_controller.adapters.esp_native_usb import (
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
 from hil_controller.adapters.littlefs_secrets import apply_secrets_storage
+from hil_controller.adapters.power_verify import (
+    PowerOffIneffectiveError,
+    await_absent,
+    resolve_require_power_drop,
+    restore_after_ineffective,
+)
 from hil_controller.adapters.protomq_launcher import ProtomqLauncher
 from hil_controller.adapters.serial_capture import SerialCaptureAdapter
 
 log = logging.getLogger(__name__)
+
+#: Window for the DUT to leave the bus after the teardown (on-demand) OFF.
+_TEARDOWN_DISAPPEAR_S = 10.0
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -164,6 +173,8 @@ class FirmwareBenchAdapter:
         # of its always-on peer devices (wedge evidence). Loaded from the DB at the
         # start of the run; empty when there is no DB (unit tests, headless).
         self._hub_feeds: frozenset[int] = frozenset()
+        #: The DUT host's solenoid press timings (None = defaults).
+        self._solenoid_timing: Any = None
         self._peer_nodes: list[tuple[str, str | None]] = []
         self._protected_usb_paths: list[str] = []
         # power_control: um-hub: the DUT's hub port state observed at job start
@@ -425,6 +436,7 @@ class FirmwareBenchAdapter:
             stream_log_level=str(self.params.get("log_level", "all")).lower(),
             local_firmware_path=self._fw_local_path,
             hub_feed_channels=self._hub_feeds,
+            solenoid_timing=self._solenoid_timing,
             host_peer_nodes=list(self._peer_nodes),
             usb_on_dut_host=not self.usbip_server_addr,
             protected_usb_paths=list(self._protected_usb_paths),
@@ -493,10 +505,12 @@ class FirmwareBenchAdapter:
         if self._db_path is None or not host_id:
             return
         try:
+            from hil_controller.adapters.solenoid_hub import host_solenoid_timing
             from hil_controller.host_recovery import always_on_peers, host_power_layout
             from hil_controller.usb_protection import host_protected_usb_paths
 
             self._hub_feeds, _power_up = await host_power_layout(self._db_path, str(host_id))
+            self._solenoid_timing = await host_solenoid_timing(self._db_path, str(host_id))
             self._protected_usb_paths = await host_protected_usb_paths(
                 self._db_path, str(host_id)
             )
@@ -548,6 +562,7 @@ class FirmwareBenchAdapter:
             transport=self.hub_transport,
             sudo=bool(self.params.get("sudo", False)),
             hub_feed_channels=self._hub_feeds,
+            timing=self._solenoid_timing,
         )
 
     def _is_um_hub(self) -> bool:
@@ -827,9 +842,34 @@ class FirmwareBenchAdapter:
         except Exception as exc:  # noqa: BLE001 — teardown best-effort
             log.warning("bridge power lookup at teardown failed: %s", exc)
             bridge = None
+        required = resolve_require_power_drop(None, self.device)
         if bridge is not None:
             try:
+                was_present = await bridge.present()  # False on a failed check: not verified
                 await bridge.off()
+                if was_present and not await await_absent(
+                    bridge.present_checked,  # a bridge error is never "gone"
+                    timeout_s=_TEARDOWN_DISAPPEAR_S,
+                    poll_s=bridge.poll_s,
+                ):
+                    if required:
+                        err = PowerOffIneffectiveError(
+                            device=self._dut_id(),
+                            backend=bridge.label,
+                            timeout_s=_TEARDOWN_DISAPPEAR_S,
+                        )
+                        try:
+                            await restore_after_ineffective(bridge.on, err)
+                        except PowerOffIneffectiveError:
+                            pass  # err now names the failed restore
+                        await self._report_ineffective_off(err)
+                        return
+                    self._sink(
+                        "bench",
+                        f"on-demand power: {self._dut_id()} still enumerated after the "
+                        f"OFF on {bridge.label} (require_power_drop=false: left off)",
+                    )
+                    return
                 self._sink("bench", f"on-demand power: switched off {bridge.label}")
             except Exception as exc:  # noqa: BLE001 — teardown best-effort
                 log.warning("%s power off at teardown failed: %s", bridge.label, exc)
@@ -837,11 +877,85 @@ class FirmwareBenchAdapter:
         channel = self._own_channel()
         if channel is None or self.hub_transport is None:
             return
+        node = str(self.device.get("serial_port") or "")
+        hub = self._solenoid_hub()
+        notes: list[str] = []
         try:
-            await self._solenoid_hub().port_off(int(channel))
-            self._sink("bench", f"on-demand power: de-energised solenoid ch {channel}")
+            # Presence is sampled after the normalising presses; a check that
+            # fails then means "cannot verify" (no warning, no re-power).
+            verified = await hub.port_off_verified(
+                int(channel),
+                present=self._node_probe(node) if node else None,
+                disappear_timeout_s=_TEARDOWN_DISAPPEAR_S,
+                require_power_drop=required,
+                device=self._dut_id(),
+                on_line=notes.append,
+            )
+        except PowerOffIneffectiveError as err:
+            await self._report_ineffective_off(err)
+            return
         except Exception as exc:  # noqa: BLE001 — teardown best-effort
             log.warning("port_off ch %s at teardown failed: %s", channel, exc)
+            return
+        for note in notes:
+            self._sink("bench", f"on-demand power: {note}")
+        if verified is False:
+            return  # not required: reported above, port left as the OFF left it
+        done = "verified off" if verified else "OFF not verified"
+        self._sink("bench", f"on-demand power: de-energised solenoid ch {channel} ({done})")
+
+    def _dut_id(self) -> str:
+        return str(self.device.get("id") or "the DUT")
+
+    def _node_probe(self, node: str) -> Callable[[], Awaitable[bool]]:
+        """``test -e`` on the DUT host; a failed check raises (unknown, never "gone")."""
+
+        async def present() -> bool:
+            res = await self.dut_transport.exec(["test", "-e", node])
+            status = getattr(res, "exit_status", None)
+            if status not in (0, 1):
+                raise RuntimeError(f"test -e {node} exited {status}")
+            return bool(status == 0)
+
+        return present
+
+    async def _report_ineffective_off(self, err: PowerOffIneffectiveError) -> None:
+        """Teardown OFF left the DUT enumerated: a job event, a job-log line and a
+        temporary device flag; never "de-energised".
+
+        Not a job failure (the verdict is already in); the port is back ON. The
+        flag (``unavailable_reason`` starting ``power_control_ineffective``)
+        keeps the next job off the device until the reconciler's presence probe
+        clears it (``retry_after``), so the broken switch is seen. A device with
+        ``require_power_drop: false`` never gets here.
+        """
+        msg = str(err)
+        self._sink("bench", f"on-demand power: INFRA WARNING at teardown: {msg}")
+        log.warning("teardown: %s", msg)
+        reason = ""
+        dev_id = self.device.get("id")
+        if self._db_path is not None and dev_id:
+            try:
+                from hil_controller.host_recovery import mark_device_power_ineffective
+
+                reason = await mark_device_power_ineffective(self._db_path, str(dev_id), msg)
+                self._sink("bench", f"on-demand power: flagged {dev_id} unavailable — {reason}")
+            except Exception:  # noqa: BLE001 — flagging must never fail teardown
+                log.warning("failed to flag device %s", dev_id, exc_info=True)
+        if self._emit is not None:
+            try:
+                await self._emit(
+                    err.code,
+                    {
+                        "phase": "teardown",
+                        "device": err.device,
+                        "backend": err.backend,
+                        "message": msg,
+                        "device_flagged": bool(reason),
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                log.warning("firmware-bench emit failed", exc_info=True)
 
     async def _signout_host_git(self) -> None:
         """Best-effort: clear per-job git/gh auth on the DUT host after a job so the
@@ -1373,6 +1487,7 @@ class FirmwareBenchAdapter:
         # On-demand power: de-energise this DUT's channel so it's idle-off (only the
         # DUT under test is ever powered — a bad board can't storm the hub).
         await self._power_off_dut()
+        await self._flush_logs()  # the drain task is gone: emit the power-off lines
         # Sign out any per-job git/gh auth on the DUT host so the next job's supplied
         # PAT is used cleanly (host-side per-session clones authenticate fresh — no
         # stale login leaks between jobs). Best-effort + bounded; a no-op when gh

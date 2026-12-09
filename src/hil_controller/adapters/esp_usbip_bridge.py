@@ -38,6 +38,12 @@ from typing import Any
 
 import httpx
 
+from hil_controller.adapters.power_verify import (
+    ABSENT_CONFIRM_S,
+    PowerOffIneffectiveError,
+    await_absent,
+)
+
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 10.0
@@ -439,6 +445,15 @@ class BridgePortPower:
             log.debug("bridge presence probe for %s failed: %s", self.port, exc)
             return False
 
+    async def present_checked(self) -> bool:
+        """Presence for power-off verification: an unreachable bridge RAISES.
+
+        :func:`~hil_controller.adapters.power_verify.await_absent` counts a
+        raise as "still present", so a bridge that stops answering is never
+        taken as proof that the DUT lost power (``present`` would say absent).
+        """
+        return bool(await self.client.device_present(self.port))
+
     async def await_presence(self, present: bool, *, timeout_s: float) -> bool:
         """Poll for an observed presence state; transport errors are not absence."""
         deadline = time.monotonic() + timeout_s
@@ -490,6 +505,8 @@ class BridgePortPower:
         disappear_timeout_s: float = 10.0,
         reappear_timeout_s: float = 30.0,
         on_line: Callable[[str], None] | None = None,
+        require_power_drop: bool = False,
+        device: str | None = None,
     ) -> bool:
         """Detection-driven cold boot: off → await gone → (off_s) → on → await back.
 
@@ -497,6 +514,13 @@ class BridgePortPower:
         ≤10 s, reappear ≤30 s, settle 2 s). Returns True only after verified
         off/absent and on/present states. Always requests power-on after an
         off-state observation timeout, but does not report that as a cold boot.
+
+        With ``require_power_drop`` a DUT that was present before the OFF and is
+        still enumerated after ``disappear_timeout_s`` raises
+        :class:`~hil_controller.adapters.power_verify.PowerOffIneffectiveError`
+        (after power-on is requested): the OFF had no effect. An unverified off
+        state with the DUT gone (e.g. no power read-back) still just returns
+        False.
         """
 
         def _say(msg: str) -> None:
@@ -510,6 +534,28 @@ class BridgePortPower:
         off_verified = await self._await_cycle_state(False, timeout_s=disappear_timeout_s)
         if off_verified:
             _say(f"device disappeared and port power is off (within {disappear_timeout_s:.0f}s)")
+        elif (
+            was_present
+            and require_power_drop
+            # One absent sample is not "gone": a blipping or boot-looping board
+            # must stay off the bus for the confirm window. (A bridge that stops
+            # answering reads as absent here: with no read-back either, the
+            # cycle is reported unverified, not as an ineffective OFF.)
+            and not await await_absent(
+                self.present,
+                timeout_s=0,
+                poll_s=self.poll_s,
+                confirm_s=ABSENT_CONFIRM_S,
+            )
+        ):
+            await self.on()  # back to the known-ON state
+            err = PowerOffIneffectiveError(
+                device=device or f"the DUT at {self.port}",
+                backend=self.label,
+                timeout_s=disappear_timeout_s,
+            )
+            _say(f"ERROR: {err}")
+            raise err
         else:
             _say(
                 f"WARNING: power-off/absence not verified within {disappear_timeout_s:.0f}s; "

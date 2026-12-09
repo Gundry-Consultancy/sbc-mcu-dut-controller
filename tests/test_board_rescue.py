@@ -53,6 +53,24 @@ def _transport(result: MagicMock | None = None) -> AsyncMock:
     return t
 
 
+def _powered_transport(power_ch: str = "4", inner=None) -> AsyncMock:
+    """Solenoid ch *power_ch* really switches the DUT: a long press (CLI
+    ``port_on <ch> --on-duration``) drops its node, a short press brings it
+    back, ``test -e`` reports it. *inner* answers everything else."""
+    state = {"powered": True}
+
+    async def _exec(argv, **kw):
+        if len(argv) > 3 and argv[2] == "port_on" and argv[3] == power_ch:
+            state["powered"] = "--on-duration" not in argv
+        if argv[:2] == ["test", "-e"]:
+            return _result(0 if state["powered"] else 1)
+        return await inner(argv, **kw) if inner is not None else _result(0)
+
+    t = AsyncMock()
+    t.exec = AsyncMock(side_effect=_exec)
+    return t
+
+
 def _argvs(t: AsyncMock) -> list[list[str]]:
     return [c.args[0] for c in t.exec.call_args_list]
 
@@ -301,7 +319,7 @@ def test_rescue_probe_preset_validates() -> None:
 
 
 async def test_enter_bootsel_hold_cycle_release_order() -> None:
-    tp = _transport()
+    tp = _powered_transport()
     ctx = _ctx(tp, device={"solenoid_channel": 4, "bootsel_channel": 12})
     await run_stages([{"type": "enter_bootsel"}], ctx)
     argvs = [a for a in _argvs(tp) if "solenoid_hub_cli.py" in a[1]]
@@ -313,7 +331,7 @@ async def test_enter_bootsel_hold_cycle_release_order() -> None:
 
 
 async def test_enter_bootsel_inverted_polarity() -> None:
-    tp = _transport()
+    tp = _powered_transport()
     ctx = _ctx(
         tp, device={"solenoid_channel": 4, "bootsel_channel": 12, "bootsel_inverted": 1}
     )
@@ -431,8 +449,7 @@ async def test_picotool_rescue_load_bootsel_fallback_retries_once() -> None:
             return _result(0, stdout="Loading into Flash: [==] 100%")
         return _result(0)  # solenoid CLI
 
-    tp = AsyncMock()
-    tp.exec = AsyncMock(side_effect=_exec)
+    tp = _powered_transport(inner=_exec)
     emitted: list[str] = []
     ctx = _ctx(
         tp, device={"solenoid_channel": 4, "bootsel_channel": 12}, emit=emitted.append
@@ -931,3 +948,18 @@ def test_default_stages_for_returns_copies() -> None:
     stages = default_stages_for({})
     stages[0]["mutated"] = True
     assert "mutated" not in DEFAULT_FLASH_STAGES[0]
+
+
+async def test_enter_bootsel_off_without_effect_fails_infra_and_releases() -> None:
+    """The power OFF under a held BOOTSEL did nothing: fail as
+    power_control_ineffective (not a picotool/verdict failure), release BOOTSEL."""
+    from hil_controller.adapters.bench_stages import PowerControlIneffectiveError
+
+    tp = _transport()  # test -e always succeeds: the DUT never leaves the bus
+    ctx = _ctx(tp, device={"id": "mcu-pico", "solenoid_channel": 4, "bootsel_channel": 12})
+    with pytest.raises(PowerControlIneffectiveError, match="mcu-pico .solenoid ch 4."):
+        await run_stages([{"type": "enter_bootsel"}], ctx)
+    verbs = [(a[2], a[3]) for a in _argvs(tp) if "solenoid_hub_cli.py" in a[1]]
+    assert verbs[-1] == ("port_off", "12")  # BOOTSEL released (legacy bank-B release)
+    release = verbs.index(("port_off", "12"))
+    assert verbs[release - 1] == ("port_on", "4")  # power back ON before the release

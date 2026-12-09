@@ -35,6 +35,9 @@ class HostSummary(BaseModel):
     power_up: dict[str, Any] | None = None
     # USB busids the controller never resets, flashes, opens or power-switches.
     protected_usb_paths: list[str] = []
+    # Solenoid press timings set for this host (topology ``solenoid_timing``);
+    # None = the defaults (see adapters/solenoid_hub.py SolenoidTiming).
+    solenoid_timing: dict[str, Any] | None = None
 
 
 def _power_fields(row: Any) -> dict[str, Any]:
@@ -42,10 +45,12 @@ def _power_fields(row: Any) -> dict[str, Any]:
     feeds = row["hub_feed_channels_json"] if "hub_feed_channels_json" in keys else None
     power_up = row["power_up_json"] if "power_up_json" in keys else None
     protected = row["protected_usb_paths_json"] if "protected_usb_paths_json" in keys else None
+    timing = row["solenoid_timing_json"] if "solenoid_timing_json" in keys else None
     return {
         "hub_feed_channels": json.loads(feeds or "[]"),
         "power_up": json.loads(power_up) if power_up else None,
         "protected_usb_paths": json.loads(protected or "[]"),
+        "solenoid_timing": json.loads(timing) if timing else None,
     }
 
 

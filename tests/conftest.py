@@ -28,6 +28,23 @@ def _no_real_name_resolution(monkeypatch):
     monkeypatch.setattr(eub, "resolve_ipv4", _unresolved)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_solenoid_gaps(monkeypatch):
+    """The solenoid OFF sequence waits ~9 s between presses on real hardware,
+    and the power-off check polls for up to ``disappear_timeout_s``.
+
+    Unit tests skip those waits; a test that asserts the gaps patches
+    ``solenoid_hub._sleep`` itself to record them.
+    """
+    from hil_controller.adapters import power_verify, solenoid_hub
+
+    async def _no_wait(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(solenoid_hub, "_sleep", _no_wait)
+    monkeypatch.setattr(power_verify, "_sleep", _no_wait)
+
+
 @pytest.fixture(scope="session")
 def event_loop_policy():
     return asyncio.DefaultEventLoopPolicy()

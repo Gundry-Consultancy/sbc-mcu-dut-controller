@@ -1692,8 +1692,12 @@ Status key: **[done]** shipped, **[partial]** partially implemented, **[open]** 
        in `/opt/hil/` (see §13 deployment).
      - Public surface mirrors the existing protocol expected by
        `UsbFingerprintAdapter` (see `docs/AGENT_HANDOFF.md` USB-identity
-       wiring): `async def all_off()`, `async def port_on(channel)`,
-       `async def port_off(channel, *, hold_s=0.5)`. Plus the timing
+       wiring): `async def port_on(channel)`,
+       `async def port_off(channel, *, hold_s=None)` (learn-usb switches
+       only the device's own channel). `all_off()` exists but is the
+       manual web "All OFF" button only: one long OFF press per bank-A
+       channel, hub feeds and protected devices skipped, verified per
+       channel (see `docs/device-availability.md`). Plus the timing
        profile selector: `async def samd51_uf2(channel)` performs the
        short/long pulse sequence that drops a SAMD51 into UF2
        bootloader. Profile chosen by `device.solenoid.profile` (default

@@ -81,7 +81,12 @@ CREATE TABLE IF NOT EXISTS hosts (
     -- JSON list of USB busids (e.g. ["1-1.1.1.1"], a smart hub's own
     -- controller) that no stage, route or recovery step may reset, flash, open
     -- or power-switch (see usb_protection.py).
-    protected_usb_paths_json TEXT NOT NULL DEFAULT '[]'
+    protected_usb_paths_json TEXT NOT NULL DEFAULT '[]',
+    -- JSON object: solenoid press timings for this host's hub buttons
+    -- ({"off_hold_s": 3.0, "normalise_presses": 2, "normalise_gap_s": 3.0,
+    --   "pre_off_wait_s": 3.0, "on_press_s": 0.2}, any subset); NULL = defaults.
+    -- See adapters/solenoid_hub.py SolenoidTiming.
+    solenoid_timing_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -126,7 +131,11 @@ CREATE TABLE IF NOT EXISTS devices (
     -- esptool --chip family ("esp32s3"). NULL = not recorded (identity check
     -- off by default); a mismatch aborts the job before writing.
     mac                 TEXT,
-    chip                TEXT
+    chip                TEXT,
+    -- 0 = a power-OFF that leaves this device enumerated is only logged (a board
+    -- powered from elsewhere); NULL/1 = it fails as power_control_ineffective.
+    -- A stage's require_power_drop overrides it. See adapters/power_verify.py.
+    require_power_drop  INTEGER
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).

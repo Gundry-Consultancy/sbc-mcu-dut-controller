@@ -351,7 +351,7 @@ class RealHostRegistry(HostRegistry):
                 "SELECT status, unavailable_reason, serial_port, hub_host_id, "
                 "hub_port_path, solenoid_channel, bootsel_channel, bootsel_inverted, "
                 "flasher, usb_serial, build_target, "
-                "power_control, power_hub_json FROM devices WHERE id=?",
+                "power_control, power_hub_json, require_power_drop FROM devices WHERE id=?",
                 (device["id"],),
             )
             drow = await cur.fetchone()
@@ -371,6 +371,9 @@ class RealHostRegistry(HostRegistry):
                     )
                     return _UnmatchedAdapter(f"device {device['id']} unavailable: {reason}")
                 device = {**device, **{k: v for k, v in d.items() if v is not None}}
+                # NULL = the default (true): a PATCH that clears it must win
+                # over a stale topology value.
+                device["require_power_drop"] = d.get("require_power_drop")
             # Gate: never start a job on a device that addresses one of its
             # host's protected_usb_paths (e.g. a smart hub's own controller):
             # flashing, opening or resetting it takes the whole hub down.

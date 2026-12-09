@@ -61,6 +61,41 @@ def hub_feed_channels(host: dict[str, Any]) -> list[int]:
     return sorted({int(str(ch).strip(), 0) for ch in raw})
 
 
+def solenoid_timing_json(host: dict[str, Any]) -> str | None:
+    """The host's ``solenoid_timing`` as JSON (None when unset or invalid).
+
+    Only the keys given are stored (the rest keep their defaults), so the
+    topology export round-trips. An invalid mapping is logged as a warning and
+    ignored: the host then uses the default timings rather than failing start-up.
+    """
+    raw = host.get("solenoid_timing")
+    if not raw:
+        return None
+    from hil_controller.adapters.solenoid_hub import SolenoidTiming
+
+    try:
+        if not isinstance(raw, dict):
+            raise ValueError(f"expected a mapping, got {type(raw).__name__}")
+        SolenoidTiming.from_mapping(raw)
+    except (ValueError, TypeError) as exc:
+        log.warning(
+            "host %s: invalid solenoid_timing ignored, the host runs on the default "
+            "solenoid timings (2 ON presses 3 s apart, 3 s wait, one 3.0 s OFF press): %s",
+            host.get("id"),
+            exc,
+        )
+        return None
+    return json.dumps(raw, sort_keys=True)
+
+
+def require_power_drop_value(device: dict[str, Any]) -> int | None:
+    """Topology ``require_power_drop`` as the DB column: NULL (unset = true), 1 or 0."""
+    raw = device.get("require_power_drop")
+    if raw is None:
+        return None
+    return 1 if raw else 0
+
+
 async def seed_topology(db_path: str, topology_file: str) -> None:
     if not topology_file:
         return
@@ -89,8 +124,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                 INSERT INTO hosts
                     (id, role, addr, transport, ssh_user, ssh_key_path,
                      max_concurrent_jobs, capabilities_json, status, api_url, token_env,
-                     hub_feed_channels_json, power_up_json, protected_usb_paths_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     hub_feed_channels_json, power_up_json, protected_usb_paths_json,
+                     solenoid_timing_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     role=excluded.role, addr=excluded.addr,
                     transport=excluded.transport, ssh_user=excluded.ssh_user,
@@ -100,7 +136,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     api_url=excluded.api_url, token_env=excluded.token_env,
                     hub_feed_channels_json=excluded.hub_feed_channels_json,
                     power_up_json=excluded.power_up_json,
-                    protected_usb_paths_json=excluded.protected_usb_paths_json
+                    protected_usb_paths_json=excluded.protected_usb_paths_json,
+                    solenoid_timing_json=excluded.solenoid_timing_json
                 """,
                 (
                     h["id"],
@@ -118,6 +155,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     json.dumps(hub_feed_channels(h)),
                     json.dumps(h["power_up"]) if h.get("power_up") else None,
                     json.dumps(normalise_protected(h.get("protected_usb_paths"))),
+                    solenoid_timing_json(h),
                 ),
             )
 
@@ -179,8 +217,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
-                     force_power_probe, power_hub_json, mac, chip)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     force_power_probe, power_hub_json, mac, chip, require_power_drop)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -202,7 +240,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     force_power_probe=excluded.force_power_probe,
                     power_hub_json=excluded.power_hub_json,
                     mac=excluded.mac,
-                    chip=excluded.chip
+                    chip=excluded.chip,
+                    require_power_drop=excluded.require_power_drop
                 """,
                 (
                     d["id"],
@@ -229,6 +268,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     await hub_ctx.seed(d, runtime_values, existing),
                     runtime_values["mac"],
                     runtime_values["chip"],
+                    require_power_drop_value(d),
                 ),
             )
             if existing:

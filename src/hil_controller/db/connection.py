@@ -313,6 +313,8 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         ("power_up_json", "TEXT"),
         # USB busids the controller never touches (usb_protection.py).
         ("protected_usb_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+        # Solenoid press timings (adapters/solenoid_hub.py SolenoidTiming).
+        ("solenoid_timing_json", "TEXT"),
     ]:
         try:
             await db.execute(f"ALTER TABLE hosts ADD COLUMN {col} {defn}")
@@ -342,6 +344,13 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     # (adapters/um_smart_hub.py). Additive; no-op when present.
     try:
         await db.execute("ALTER TABLE devices ADD COLUMN power_hub_json TEXT")
+        await db.commit()
+    except Exception:
+        pass  # column already exists
+
+    # Per-device require_power_drop (adapters/power_verify.py): NULL = true.
+    try:
+        await db.execute("ALTER TABLE devices ADD COLUMN require_power_drop INTEGER")
         await db.commit()
     except Exception:
         pass  # column already exists

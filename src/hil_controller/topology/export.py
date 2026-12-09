@@ -48,6 +48,8 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                     h["power_up"] = json.loads(r["power_up_json"])
                 if _jlist(r.get("protected_usb_paths_json")):
                     h["protected_usb_paths"] = _jlist(r["protected_usb_paths_json"])
+                if r.get("solenoid_timing_json"):
+                    h["solenoid_timing"] = json.loads(r["solenoid_timing_json"])
                 hosts.append(h)
 
         dp: dict[str, list[str]] = {}
@@ -73,6 +75,8 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                     d["bootsel_inverted"] = True
                 if r.get("force_power_probe"):
                     d["force_power_probe"] = True
+                if r.get("require_power_drop") is not None and not r["require_power_drop"]:
+                    d["require_power_drop"] = False  # default true: only false is written
                 if r.get("usb_json"):
                     d["usb"] = json.loads(r["usb_json"])
                 if r.get("power_hub_json"):

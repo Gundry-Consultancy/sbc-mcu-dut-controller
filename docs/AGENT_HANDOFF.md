@@ -264,7 +264,8 @@ These travel with M4 but are independent:
 
 - **OQ4 recover endpoint** — `POST /v1/devices/{id}/recover`
   + `POST /v1/hosts/{id}/recover`. Admin-gated. Cancels in-flight
-  job, force-releases leases, drives `SolenoidHubAdapter.all_off`,
+  job, force-releases leases, power-cycles the device's own channel
+  (never a bulk `all_off`: that is the manual web All OFF button only),
   re-attaches usbip, re-probes. UI button.
 - **OQ8 hardcoded-password cleanup** — see `vendor/README.md`
   hil-detection row. Two-PR plan:
@@ -548,7 +549,7 @@ from hil_controller.adapters.usb_scan import make_ssh_scan_fn
 def usb_fingerprint_provider(*, db_path: str) -> UsbFingerprintAdapter:
     # 1. Build a transport for the hub host (your SSHTransport / similar).
     # 2. Wrap vendor/hil-detection/usb_hub.py's SolenoidHubController in an
-    #    async facade (all_off / port_on / port_off).
+    #    async facade (port_on / port_off; learn-usb never uses all_off).
     hub = AsyncSolenoidHub(transport=hub_transport)
     return UsbFingerprintAdapter(
         db_path=db_path,

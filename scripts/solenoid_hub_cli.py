@@ -14,6 +14,15 @@ Usage::
 
 Channel range: 0..7 (MCP23017 port A pins A0..A7).
 
+Button model: each solenoid presses a hub port's soft power button. A short
+press turns the port ON; a long press turns it OFF. ``port_on <ch>
+--on-duration <s>`` is ONE plain press of any length, so it also serves as the
+long (OFF) press. ``port_off`` always sends a short press 0.5 s before the hold
+(``on_first`` is hard-wired in usb_hub.py), so the controller no longer uses it
+for the power latches. The controller and turn_off.sh send OFF as separate
+``port_on`` presses instead: 2 short ONs ~3 s apart, a >= 3 s wait, then one
+long press. Every deployed copy of this CLI supports that.
+
 Deploy:
     sudo install -m 755 solenoid_hub_cli.py /opt/hil/solenoid_hub_cli.py
     # Then ensure the imported usb_hub module is on PYTHONPATH, e.g.:

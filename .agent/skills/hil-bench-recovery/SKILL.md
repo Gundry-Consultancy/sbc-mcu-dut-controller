@@ -120,6 +120,94 @@ boards holding a latched I2C mux need `power_cycle` with
 `reset_via: "esptool"` — a soft reset that keeps the solenoid mapped (see
 hil-i2c-strands).
 
+### Solenoid button model: short = ON, long = OFF
+
+A bank-A solenoid presses a hub port's soft power button. A **short** press
+turns the port ON, and pressing it when the port is already on changes
+nothing. A **long** press turns it OFF. So:
+
+- **ON** = one short press (0.2 s).
+- **OFF** = first make the state known, then press once, long:
+  1. 2 short ON presses, ~3 s apart.
+  2. Wait 3 s or more.
+  3. ONE isolated long press, held 3.0 s by default.
+
+  `turn_off.sh` and the controller (`SolenoidHubAdapter.port_off`, and so
+  every job, probe, web button and learn-usb) do exactly this. Every press is
+  a CLI `port_on <ch> --on-duration <s>`. The CLI's own `port_off` always sends
+  a short press 0.5 s before the hold, so it is no longer used for bank A.
+  Bank B (BOOTSEL) keeps its old `port_off` release.
+- **Per-host timings.** Set them in the topology host entry:
+  `solenoid_timing: {off_hold_s: 3.0, normalise_presses: 2, normalise_gap_s:
+  3.0, pre_off_wait_s: 3.0, on_press_s: 0.2}`. Any subset works; the rest keep
+  the defaults. `GET /v1/hosts/{id}` shows them. The controller passes them to
+  `turn_off.sh` as `HIL_SOLENOID_*` env vars plus the hold as `$2`. The
+  host's `off_hold_s` is a **floor**: a stage's `off_s` / `recover_off_s` may
+  lengthen the hold for one job but a shorter value is raised to the host's
+  (logged); unset, every path (recovery cycles included) uses the host's
+  value. A 3.0 s hold is unmeasured on rpi-hil003, so keep it until a press is
+  seen to drop a port. Bank-B (BOOTSEL) presses keep the CLI default pulse
+  whatever `on_press_s` says.
+- **All OFF (web button) is the only bulk OFF**, and manual: it sends ONE long
+  press per bank-A channel, no normalising ON (that would power every idle-off
+  port up at once), skips hub feeds and channels whose device is on a protected
+  USB path, and reports each channel verified / not verified / no device.
+  Nothing automatic calls it (learn-usb switches only its own channel). There
+  is no `~/all_off.sh` any more: it could not see the hub feeds, and
+  `setup-hil-host.sh` removes an old copy.
+- By hand: `~/turn_off.sh <ch> [hold] [post_off_wait]`. On a deployed
+  `turn_off.sh` older than this sequence, the second argument is still the
+  hold, but the script sends short-then-long.
+
+### Power-off must drop the DUT (`power_control_ineffective`)
+
+An OFF only counts if the device leaves the bus **and stays gone**: absent on
+consecutive polls spanning `absent_confirm_s` (4 s), starting within
+`disappear_timeout_s` (10 s), and still absent right before the ON. One
+absent poll is not enough: a native-USB board drops off for 1-3 s on every
+watchdog reset, and a boot-looping one every few seconds; either would turn a
+dead switch into a "verified" OFF. Presence is sampled after the normalising
+ON presses (so a port that was off is verified too, and a board mid-reset is
+still seen). Limitation: a board whose own reset keeps it off the bus longer
+than `absent_confirm_s` looks like a working OFF; raise `absent_confirm_s` for
+it. Every power-off-then-on path checks the DUT's node (bridge: busid):
+
+- `power_cycle`, recovery inside `enter_bootloader` and `flash`, SAM tier-2,
+  `enter_bootsel` and the native-USB BOOT strap (BOOTSEL is still released),
+  and the bridge and `um-hub` paths. A Smart USB Hub's read-back proves VBUS
+  switched off, but a board powered from elsewhere still stays up.
+- The teardown OFF and learn-usb.
+- The reconciler probe and the post-reboot sequential bring-up.
+- The web Off and Cycle buttons, and `POST /v1/devices/{id}/power` (MCP
+  `device_power`).
+
+If the device was enumerated before the OFF and did not stay gone:
+
+- The port is pressed back to ON, the known state (two short presses). If
+  that restore fails too, the error says so (`power restore to ON FAILED`)
+  and still names the ineffective OFF.
+- Stages fail with `power-off had no effect on <device> (<backend>
+  <channel/port>): device still enumerated ...`
+  (`PowerControlIneffectiveError`). That is an **infra error**: never a
+  verdict, never a host wedge, never a reboot.
+- A Smart USB Hub port whose read-back proved VBUS off reports
+  `um-hub port reported off but <device> still enumerated: back-powered or
+  wrong port mapping` (`power_backfeed_suspected`, also infra).
+- Job teardown emits a `power_control_ineffective` job event and flags the
+  device `temporary` unavailable (reason `power_control_ineffective: ...`,
+  rechecked by the reconciler after 15 min). A presence check that fails
+  before the OFF only means "not verified": no warning, no re-power.
+- The probe and bring-up log the same message and report it; a probe still
+  answers "present".
+- learn-usb fails. The web buttons show "OFF had no effect".
+
+A device with `require_power_drop: false` (topology / `PATCH
+/v1/devices/{id}`) only gets the miss logged, on every path (manual, API, MCP,
+stages, teardown, probe, bring-up); a stage's `require_power_drop` overrides
+the device. Use it for a board known to keep power from somewhere else (a
+barrel jack, VIN, a back-powering shield, a separate always-on log UART). If every channel on a host shows this, suspect the solenoid driver
+itself: its supply, its wiring, or plunger alignment (rpi-hil003, 2026-12).
+
 ### Smart USB Hub ports (`power_control: um-hub`)
 
 rpi-hil003's DUTs at `1-1.1.1.2`..`.7` sit behind an Unexpected Maker Smart
@@ -316,7 +404,10 @@ The one discipline that keeps bisects and CI gates honest: a failure caused by
 the bench is a **retry**, never a pass/fail data point.
 
 - Infra: can't flash, host unreachable mid-job, USB never re-enumerated,
-  broker didn't start. → recover (above), re-run the same ref/build.
+  broker didn't start, a power-off had no effect
+  (`power_control_ineffective`). → recover (above), re-run the same ref/build.
+  A power-cycle that never dropped the DUT proves nothing, so a run that
+  carried on past one could not be trusted. The stage now fails instead.
 - Verdict: flashed fine but the app misbehaves (no check-in, crash, wrong
   output). A build that flashes but never connects IS a valid "broken".
 - `examples/wippersnapper-arduino/hil-lib.sh` implements the CI side:

@@ -36,9 +36,10 @@ over Tailscale against the **rpi-displays** DUT host (a QT Py ESP32-S3,
   job's solenoid channel is energised (at flash start, off at teardown). Idle DUTs —
   incl. a **bad/flaky board** — stay off the bus so one can't storm dwc_otg and wedge
   the hub. Steady state = all channels off; a job powers its own.
-- **Gentle sequential recovery** (`reboot_host` with `channel_nodes`): all_off →
-  reboot → bring up each channel **one at a time** (settle + presence + dmesg check)
-  → off. Replaces the `all_on` storm that left the QT Py un-enumerated (validated by
+- **Gentle sequential recovery** (`reboot_host` with `channel_nodes`): reboot (no
+  bulk OFF; `power_up: {pre_off: true}` opts in to a per-device-channel OFF first)
+  → bring up each channel **one at a time** (settle + presence + dmesg check)
+  → off (verified). Replaces the `all_on` storm that left the QT Py un-enumerated (validated by
   hand: one-at-a-time recovered it; the `-32` descriptor-read clears on a retry).
 - **dmesg-aware presence probe** (`host_recovery.dmesg_usb_error_count` +
   `_node_present`, wired in `main.py`): healthy = by-path node present AND no real
@@ -52,8 +53,9 @@ over Tailscale against the **rpi-displays** DUT host (a QT Py ESP32-S3,
 Deploy = push controller `main` → on tachyon `git fetch && git merge --ff-only
 origin/main && sudo systemctl restart hil-controller`. Bench access: SSH
 `particle@192.168.1.169`, nested `ssh -i /etc/hil/keys/rpi-displays
-pi@192.168.1.234`. Power scripts on the DUT host: `~/all_off.sh`, `~/all_on.sh`,
-`~/turn_on.sh <ch>`, `~/turn_off.sh <ch>`.
+pi@192.168.1.234`. Power scripts on the DUT host: `~/all_on.sh`,
+`~/turn_on.sh <ch>`, `~/turn_off.sh <ch>`. No `~/all_off.sh` (2026-12: it could
+not see hub-feed channels); bulk OFF is the controller's All OFF button.
 
 ## ⚠️ State at handoff
 
@@ -168,9 +170,10 @@ usable again.
   `exclusive_device` lease is still active (window_minutes overlap) — seen as a
   "blocked by lease" warning; harmless but worth tightening (release lease at
   pipeline end, or have the next job wait on the lease).
-- **`all_off` scoping**: `reboot_host` does `all_off` before the reboot (correct,
-  after drain). Optional: an at-flag `all_off` scoped to *just* the wedged
-  channel (don't yank other draining DUTs).
+- **`all_off` scoping**: done. `reboot_host` no longer does a bulk OFF (only the
+  opt-in per-device-channel `pre_off`); the only bulk OFF is the manual web All
+  OFF button (long press only, hub feeds + protected devices skipped, verified
+  per channel).
 - **Re-enable nothing**: pixelWrite A/B is already enabled (not parked) — both
   tests run every PR.
 

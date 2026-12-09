@@ -413,7 +413,9 @@ are the worked examples.
 - A generous *job* deadline (≈30 min) is deliberate so a slow reboot/checkin
   isn't missed; tighten to ≈5 min for smoke tests that don't build firmware.
 - Per-stage: `checkin_timeout_s` (120), `observe_s` (30, reboot watch),
-  `disappear_timeout_s`/`reappear_timeout_s` (10/30, power_cycle),
+  `disappear_timeout_s`/`reappear_timeout_s` (10/30, power_cycle; a DUT
+  that does not stay gone `absent_confirm_s` (4) after the OFF fails the
+  stage as infra unless `require_power_drop: false` on the stage or device),
   `observe_s` (12) per `inject_i2c_settings` test.
 
 ## Rules

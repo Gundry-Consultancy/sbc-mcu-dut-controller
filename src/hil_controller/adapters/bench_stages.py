@@ -30,7 +30,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timezone
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import httpx
 
@@ -90,8 +90,22 @@ from hil_controller.adapters.msc_secrets import (
     resolve_msc_device,
     write_secrets_to_msc,
 )
+from hil_controller.adapters.power_verify import (
+    ABSENT_CONFIRM_S,
+    PowerBackfeedSuspectedError,
+    PowerOffIneffectiveError,
+    await_absent,
+    probe_presence,
+    resolve_require_power_drop,
+    restore_after_ineffective,
+    still_absent,
+)
 from hil_controller.adapters.serial_capture import SerialWriteError, write_serial_bytes
-from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter, SolenoidHubError
+from hil_controller.adapters.solenoid_hub import (
+    SolenoidHubAdapter,
+    SolenoidHubError,
+    SolenoidTiming,
+)
 from hil_controller.adapters.um_smart_hub import (
     UmHubError,
     UmHubPortPower,
@@ -181,6 +195,22 @@ class HostUsbWedgedError(StageError):
     :class:`~hil_controller.host_recovery.WedgeEvidence`): host-controller errors
     in dmesg, the DUT's parent hub gone, or an always-on peer device missing too.
     A single DUT that vanishes on its own raises :class:`DutLostError` instead."""
+
+
+class PowerControlIneffectiveError(StageError):
+    """A power-OFF left the DUT enumerated (``power_control_ineffective``).
+
+    The power switch did nothing: a solenoid that no longer actuates, a port
+    that ignores the request, a board powered from elsewhere. Power has been
+    turned back ON (the known state). An **infra error**, never a test verdict,
+    and never a host wedge: the host is fine, so it is never flagged for a
+    reboot. ``require_power_drop: false`` (device field, or the stage key,
+    which wins) tolerates it (logged) for a board known to keep power from
+    another source. ``code`` is ``power_control_ineffective`` or, for a Smart
+    USB Hub port whose read-back proved VBUS off, ``power_backfeed_suspected``.
+    """
+
+    code = "power_control_ineffective"
 
 
 class DutLostError(StageError):
@@ -372,6 +402,9 @@ class BenchContext:
     #: ``hub_feed_channels``). Stages never switch them, even when the device
     #: record names one as its ``solenoid_channel``.
     hub_feed_channels: frozenset[int] = frozenset()
+    #: The DUT host's solenoid press timings (host ``solenoid_timing``); None =
+    #: the defaults (2 ON presses 3 s apart, 3 s wait, one 3.0 s OFF press).
+    solenoid_timing: SolenoidTiming | None = None
     #: OTHER devices on the DUT's host that should be enumerated right now (no
     #: on-demand channel of their own), as ``(serial_node, parent_hub_busid)``
     #: (a bare node string = parent unknown). Wedge evidence: a peer gone
@@ -719,9 +752,12 @@ def _boot_strap(stage: dict[str, Any], ctx: BenchContext) -> Callable[[], Awaita
                 power_channel=int(power_ch),
                 bootsel_channel=int(boot_ch),
                 inverted=inverted,
-                off_s=float(stage.get("off_s", 1.0)),
+                off_s=_opt_float(stage, "off_s"),
                 settle_s=float(stage.get("strap_settle_s", 1.5)),
+                **_power_drop_kwargs(stage, ctx),
             )
+        except PowerOffIneffectiveError as exc:
+            raise _ineffective(ctx, exc) from exc
         except (SolenoidHubError, ValueError) as exc:
             raise StageError(f"BOOT-strap cold boot failed: {exc}") from exc
 
@@ -840,8 +876,100 @@ def _solenoid(ctx: BenchContext) -> SolenoidHubAdapter:
     """The DUT host's solenoid hub, carrying its hub feeds: the adapter itself
     refuses to cut a hub-feed channel, whatever the stage asked for."""
     return SolenoidHubAdapter(
-        transport=ctx.hub_transport, sudo=ctx.sudo, hub_feed_channels=ctx.hub_feed_channels
+        transport=ctx.hub_transport,
+        sudo=ctx.sudo,
+        hub_feed_channels=ctx.hub_feed_channels,
+        timing=ctx.solenoid_timing,
     )
+
+
+def _opt_float(stage: dict[str, Any], key: str) -> float | None:
+    """``stage[key]`` as a float, or None when unset (use the host default)."""
+    value = stage.get(key)
+    return None if value is None else float(value)
+
+
+def _require_power_drop(stage: dict[str, Any] | None, ctx: BenchContext) -> bool:
+    """``require_power_drop`` (default **true**): an OFF that leaves the DUT
+    enumerated fails the stage as ``power_control_ineffective``. The stage key
+    wins, then the device's own field (topology ``require_power_drop: false``
+    for a board known to keep power from elsewhere: the miss is only logged)."""
+    return resolve_require_power_drop(stage, ctx.device)
+
+
+def _absent_confirm_s(stage: dict[str, Any] | None) -> float:
+    """Stage ``absent_confirm_s``: how long the DUT must stay gone after an OFF."""
+    return float((stage or {}).get("absent_confirm_s", ABSENT_CONFIRM_S))
+
+
+def _dut_label(ctx: BenchContext) -> str:
+    return str(ctx.device.get("id") or "the DUT")
+
+
+def _serial_node_probe(ctx: BenchContext, path: str) -> Callable[[], Awaitable[bool]]:
+    """Presence probe for OFF verification: ``test -e`` on the DUT host.
+
+    Unlike :func:`_serial_node_present`, a transport error raises, which
+    :func:`await_absent` counts as "still present": a check that could not run
+    is never proof that the power dropped.
+    """
+
+    async def present() -> bool:
+        res = await ctx.dut_transport.exec(["test", "-e", path])
+        status = getattr(res, "exit_status", None)
+        if status not in (0, 1):
+            raise RuntimeError(f"test -e {path} exited {status}")
+        return bool(status == 0)
+
+    return present
+
+
+def _power_drop_kwargs(stage: dict[str, Any], ctx: BenchContext) -> dict[str, Any]:
+    """OFF-verification kwargs for :meth:`SolenoidHubAdapter.power_cycle` (and
+    ``bootsel_entry``): the DUT's serial node, the stage's
+    ``require_power_drop`` / ``disappear_timeout_s``. Empty when no node is known."""
+    port = ctx.log_serial_port or ctx.flash_serial_port
+    if not port:
+        ctx.log_line("no serial node known for the DUT: the power-off is not verified")
+        return {}
+    return {
+        "present": _serial_node_probe(ctx, port),
+        "require_power_drop": _require_power_drop(stage, ctx),
+        "disappear_timeout_s": float(stage.get("disappear_timeout_s", 10.0)),
+        "absent_confirm_s": _absent_confirm_s(stage),
+        "device": _dut_label(ctx),
+        "on_line": ctx.log_line,
+    }
+
+
+def _ineffective(ctx: BenchContext, exc: PowerOffIneffectiveError) -> PowerControlIneffectiveError:
+    ctx.log_line(f"ERROR: {exc}")
+    err = PowerControlIneffectiveError(str(exc))
+    err.code = exc.code
+    return err
+
+
+async def _fail_ineffective(
+    ctx: BenchContext, err: PowerOffIneffectiveError, restore: Callable[[], Awaitable[Any]]
+) -> NoReturn:
+    """Switch back ON (keeping the error if that fails too), then fail the stage."""
+    try:
+        await restore_after_ineffective(restore, err)
+    except PowerOffIneffectiveError as exc:
+        raise _ineffective(ctx, exc) from exc
+    raise _ineffective(ctx, err) from err
+
+
+def _note_hold(ctx: BenchContext, hub: SolenoidHubAdapter, off_s: float | None) -> float:
+    """The OFF hold that will be used; logs when a stage ``off_s`` is raised to
+    the host's minimum ``off_hold_s``."""
+    hold = hub.off_hold(off_s)
+    if off_s is not None and hold > float(off_s):
+        ctx.log_line(
+            f"off_s {off_s}s is below this host's OFF hold {hold}s; using {hold}s "
+            "(a stage may lengthen the hold, never shorten it)"
+        )
+    return hold
 
 
 def _feed_note(ctx: BenchContext) -> str:
@@ -901,15 +1029,33 @@ async def _hub_power_cycle(
     ctx: BenchContext,
     bridge: PortPower | None,
     *,
-    off_s: float,
+    off_s: float | None,
     settle_s: float,
     post_off_s: float = 0.0,
+    stage: dict[str, Any] | None = None,
+    verify: bool = True,
+    bridge_off_s: float | None = None,
 ) -> None:
-    """Timed power-cycle through the solenoid hub or the bridge hub port.
+    """Power-cycle through the solenoid hub or the bridge hub port, OFF verified.
+
+    ``off_s`` is the solenoid's long-press hold (None = the host's
+    ``off_hold_s``, which is also the minimum) and, for a bridge port, the time
+    spent off unless ``bridge_off_s`` gives that separately.
+
+    When the DUT's serial node (bridge: its busid) is present before the OFF,
+    it must leave the bus within the stage's ``disappear_timeout_s`` (default
+    10 s) and stay gone for ``absent_confirm_s`` (default 4 s), and still be
+    gone right before the ON. Otherwise the OFF had no effect: power goes back
+    ON and :class:`PowerControlIneffectiveError` is raised (infra; never a host
+    wedge), or only logged with ``require_power_drop: false``.
 
     Bridge calls are HTTP (not ``exec``), so they are logged explicitly to keep
     the job log as complete as the solenoid CLI transcript.
     """
+    gone_timeout = float((stage or {}).get("disappear_timeout_s", 10.0))
+    confirm_s = _absent_confirm_s(stage)
+    required = _require_power_drop(stage, ctx)
+    port = (ctx.log_serial_port or ctx.flash_serial_port) if verify else ""
     if bridge is None:
         channel = _switchable_channel(ctx)
         if channel is None:
@@ -917,14 +1063,66 @@ async def _hub_power_cycle(
                 "no solenoid channel or bridge hub port to power-cycle" + _feed_note(ctx)
             )
         hub = _solenoid(ctx)
+        _note_hold(ctx, hub, off_s)
+        if verify and not port:
+            ctx.log_line(
+                f"no serial node known for the DUT: the OFF on solenoid ch {channel} "
+                "is not verified"
+            )
         try:
             await hub.power_cycle(
-                int(channel), off_s=off_s, settle_s=settle_s, post_off_s=post_off_s
+                int(channel),
+                off_s=off_s,
+                settle_s=settle_s,
+                post_off_s=post_off_s,
+                present=_serial_node_probe(ctx, port) if port else None,
+                disappear_timeout_s=gone_timeout,
+                absent_confirm_s=confirm_s,
+                require_power_drop=required,
+                device=_dut_label(ctx),
+                on_line=ctx.log_line,
             )
+        except PowerOffIneffectiveError as exc:
+            raise _ineffective(ctx, exc) from exc
         except SolenoidHubError as exc:
             raise StageError(f"hub power-cycle failed on channel {channel}: {exc}") from exc
         return
+    if bridge_off_s is not None:
+        hold = bridge_off_s
+    else:
+        hold = 1.0 if off_s is None else off_s
+    # Presence: the bridge's busid for a bridge port, the serial node for a
+    # Smart USB Hub port (its read-back proves VBUS switched, not that the DUT
+    # lost power: a back-powered board stays enumerated).
+    present_fn: Callable[[], Awaitable[bool]] | None = None
+    if verify:
+        if isinstance(bridge, BridgePortPower):
+            present_fn = bridge.present_checked  # a bridge error is not "gone"
+        elif port:
+            present_fn = _serial_node_probe(ctx, port)
+        else:
+            ctx.log_line(
+                f"no serial node known for the DUT: the OFF on {bridge.label} is not verified"
+            )
+    err_cls = (
+        PowerBackfeedSuspectedError
+        if isinstance(bridge, UmHubPortPower)
+        else PowerOffIneffectiveError
+    )
     try:
+        was_present: bool | None = False
+        if present_fn is not None:
+            was_present = await probe_presence(present_fn)
+            if was_present is None:
+                ctx.log_line(
+                    f"{bridge.label}: presence check failed before the OFF; "
+                    "the OFF cannot be verified"
+                )
+            elif not was_present:
+                ctx.log_line(
+                    f"{bridge.label}: {_dut_label(ctx)} absent before the OFF; "
+                    "the OFF cannot be verified"
+                )
         ctx.log_line(f"{bridge.label}: power off")
         try:
             await bridge.off()
@@ -932,7 +1130,32 @@ async def _hub_power_cycle(
             if isinstance(bridge, UmHubPortPower):
                 await bridge.restore_on_after_failed_off()
             raise
-        await asyncio.sleep(off_s + post_off_s)
+        check = bool(was_present) and present_fn is not None
+        if (
+            check
+            and present_fn is not None
+            and not await await_absent(
+                present_fn, timeout_s=gone_timeout, poll_s=0.5, confirm_s=confirm_s
+            )
+        ):
+            err = err_cls(device=_dut_label(ctx), backend=bridge.label, timeout_s=gone_timeout)
+            if required:
+                ctx.log_line(f"{bridge.label}: power on (the OFF had no effect)")
+                await _fail_ineffective(ctx, err, bridge.on)
+            ctx.log_line(f"WARNING: {err} (require_power_drop=false: continuing)")
+            check = False
+        await asyncio.sleep(hold + post_off_s)
+        if check and present_fn is not None and not await still_absent(present_fn):
+            err = err_cls(
+                device=_dut_label(ctx),
+                backend=bridge.label,
+                timeout_s=gone_timeout,
+                detail="device back on the bus before the ON, with its port still off",
+            )
+            if required:
+                ctx.log_line(f"{bridge.label}: power on (the OFF did not hold)")
+                await _fail_ineffective(ctx, err, bridge.on)
+            ctx.log_line(f"WARNING: {err} (require_power_drop=false: continuing)")
         ctx.log_line(f"{bridge.label}: power on")
         await bridge.on()
     except (EspBridgeError, UmHubError) as exc:
@@ -962,7 +1185,12 @@ async def _recover_download_via_hub(
     # Recovery means clearing a wedge, so depower generously (long OFF hold +
     # depower settle) rather than a quick latch toggle — a brief off often won't
     # drop a wedged native-USB board's power. Tunable via the stage.
-    off_s = float(stage.get("recover_off_s", stage.get("off_s", 3.0)))
+    # Solenoid: the host's off_hold_s unless the stage asks for longer (it can
+    # never shorten it). A bridge port stays off 3 s by default.
+    off_s = _opt_float(stage, "recover_off_s")
+    if off_s is None:
+        off_s = _opt_float(stage, "off_s")
+    bridge_off = 3.0 if off_s is None else off_s
     post_off = float(stage.get("recover_post_off_s", 3.0))
     # Default ~0 (was a legacy 5.0 that defeated the tight-loop ROM-window catch
     # below): only the app-mode 1200-touch fallback uses this. Raise it only for a
@@ -972,7 +1200,8 @@ async def _recover_download_via_hub(
     settle_s = float(stage.get("settle_s", 3.0))
     ctx.log_line(
         f"recovery ({reason}): generous power-cycle {_power_label(ctx, bridge)} "
-        f"(off {off_s}s + depower {post_off}s, boot settle {boot_settle}s)"
+        f"(off {'host OFF hold' if off_s is None else f'{off_s}s'} + depower {post_off}s, "
+        f"boot settle {boot_settle}s)"
     )
     # NO post-on settle here: the USB-Serial/JTAG reset below must catch the
     # ~1-2s ROM up-window that opens immediately after power-on, BEFORE any app
@@ -980,7 +1209,18 @@ async def _recover_download_via_hub(
     # is itself a tight retry loop that does the timing; sleeping boot_settle
     # first would miss the window on a native-USB board that boots an app in
     # ~1.6s. boot_settle is reserved for the app-mode 1200-touch fallback.
-    await _hub_power_cycle(ctx, bridge, off_s=off_s, settle_s=0.0, post_off_s=post_off)
+    # The recovery OFF is verified like any other: a DUT that stays enumerated
+    # means the switch did nothing (PowerControlIneffectiveError, raised here,
+    # before any host-wedge classification below).
+    await _hub_power_cycle(
+        ctx,
+        bridge,
+        off_s=off_s,
+        settle_s=0.0,
+        post_off_s=post_off,
+        stage=stage,
+        bridge_off_s=bridge_off,
+    )
     flasher = ctx.make_flasher("esptool")
     if ctx.native_usb_family == "esp32s2":
         # No default_reset on a USB-OTG ROM: a blank S2 drops off USB on it. Use
@@ -1061,7 +1301,9 @@ async def _enter_bootloader_sam(stage: dict[str, Any], ctx: BenchContext) -> Non
             f"could not enter {which} bootloader via 1200-touch hammer "
             "(recovery disabled or no solenoid channel to power-cycle)"
         )
-    off_s = float(stage.get("recover_off_s", 3.0))
+    # Solenoid: the host's off_hold_s unless the stage asks for longer.
+    off_s = _opt_float(stage, "recover_off_s")
+    bridge_off = 3.0 if off_s is None else off_s
 
     # Tier 2: power-cycle for a fresh boot window, then hammer (the hammer starts
     # immediately so it's effectively "power on into a running touch loop"). A few
@@ -1070,7 +1312,9 @@ async def _enter_bootloader_sam(stage: dict[str, Any], ctx: BenchContext) -> Non
     # reset preserves it, and the solenoid controls power, not reset).
     for r in range(int(stage.get("power_cycle_rounds", 2))):
         ctx.log_line(f"tier2 round {r + 1}: power-cycle {_power_label(ctx, bridge)}, then hammer")
-        await _hub_power_cycle(ctx, bridge, off_s=off_s, settle_s=0.0)
+        await _hub_power_cycle(
+            ctx, bridge, off_s=off_s, settle_s=0.0, stage=stage, bridge_off_s=bridge_off
+        )
         try:
             await flasher.enter_bootloader(**_kw())
             ctx.log_line(f"device is in {which} bootloader (after power-cycle round {r + 1})")
@@ -1901,15 +2145,20 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
         return
     assert channel is not None  # the esptool branch above took the no-channel case
 
-    off_s = float(stage.get("off_s", 1.0))
+    # off_s = the solenoid's long-press hold; unset = the host's off_hold_s (3.0 s).
+    off_s = _opt_float(stage, "off_s")
     settle_s = float(stage.get("settle_s", 2.0))
     post_off_s = float(stage.get("post_off_s", 0.0))
     port = ctx.log_serial_port or ctx.flash_serial_port
     detect = bool(stage.get("await_enumeration", True)) and bool(port)
     hub = _solenoid(ctx)
+    hold = _note_hold(ctx, hub, off_s)
 
     if not detect:
-        ctx.log_line(f"power-cycle solenoid channel {channel} (off {off_s}s, settle {settle_s}s)")
+        ctx.log_line(
+            f"power-cycle solenoid channel {channel} (OFF hold {hold}s, settle {settle_s}s; "
+            "await_enumeration off: the OFF is not verified)"
+        )
         try:
             await hub.power_cycle(int(channel), off_s=off_s, settle_s=settle_s)
         except SolenoidHubError as exc:
@@ -1918,24 +2167,35 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
 
     gone_timeout = float(stage.get("disappear_timeout_s", 10.0))
     back_timeout = float(stage.get("reappear_timeout_s", 30.0))
-    was_present = await _serial_node_present(ctx, port)
+    confirm_s = _absent_confirm_s(stage)
     ctx.log_line(
-        f"power-cycle ch {channel}: device {'present' if was_present else 'absent'} "
-        f"at {port} pre-cycle"
+        f"power-cycle ch {channel}: watching {port} (OFF hold {hold}s; presence sampled "
+        f"after the normalising presses; must stay gone {confirm_s:.0f}s)"
     )
+    # The solenoid OFF must drop the DUT and keep it dropped. Otherwise the OFF
+    # had no effect: back ON, fail as infra (require_power_drop: false only logs
+    # it). Never a host wedge.
     try:
-        await hub.port_off(int(channel), hold_s=off_s, post_off_s=post_off_s)
-        if was_present:
-            if await _await_serial_node(ctx, port, present=False, timeout_s=gone_timeout):
-                ctx.log_line(f"device disappeared after power-off (within {gone_timeout:.0f}s)")
-            else:
-                ctx.log_line(
-                    f"WARNING: device still enumerated {gone_timeout:.0f}s after power-off "
-                    "— the rail may not have dropped (check off_s/post_off_s)"
-                )
-        await hub.port_on(int(channel))
+        verified = await hub.power_cycle(
+            int(channel),
+            off_s=off_s,
+            post_off_s=post_off_s,
+            present=_serial_node_probe(ctx, port),
+            disappear_timeout_s=gone_timeout,
+            absent_confirm_s=confirm_s,
+            require_power_drop=_require_power_drop(stage, ctx),
+            device=_dut_label(ctx),
+            on_line=ctx.log_line,
+        )
+    except PowerOffIneffectiveError as exc:
+        raise _ineffective(ctx, exc) from exc
     except SolenoidHubError as exc:
         raise StageError(f"power-cycle failed on channel {channel}: {exc}") from exc
+    if verified:
+        ctx.log_line(
+            f"device disappeared after power-off and stayed gone {confirm_s:.0f}s "
+            f"(within {gone_timeout:.0f}s)"
+        )
 
     if await _await_serial_node(ctx, port, present=True, timeout_s=back_timeout):
         ctx.log_line(f"device re-enumerated after power-on (within {back_timeout:.0f}s)")
@@ -1961,7 +2221,7 @@ async def _power_cycle_via_bridge(
     settle_s = float(stage.get("settle_s", 2.0))
     if not bool(stage.get("await_enumeration", True)):
         ctx.log_line(f"power-cycle {bridge.label} (off {off_s}s, settle {settle_s}s)")
-        await _hub_power_cycle(ctx, bridge, off_s=off_s, settle_s=settle_s)
+        await _hub_power_cycle(ctx, bridge, off_s=off_s, settle_s=settle_s, verify=False)
         return
     back_timeout = float(stage.get("reappear_timeout_s", 30.0))
     try:
@@ -1971,7 +2231,11 @@ async def _power_cycle_via_bridge(
             disappear_timeout_s=float(stage.get("disappear_timeout_s", 10.0)),
             reappear_timeout_s=back_timeout,
             on_line=ctx.log_line,
+            require_power_drop=_require_power_drop(stage, ctx),
+            device=_dut_label(ctx),
         )
+    except PowerOffIneffectiveError as exc:
+        raise PowerControlIneffectiveError(str(exc)) from exc  # already in the log
     except EspBridgeError as exc:
         raise StageError(f"power-cycle failed on {bridge.label}: {exc}") from exc
     if not back:
@@ -2005,18 +2269,21 @@ async def _power_cycle_via_um_hub(
     port = ctx.log_serial_port or ctx.flash_serial_port
     detect = bool(stage.get("await_enumeration", True)) and bool(port)
 
-    async def _present() -> bool:
-        return await _serial_node_present(ctx, port)
-
     ctx.log_line(f"power-cycle {hub.label} (off {off_s}s, settle {settle_s}s)")
     try:
+        # A failed check raises (never read as "gone"); um-hub retries it.
         ok = await hub.power_cycle(
             off_s=off_s,
             settle_s=settle_s,
-            present=_present if detect else None,
+            present=_serial_node_probe(ctx, port) if detect else None,
             disappear_timeout_s=float(stage.get("disappear_timeout_s", 10.0)),
             reappear_timeout_s=float(stage.get("reappear_timeout_s", 30.0)),
+            absent_confirm_s=_absent_confirm_s(stage),
+            require_power_drop=_require_power_drop(stage, ctx),
+            device=_dut_label(ctx),
         )
+    except PowerOffIneffectiveError as exc:
+        raise _ineffective(ctx, exc) from exc
     except UmHubError as exc:
         raise StageError(
             f"power-cycle failed on {hub.label}: {exc} (infra error, not a test verdict)"
@@ -2448,9 +2715,12 @@ async def _stage_enter_bootsel(stage: dict[str, Any], ctx: BenchContext) -> None
             power_channel=int(power_ch),
             bootsel_channel=int(bootsel_ch),
             inverted=inverted,
-            off_s=float(stage.get("off_s", 1.0)),
+            off_s=_opt_float(stage, "off_s"),
             settle_s=float(stage.get("settle_s", 1.5)),
+            **_power_drop_kwargs(stage, ctx),
         )
+    except PowerOffIneffectiveError as exc:
+        raise _ineffective(ctx, exc) from exc
     except (SolenoidHubError, ValueError) as exc:
         raise StageError(f"enter_bootsel failed: {exc}") from exc
     ctx.log_line(

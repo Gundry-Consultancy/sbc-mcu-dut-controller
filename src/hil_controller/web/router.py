@@ -8,6 +8,7 @@ import logging
 import shlex
 import shutil
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -1698,9 +1699,6 @@ async def ui_learn_usb(
 
 
 class _LearnNoopHub:
-    async def all_off(self) -> None:
-        pass
-
     async def port_on(self, channel: int) -> None:
         pass
 
@@ -4030,7 +4028,9 @@ def _firmware_bench_stages_from_form(form: dict) -> list[dict]:
         return parsed
 
     offset = form.get("offset") or "0x0"
-    off_s = float(form.get("power_off_s") or 1.0)
+    # Solenoid OFF hold; blank = the host's off_hold_s (default 3.0 s).
+    off_raw = str(form.get("power_off_s") or "").strip()
+    off_kw: dict[str, Any] = {"off_s": float(off_raw)} if off_raw else {}
     stages: list[dict] = []
     if form.get("stage_enter_bootloader"):
         stages.append({"type": "enter_bootloader"})
@@ -4060,12 +4060,12 @@ def _firmware_bench_stages_from_form(form: dict) -> list[dict]:
         stages.append({"type": "verify", "offset": offset, **noreset})
     # Power-cycle BEFORE secrets so the app boots and its MSC volume enumerates.
     if form.get("stage_power_boot"):
-        stages.append({"type": "power_cycle", "off_s": off_s, "settle_s": 3.0})
+        stages.append({"type": "power_cycle", **off_kw, "settle_s": 3.0})
     if form.get("stage_secrets"):
         stages.append({"type": "write_secrets_msc"})
     # Power-cycle AFTER to apply the new secrets / boot the flashed app.
     if form.get("stage_power_final"):
-        stages.append({"type": "power_cycle", "off_s": off_s})
+        stages.append({"type": "power_cycle", **off_kw})
     return stages
 
 
@@ -4165,7 +4165,7 @@ async def submit_firmware_bench_job(
     stage_power_boot: Annotated[str, Form()] = "",
     stage_secrets: Annotated[str, Form()] = "",
     stage_power_final: Annotated[str, Form()] = "",
-    power_off_s: Annotated[str, Form()] = "1.0",
+    power_off_s: Annotated[str, Form()] = "",
     advanced_stages: Annotated[str, Form()] = "",
     flash_port_filter: Annotated[str, Form()] = "",
     log_port_filter: Annotated[str, Form()] = "",
@@ -4957,7 +4957,96 @@ async def _solenoid_for_device(request: Request, device_id: str):
 
     # The adapter refuses to cut a hub-feed channel (host hub_feed_channels).
     hub = await solenoid_hub_for_host(db_path, hub_host_id, transport=transport)
-    return (hub, int(channel), hub_host_id), None
+    return (hub, int(channel), hub_host_id, device), None
+
+
+def _presence_probe_for(
+    request: Request, device: dict[str, Any] | None
+) -> Callable[[], Awaitable[bool]] | None:
+    """``test -e <serial_port>`` on the device's own host, for OFF verification.
+
+    None when it can't be checked (no device, no serial_port, unknown host). A
+    failed check raises, which the verification counts as "still present".
+    """
+    if not device or not device.get("serial_port"):
+        return None
+    registry = getattr(request.app.state, "host_registry", None)
+    try:
+        transport = registry.transport_for(device.get("host_id")) if registry else None
+    except KeyError:
+        return None
+    if transport is None:
+        return None
+    node = str(device["serial_port"])
+
+    async def present() -> bool:
+        res = await transport.exec(["test", "-e", node])
+        status = getattr(res, "exit_status", None)
+        if status not in (0, 1):
+            raise RuntimeError(f"test -e {node} exited {status}")
+        return bool(status == 0)
+
+    return present
+
+
+async def _manual_off(
+    hub: Any,
+    channel: int,
+    *,
+    cycle: bool,
+    present: Callable[[], Awaitable[bool]] | None,
+    device_id: str,
+    device: dict[str, Any] | None = None,
+) -> str:
+    """Manual OFF / cycle on a bank-A channel, verified when the DUT is known.
+
+    Presence is sampled after the normalising presses; the DUT must then stay
+    gone (see :mod:`hil_controller.adapters.power_verify`). Raises
+    :class:`PowerOffIneffectiveError` (after pressing back ON) when it did not,
+    unless the device has ``require_power_drop: false`` (then it is a note). A
+    presence check that fails before the OFF means "cannot verify", not an
+    error. Returns a note on what was verified.
+    """
+    from hil_controller.adapters.power_verify import resolve_require_power_drop
+
+    if present is None or channel >= 8:
+        if cycle:
+            await hub.power_cycle(channel)
+        else:
+            await hub.port_off(channel)
+        return "OFF not verified (no device serial node to watch)."
+    notes: list[str] = []
+    verify: dict[str, Any] = {
+        "present": present,
+        "device": device_id,
+        "require_power_drop": resolve_require_power_drop(None, device),
+        "on_line": notes.append,
+    }
+    if cycle:
+        verified = await hub.power_cycle(channel, **verify)
+    else:
+        verified = await hub.port_off_verified(channel, **verify)
+    if verified:
+        notes.insert(0, f"Verified: {device_id} left the bus after the OFF and stayed gone.")
+    elif verified is None and not notes:
+        notes.append(f"OFF not verified ({device_id} was not enumerated before it).")
+    return " ".join(notes)
+
+
+async def _channel_device(
+    db_path: str | None, host_id: str, channel: int
+) -> dict[str, Any] | None:
+    """The one device record on (host, solenoid channel), else None."""
+    if not db_path:
+        return None
+    async with get_db(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM devices WHERE solenoid_channel = ? "
+            "AND COALESCE(NULLIF(hub_host_id, ''), host_id) = ?",
+            (int(channel), host_id),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    return rows[0] if len(rows) == 1 else None
 
 
 async def _port_power_action(
@@ -5005,7 +5094,7 @@ async def _port_power_action(
             ok=False, title="Power control not usable", body_html=html.escape(str(exc))
         )
     try:
-        await power.act(verb)
+        verification = await power.act(verb)
     except DevicePowerError as exc:
         await audit_manual(db_path, power, verb, source="web-ui", ok=False, error=str(exc))
         return _bench_result_panel(
@@ -5018,6 +5107,8 @@ async def _port_power_action(
         if state.get("readable")
         else "No read-back for this backend."
     )
+    if verification:
+        note = f"{verification} {note}"
     return _bench_result_panel(
         ok=True, title=f"Power {verb}: {power.label}", body_html=html.escape(note)
     )
@@ -5037,7 +5128,8 @@ async def _solenoid_action(request, device_id, hil_token, verb):
     got, err = await _solenoid_for_device(request, device_id)
     if err is not None:
         return err
-    hub, channel, hub_host_id = got
+    hub, channel, hub_host_id, device = got
+    from hil_controller.adapters.power_verify import PowerOffIneffectiveError
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
 
     try:
@@ -5046,17 +5138,28 @@ async def _solenoid_action(request, device_id, hil_token, verb):
             title = f"Powered ON channel {channel} on {hub_host_id}"
             note = "Pressed the ON latch."
         elif verb == "off":
-            await hub.port_off(channel)
+            note = await _manual_off(
+                hub, channel, cycle=False,
+                present=_presence_probe_for(request, device), device_id=device_id,
+                device=device,
+            )
             title = f"Powered OFF channel {channel} on {hub_host_id}"
-            note = "Pressed the OFF latch."
         else:  # cycle
-            await hub.power_cycle(channel)
+            note = await _manual_off(
+                hub, channel, cycle=True,
+                present=_presence_probe_for(request, device), device_id=device_id,
+                device=device,
+            )
             title = f"Power-cycled channel {channel} on {hub_host_id}"
-            note = "Issued port_off then port_on. Allow a couple of seconds to re-enumerate."
+            note += " Allow a couple of seconds to re-enumerate."
+    except PowerOffIneffectiveError as exc:
+        return _bench_result_panel(
+            ok=False, title="Power OFF had no effect", body_html=html.escape(str(exc))
+        )
     except (SolenoidHubError, ValueError) as exc:
         fail_title = {"on": "Power ON failed", "off": "Power OFF failed"}.get(verb, "Reset failed")
         return _bench_result_panel(ok=False, title=fail_title, body_html=html.escape(str(exc)))
-    return _bench_result_panel(ok=True, title=title, body_html=note)
+    return _bench_result_panel(ok=True, title=title, body_html=html.escape(note))
 
 
 @router.post("/devices/{device_id}/power/on", response_class=HTMLResponse, include_in_schema=False)
@@ -5141,29 +5244,48 @@ async def host_solenoid_channel_ui(
     hub, err = await _solenoid_hub_for_host(request, host_id)
     if err is not None:
         return err
+    from hil_controller.adapters.power_verify import PowerOffIneffectiveError
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
 
+    note = ""
     try:
         if action == "on":
             await hub.port_on(channel)
             verb = "ON"
-        elif action == "off":
-            await hub.port_off(channel)
-            verb = "OFF"
-        elif action == "cycle":
-            await hub.power_cycle(channel)
-            verb = "cycled"
+        elif action in ("off", "cycle"):
+            db_path = getattr(request.app.state, "db_path", None)
+            if channel < 8:
+                skip, _presence = await _all_off_plan(request, db_path, host_id)
+                if channel in skip:
+                    return _bench_result_panel(
+                        ok=False,
+                        title=f"Channel {channel} {action} refused",
+                        body_html=html.escape(skip[channel]),
+                    )
+            device = await _channel_device(db_path, host_id, channel) if channel < 8 else None
+            note = await _manual_off(
+                hub, channel, cycle=action == "cycle",
+                present=_presence_probe_for(request, device),
+                device_id=str((device or {}).get("id") or f"ch {channel}"),
+                device=device,
+            )
+            verb = "OFF" if action == "off" else "cycled"
         else:
             return _bench_result_panel(
                 ok=False, title="Bad action", body_html="action must be on/off/cycle"
             )
+    except PowerOffIneffectiveError as exc:
+        return _bench_result_panel(
+            ok=False, title=f"Channel {channel} OFF had no effect", body_html=html.escape(str(exc))
+        )
     except (SolenoidHubError, ValueError) as exc:
         return _bench_result_panel(
             ok=False, title=f"Channel {channel} {action} failed", body_html=html.escape(str(exc))
         )
     bank = "A/power" if channel < 8 else "B/bootsel"
     return _bench_result_panel(
-        ok=True, title=f"Channel {channel} ({bank}) {verb} on {host_id}", body_html=""
+        ok=True, title=f"Channel {channel} ({bank}) {verb} on {host_id}",
+        body_html=html.escape(note),
     )
 
 
@@ -5175,7 +5297,15 @@ async def host_solenoid_channel_ui(
 async def host_solenoid_all_off_ui(
     request: Request, host_id: str, hil_token: str = Cookie(default="")
 ) -> HTMLResponse:
-    """Send OFF to every solenoid channel on a host (mass switch)."""
+    """Manual bulk OFF (the "All OFF" button; nothing automatic calls this).
+
+    One long OFF press per bank-A channel and nothing else (no normalising ON,
+    which would power every idle-off port up at once). Hub-feed channels and
+    channels whose devices sit on a protected USB path are not touched. Each
+    channel with a device record is verified (the device must leave the bus and
+    stay gone); the title only says "All channels OFF" when every pressed
+    channel was verified.
+    """
     if not (await _check_web_token(request, hil_token)):
         return _login_redirect()
     hub, err = await _solenoid_hub_for_host(request, host_id)
@@ -5183,22 +5313,83 @@ async def host_solenoid_all_off_ui(
         return err
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
 
+    db_path = getattr(request.app.state, "db_path", None)
+    skip, presence = await _all_off_plan(request, db_path, host_id)
     try:
-        switched = await hub.all_off()
+        results = await hub.all_off(skip=skip, presence=presence)
     except (SolenoidHubError, ValueError) as exc:
         return _bench_result_panel(
             ok=False, title="All-off failed", body_html=html.escape(str(exc))
         )
-    feeds = sorted(hub.hub_feed_channels)
-    if feeds:
-        return _bench_result_panel(
-            ok=True,
-            title=f"Channels {switched} OFF on {host_id}",
-            body_html=html.escape(
-                f"Hub-feed channel(s) {feeds} left as found: they power a whole hub."
-            ),
+    pressed = [r for r in results if r.status != "skipped"]
+    bad = [r for r in pressed if r.status in ("not_verified", "failed")]
+    all_verified = bool(pressed) and all(r.status == "verified" for r in pressed)
+    rows = "".join(
+        f"<li>ch {r.channel}: <strong>{html.escape(r.status.replace('_', ' '))}</strong>"
+        f"{' — ' + html.escape(r.detail) if r.detail else ''}</li>"
+        for r in results
+    )
+    if all_verified and len(pressed) == len(results):
+        title = f"All channels OFF on {host_id} (verified)"
+    elif bad:
+        title = (
+            f"OFF sent on {host_id}: {len(bad)} channel(s) did not switch off "
+            f"({', '.join(str(r.channel) for r in bad)})"
         )
-    return _bench_result_panel(ok=True, title=f"All channels OFF on {host_id}", body_html="")
+    else:
+        verified = [r.channel for r in pressed if r.status == "verified"]
+        title = (
+            f"OFF sent to channels {[r.channel for r in pressed]} on {host_id}; "
+            f"verified: {verified or 'none'}"
+        )
+    return _bench_result_panel(ok=not bad, title=title, body_html=f"<ul>{rows}</ul>")
+
+
+async def _all_off_plan(
+    request: Request, db_path: str | None, host_id: str
+) -> tuple[dict[int, str], dict[int, Callable[[], Awaitable[bool]]]]:
+    """For the bulk OFF: channels to leave alone (protected devices) and a
+    presence probe per channel (any of its devices enumerated)."""
+    skip: dict[int, str] = {}
+    presence: dict[int, Callable[[], Awaitable[bool]]] = {}
+    if not db_path:
+        return skip, presence
+    from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+    protected = await host_protected_usb_paths(db_path, host_id)
+    async with get_db(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM devices WHERE solenoid_channel BETWEEN 0 AND 7 "
+            "AND COALESCE(NULLIF(hub_host_id, ''), host_id) = ?",
+            (host_id,),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    by_channel: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_channel.setdefault(int(r["solenoid_channel"]), []).append(r)
+    for ch, devices in by_channel.items():
+        hits = [f"{d['id']}: {hit}" for d in devices if (hit := device_protected_hit(d, protected))]
+        if hits:
+            skip[ch] = "device on a protected USB path, never switched: " + "; ".join(hits)
+            continue
+        probes = [p for d in devices if (p := _presence_probe_for(request, d)) is not None]
+        if probes:
+            presence[ch] = _any_present(probes)
+    return skip, presence
+
+
+def _any_present(
+    probes: list[Callable[[], Awaitable[bool]]],
+) -> Callable[[], Awaitable[bool]]:
+    """One probe for a channel powering several devices: present if any is."""
+
+    async def present() -> bool:
+        for probe in probes:
+            if await probe():
+                return True
+        return False
+
+    return present
 
 
 @router.post(
