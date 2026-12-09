@@ -308,15 +308,18 @@ def create_server(
 
     @server.tool(annotations=IDENTIFY)
     async def identify_device(
-        device_id: str, esptool: Literal["auto", "always", "never"] = "auto"
+        device_id: str, esptool: Literal["auto", "always", "never"] = "auto", sudo: bool = False
     ) -> Any:
         """Read chip type + factory MAC of the board on a device's port and compare with
         its record (for surveys). Writes nothing, but a UART-bridge board's app restarts
         (esptool reset); USB-Serial/JTAG boards are read from their USB serial with no
-        reset. Refused while a job holds the device. Returns record_with: the PATCH
-        /v1/devices body that would record an unrecorded MAC."""
+        reset; boards with an unknown USB mode are refused. Refused while a job holds the
+        device. sudo: run esptool under sudo, as a job's params.sudo. Returns
+        record_with: the PATCH /v1/devices body that would record an unrecorded MAC."""
         return await client.request(
-            "POST", f"/v1/devices/{_segment(device_id)}/identify", json={"esptool": esptool}
+            "POST",
+            f"/v1/devices/{_segment(device_id)}/identify",
+            json={"esptool": esptool, "sudo": sudo},
         )
 
     @server.tool(annotations=MUTATING)

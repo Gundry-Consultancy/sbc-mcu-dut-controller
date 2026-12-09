@@ -163,6 +163,8 @@ class FakeHost:
         self.calls.append(list(argv))
         if argv[:2] == ["bash", "-lc"] and "/sys/bus/usb/devices/" in argv[2]:
             return SimpleNamespace(stdout=self.usb, stderr="", exit_status=0)
+        if argv[1:4] == ["-m", "esptool", "version"]:
+            return SimpleNamespace(stdout="esptool v5.1.0", stderr="", exit_status=0)
         if "esptool" in argv:
             return SimpleNamespace(
                 stdout=self.esptool_out, stderr="", exit_status=self.esptool_rc
@@ -170,8 +172,18 @@ class FakeHost:
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
-def _registry(app, host: FakeHost) -> None:
-    app.state.host_registry.transport_for = lambda _hid: host
+def _registry(app, host: FakeHost, seen: list[str] | None = None) -> None:
+    def _for(hid: str) -> FakeHost:
+        if seen is not None:
+            seen.append(hid)
+        return host
+
+    app.state.host_registry.transport_for = _for
+
+
+def _esptool(host: FakeHost) -> list[list[str]]:
+    """esptool sessions (not the ``esptool version`` spelling probe)."""
+    return [a for a in host.calls if "esptool" in a and a[3:4] != ["version"]]
 
 
 ESPTOOL_ESP32 = """Chip is ESP32-D0WD-V3 (revision v3.1)
@@ -190,10 +202,12 @@ async def test_identify_uart_board_unrecorded(app_topo):
     assert body["verdict"] == "unrecorded"
     assert body["observed"] == {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"}
     assert body["record_with"]["json"] == {"mac": "cc:db:a7:0c:73:a0", "chip": "esp32"}
-    esptool = [a for a in host.calls if "esptool" in a]
+    esptool = _esptool(host)
     assert len(esptool) == 1
     argv = esptool[0]
     assert "read_mac" in argv[-1] or "read-mac" in argv[-1]
+    assert argv[argv.index("--baud") + 1] == "115200"
+    assert argv[0] == "python3"  # no sudo unless asked
     assert not any(w in " ".join(argv) for w in ("write_flash", "erase", "write-flash"))
     # Nothing recorded, lease released.
     assert (await _row(db_file, "huzzah"))["mac"] is None
@@ -212,7 +226,7 @@ async def test_identify_usb_jtag_board_uses_iserial_without_esptool(app_topo):
         r = await c.post("/v1/devices/c6/identify")
     assert r.status_code == 200, r.text
     assert r.json()["verdict"] == "match"
-    assert not [a for a in host.calls if "esptool" in a]
+    assert not _esptool(host)
 
 
 async def test_identify_reports_wrong_board(app_topo):
@@ -233,7 +247,81 @@ async def test_identify_refuses_native_usb_app(app_topo):
     async with _client(app) as c:
         r = await c.post("/v1/devices/huzzah/identify")
     assert r.status_code == 422 and "1200-baud touch" in r.json()["detail"]
-    assert not [a for a in host.calls if "esptool" in a]
+    assert not _esptool(host)
+
+
+@pytest.mark.parametrize("usb", ["absent", "", "garbage"])
+async def test_identify_refuses_unknown_usb_mode(app_topo, usb):
+    """M2: nothing (readable) in sysfs is not a UART bridge: no esptool reset."""
+    app, _, _ = app_topo
+    host = FakeHost(usb, ESPTOOL_ESP32)
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 422
+    assert "USB mode of huzzah is unknown" in r.json()["detail"]
+    assert not _esptool(host)
+
+
+async def test_identify_refuses_without_hub_port_path(app_topo):
+    app, db_file, _ = app_topo
+    async with get_db(db_file) as db:
+        await db.execute("UPDATE devices SET hub_port_path = NULL WHERE id = 'huzzah'")
+        await db.commit()
+    host = FakeHost("vid=10c4 pid=ea60 serial=x", ESPTOOL_ESP32)
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 422 and "no usable hub_port_path" in r.json()["detail"]
+    assert host.calls == []
+
+
+async def test_identify_runs_on_the_hub_host_with_sudo(app_topo):
+    """M3: esptool runs where the port is (hub_host_id, as firmware-bench), sudo on ask."""
+    app, db_file, _ = app_topo
+    async with get_db(db_file) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO hosts (id, role, addr, transport) "
+            "VALUES ('rpi-hub', 'dut-host', '10.0.0.2', 'ssh')"
+        )
+        await db.execute("UPDATE devices SET hub_host_id = 'rpi-hub' WHERE id = 'huzzah'")
+        await db.commit()
+    host = FakeHost("vid=10c4 pid=ea60 serial=x", ESPTOOL_ESP32)
+    seen: list[str] = []
+    _registry(app, host, seen)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify", json={"sudo": True})
+    assert r.status_code == 200, r.text
+    assert seen == ["rpi-hub"]
+    argv = _esptool(host)[0]
+    assert argv[0] == "sudo"
+
+
+async def test_identify_rejects_the_old_baud_field(app_topo):
+    app, _, _ = app_topo
+    _registry(app, FakeHost("vid=10c4 pid=ea60 serial=x", ESPTOOL_ESP32))
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify", json={"baud": 921600})
+    assert r.status_code == 422
+
+
+async def test_identify_invalid_recorded_mac_is_422(app_topo):
+    app, db_file, _ = app_topo
+    async with get_db(db_file) as db:
+        await db.execute("UPDATE devices SET mac = 'not-a-mac' WHERE id = 'huzzah'")
+        await db.commit()
+    _registry(app, FakeHost("vid=10c4 pid=ea60 serial=x", ESPTOOL_ESP32))
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 422 and "recorded mac is invalid" in r.json()["detail"]
+
+
+def test_dut_host_id_matches_firmware_bench_routing():
+    from hil_controller.hosts.registry import dut_host_id
+
+    assert dut_host_id({"host_id": "a", "hub_host_id": "b"}) == "b"
+    assert dut_host_id({"host_id": "a"}) == "a"
+    assert dut_host_id({"host_id": "a"}, "matched") == "matched"
 
 
 async def test_identify_refused_while_leased(app_topo):

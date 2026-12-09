@@ -710,7 +710,9 @@ class IdentifyIn(BaseModel):
     #: ``auto``: esptool only when the USB iSerial is not the MAC; ``always``:
     #: also read the chip type with esptool; ``never``: USB iSerial only.
     esptool: str = "auto"
-    baud: int = 115200
+    #: Run esptool under sudo on the port's host, as a firmware-bench job's
+    #: ``params.sudo`` does (default false, like jobs). The read is always at 115200.
+    sudo: bool = False
 
     @field_validator("esptool")
     @classmethod
@@ -727,17 +729,20 @@ async def identify_device(
     """Read the chip type + factory MAC of the board on this device's port (no writes).
 
     For surveys: compares what is plugged in with the record's ``mac`` /
-    ``chip`` and returns the ``PATCH`` body that would record it. Holds an
-    exclusive device lease while it runs (409 if a job has the device). A
-    UART-bridge board is read with esptool's default reset, so its running app
-    restarts; an Espressif USB-Serial/JTAG board is read from its USB iSerial
-    without esptool. Native-USB TinyUSB apps (ESP32-S2/S3) are refused (422):
-    reading them needs a bootloader touch; a firmware-bench job's identity
-    check covers them.
+    ``chip`` and returns the ``PATCH`` body that would record it. Runs on the
+    host that owns the port (``hub_host_id``, else ``host_id``, as
+    firmware-bench) and holds an exclusive device lease while it runs (409 if a
+    job has the device). A UART-bridge board is read with esptool's default
+    reset, so its running app restarts; an Espressif USB-Serial/JTAG board is
+    read from its USB iSerial without esptool. Native-USB TinyUSB apps
+    (ESP32-S2/S3) and boards whose USB mode is unknown (no ``hub_port_path``,
+    nothing in sysfs) are refused (422): reading them needs a bootloader touch
+    or risks a reset; a firmware-bench job's identity check covers them.
     """
     from hil_controller.adapters.device_identify import IdentifyRefused
     from hil_controller.adapters.device_identify import identify_device as _identify
     from hil_controller.adapters.flashers.base import FlasherError
+    from hil_controller.hosts.registry import dut_host_id
     from hil_controller.queue import leases
     from hil_controller.queue.leases import LeaseConflict
 
@@ -749,7 +754,7 @@ async def identify_device(
         if row is None:
             raise HTTPException(status_code=404, detail="Device not found")
         device = dict(row)
-        host_id = device.get("hub_host_id") or device["host_id"]
+        host_id = dut_host_id(device)
         async with db.execute("SELECT transport FROM hosts WHERE id = ?", (host_id,)) as cur:
             host_row = await cur.fetchone()
     if host_row is not None and host_row["transport"] in ("esp-usbip-bridge", "none"):
@@ -770,9 +775,14 @@ async def identify_device(
     except LeaseConflict as exc:
         raise HTTPException(status_code=409, detail=f"device is busy: {exc}")
     try:
-        return await _identify(transport, device, esptool=body.esptool, baud=body.baud)
+        return await _identify(transport, device, esptool=body.esptool, sudo=body.sudo)
     except IdentifyRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except ValueError as exc:
+        # The record's mac is not a MAC address (fix it with PATCH).
+        raise HTTPException(
+            status_code=422, detail=f"device {device_id}: the recorded mac is invalid: {exc}"
+        )
     except (FlasherError, OSError) as exc:
         raise HTTPException(status_code=502, detail=f"esptool could not read the board: {exc}")
     finally:

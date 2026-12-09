@@ -13,13 +13,20 @@ How the board is read, by what the host's sysfs shows at ``hub_port_path``:
 * Espressif ROM download over USB-OTG (``303a:0002``, an S2 / S3 already in
   download mode): ``read_mac`` with ``--no-stub --before no_reset --after
   no_reset``, so the board stays in the ROM.
-* UART bridge (CP210x / CH34x / FTDI) or no USB location on record: esptool
-  ``read_mac`` with its default reset. This **resets the running app** (DTR/RTS
-  into the ROM, ``hard_reset`` back out); nothing is written.
+* UART bridge (CP210x / CH34x / FTDI): esptool ``read_mac`` with its default
+  reset. This **resets the running app** (DTR/RTS into the ROM, ``hard_reset``
+  back out); nothing is written.
+* USB mode unknown (no ``hub_port_path`` on record, nothing at it, or sysfs
+  unreadable over SSH): refused. It could be a native-USB board, where
+  esptool's DTR/RTS reset reboots a TinyUSB app into its ROM.
 * Anything else (a native-USB S2 / S3 running TinyUSB firmware, TinyUF2):
   refused. esptool needs a 1200-baud touch there, and an S2 touched into its
   ROM can stay there after the watchdog reset. Identify it inside a job (the
   firmware-bench identity check reads it once the job has it in download mode).
+
+esptool runs on the host that owns the port (the device's ``hub_host_id``,
+else its ``host_id``: :func:`hil_controller.hosts.registry.dut_host_id`, as
+firmware-bench) with the job-style ``sudo`` flag, always at 115200.
 """
 
 from __future__ import annotations
@@ -80,6 +87,12 @@ class IdentifyRefused(RuntimeError):
     """Identifying this board would need a step that is not read-only."""
 
 
+def _valid_busid(busid: Any) -> bool:
+    return bool(busid) and not str(busid).startswith("/") and bool(
+        re.fullmatch(r"[\d.\-:]+", str(busid))
+    )
+
+
 def _sysfs_script(busid: str) -> str:
     d = f"/sys/bus/usb/devices/{busid}"
     return (
@@ -90,7 +103,7 @@ def _sysfs_script(busid: str) -> str:
 
 async def read_usb(transport: Any, busid: str | None) -> dict[str, str] | None:
     """``{vid, pid, serial}`` of the USB device at *busid* (None = unknown / absent)."""
-    if not busid or str(busid).startswith("/") or not re.fullmatch(r"[\d.\-:]+", str(busid)):
+    if not _valid_busid(busid):
         return None
     try:
         res = await asyncio.wait_for(
@@ -110,13 +123,14 @@ async def identify_device(
     device: dict[str, Any],
     *,
     esptool: str = "auto",
-    baud: int = 115200,
     sudo: bool = False,
 ) -> dict[str, Any]:
     """Read chip + MAC of the board on *device*'s port, read-only; compare with the record.
 
-    Raises :class:`IdentifyRefused` when that is not possible without a
-    bootloader touch, and :class:`FlasherError` when esptool cannot connect.
+    *transport* is the host that owns the port. Raises :class:`IdentifyRefused`
+    when that is not possible without a bootloader touch (or the USB mode is
+    unknown), :class:`FlasherError` when esptool cannot connect, and
+    ``ValueError`` when the record's ``mac`` is not a MAC address.
     """
     if esptool not in ESPTOOL_MODES:
         raise ValueError(f"esptool must be one of {ESPTOOL_MODES}")
@@ -124,6 +138,17 @@ async def identify_device(
     port = str(device.get("serial_port") or "")
     busid = device.get("hub_port_path")
     usb = await read_usb(transport, busid)
+    if usb is None:
+        cause = (
+            f"the device record has no usable hub_port_path ({busid!r})"
+            if not _valid_busid(busid)
+            else f"sysfs at {busid} shows no USB device (or could not be read on its host)"
+        )
+        raise IdentifyRefused(
+            f"USB mode of {device_id or port} is unknown: {cause}. A native-USB board would "
+            "be rebooted by esptool's reset, so nothing was run. Set hub_port_path, check "
+            "the board is plugged in, or identify it from a firmware-bench job"
+        )
     vid, pid = (usb or {}).get("vid", ""), (usb or {}).get("pid", "")
     observed_mac: str | None = None
     observed_chip: str | None = None
@@ -142,7 +167,7 @@ async def identify_device(
         before, after = "no_reset", "no_reset"
     elif vid == ESPRESSIF_VID and pid == USB_JTAG_PID:
         before, after = None, "hard_reset"
-    elif not usb or vid in UART_BRIDGE_VIDS:
+    elif vid in UART_BRIDGE_VIDS:
         before, after = None, "hard_reset"
     else:
         before = after = None
@@ -158,8 +183,8 @@ async def identify_device(
                 "once the board is in download mode)"
             )
         flasher = EsptoolFlasher(
-            transport=transport, port=port, chip="auto", baud=baud, sudo=sudo,
-            connect_retries=1,
+            transport=transport, port=port, chip="auto", baud=IDENTITY_BAUD, sudo=sudo,
+            connect_retries=1, cli="auto",
         )
         raw = await read_identity_text(flasher, before=before, after=after)
         observed_mac = parse_base_mac(raw) or observed_mac

@@ -168,7 +168,7 @@ async def test_protocol_discovery_preview_submit_poll_and_assets():
         await session.call_tool("identify_device", {"device_id": "mcu-huzzah32"})
         assert received[-1].method == "POST"
         assert received[-1].url.path == "/v1/devices/mcu-huzzah32/identify"
-        assert json.loads(received[-1].content) == {"esptool": "auto"}
+        assert json.loads(received[-1].content) == {"esptool": "auto", "sudo": False}
 
 
 async def test_http_transport_auth_and_real_mcp_initialize():
