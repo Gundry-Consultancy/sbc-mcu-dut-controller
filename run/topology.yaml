@@ -386,7 +386,7 @@ devices:
   # bus as of 2026-06-12 (PyPortal, both eink feathers, oled-fw-128x32,
   # tft-13-240, esp32s2-tft) — re-probe when re-seated.
 
-  - id: mcu-metro-lcd-16x2          # MAC 60:55:F9:DA:BA:72, ESP32-S2 rev v0.0 (external flash, no PSRAM) - esptool read-mac 2026-12-09 (after the S2 smoke test passed)
+  - id: mcu-metro-lcd-16x2          # ESP32-S2 rev v0.0 (external flash, no PSRAM); mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: "Metro ESP32-S2"            # confirmed ch2 (solenoid probe 2026-06-12)
@@ -404,9 +404,11 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/398"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.3:1.0
+    mac: 60:55:f9:da:ba:72
+    chip: esp32s2
     peripheral_ids: [periph-rgb-lcd-16x2]
 
-  - id: mcu-feather-eink-29-rbw     # MAC F4:12:FA:5A:35:B4, ESP32-S3 rev v0.1 with 4MB flash + 2MB PSRAM (an N4R2 part, running the no-PSRAM qtpy_esp32s3 build) - esptool read-mac 2026-12-09
+  - id: mcu-feather-eink-29-rbw     # ESP32-S3 rev v0.1 with 4MB flash + 2MB PSRAM (an N4R2 part, running the no-PSRAM qtpy_esp32s3 build); mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: "QT Py ESP32-S3 No PSRAM"  # camera-confirmed 2026-11-27: ch4 @ 1-1.2 QT Py (239a:8119) goes dark when ch4 is off; white FPC to the 2.9in RBW eInk
@@ -421,9 +423,11 @@ devices:
     usb:
       vid: 239a
       pid: '8119'
+    mac: f4:12:fa:5a:35:b4
+    chip: esp32s3
     peripheral_ids: [periph-eink-29-rbw]
 
-  - id: mcu-feather-esp32c6-oled-fw-128x32   # renamed from mcu-feather-oled-fw-128x32 2026-12-09; MAC 40:4C:CA:5A:75:04 (USB-Serial/JTAG serial = base MAC)
+  - id: mcu-feather-esp32c6-oled-fw-128x32   # renamed from mcu-feather-oled-fw-128x32 2026-12-09; USB-Serial/JTAG serial = base MAC
     host_id: rpi-hil003
     kind: microcontroller
     model: "Feather ESP32-C6"          # 128x32 OLED FeatherWing sits on a Feather ESP32-C6 (camera + esptool, resurvey 2026-12-09)
@@ -440,9 +444,11 @@ devices:
     power_control: um-hub
     power_hub: {url: http://192.168.1.108, port: 6}  # Smart USB Hub API port = USB port - 1
     usb_serial: 40:4C:CA:5A:75:04
+    mac: 40:4c:ca:5a:75:04
+    chip: esp32c6
     peripheral_ids: [periph-oled-fw-128x32]
 
-  - id: mcu-feather-alpha-fw-quad   # MAC 84:F7:03:EF:BF:BA, ESP32-S2FNR2 rev v0.0 - esptool read-mac 2026-12-09
+  - id: mcu-feather-alpha-fw-quad   # ESP32-S2FNR2 rev v0.0; mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: "Feather ESP32-S2"          # confirmed ch3 MCU (solenoid probe 2026-06-12); enumerates 239a:80eb "Feather ESP32-S2". Peripheral (quad alphanumeric) not camera-verified.
@@ -455,6 +461,8 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/3129"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.4:1.0
+    mac: 84:f7:03:ef:bf:ba
+    chip: esp32s2
     peripheral_ids: [periph-alpha-fw-quad-green]
 
   - id: mcu-pyportal
@@ -476,7 +484,7 @@ devices:
     qr_identifier: "https://adafru.it/4116"
     peripheral_ids: [periph-pyportal-tft]
 
-  - id: mcu-firebeetle2-esp32c5-tft-13-240   # renamed from mcu-feather-tft-13-240 2026-12-09; MAC D0:CF:13:EB:37:F8 (USB-Serial/JTAG serial = base MAC)
+  - id: mcu-firebeetle2-esp32c5-tft-13-240   # renamed from mcu-feather-tft-13-240 2026-12-09; USB-Serial/JTAG serial = base MAC
     host_id: rpi-hil003
     kind: microcontroller
     model: "DFRobot FireBeetle 2 ESP32-C5" # drives the 1.3" 240x240 TFT via its GDI ribbon (serial display writes, resurvey 2026-12-09)
@@ -493,9 +501,11 @@ devices:
     power_control: um-hub
     power_hub: {url: http://192.168.1.108, port: 3}  # Smart USB Hub API port = USB port - 1
     usb_serial: D0:CF:13:EB:37:F8
+    mac: d0:cf:13:eb:37:f8
+    chip: esp32c5
     peripheral_ids: [periph-tft-13-240x240]
 
-  - id: mcu-qtpy-oled-091-stemma    # MAC F4:12:FA:59:5D:B0, ESP32-S3 rev v0.1 4MB flash + 2MB PSRAM - esptool read-mac 2026-12-09; 2026-12-09 reflashed from TinyUF2 with WS 2.0.0-alpha.1+388283b5 (PR #1197) via UF2 copy, boots to 239a:8143
+  - id: mcu-qtpy-oled-091-stemma    # ESP32-S3 rev v0.1 4MB flash + 2MB PSRAM (esptool read-mac 2026-12-09); 2026-12-09 reflashed from TinyUF2 with WS 2.0.0-alpha.1+388283b5 (PR #1197) via UF2 copy, boots to 239a:8143
     host_id: rpi-hil003
     kind: microcontroller
     model: "QT Py ESP32-S3 (4MB Flash 2MB PSRAM)"  # rpi-hil003 ch1 @ 1-1.1.2 matched by USB PID 239a:8143 (2026-11-27); not camera-confirmed (board/OLED not in frame)
@@ -510,9 +520,11 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/4440"
     build_target: qtpy_esp32s3_n4r2
+    mac: f4:12:fa:59:5d:b0
+    chip: esp32s3
     peripheral_ids: [periph-oled-091-stemma]
 
-  - id: mcu-feather-oled-fw-128x64  # MAC CC:DB:A7:0C:73:A0, ESP32-D0WD-V3 rev v3.0 - esptool read-mac 2026-12-09
+  - id: mcu-feather-oled-fw-128x64  # ESP32-D0WD-V3 rev v3.0; mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: "Huzzah32 ESP32 Feather v1" # confirmed ch5 @ 1-1.3 (solenoid probe 2026-06-12); CP2104 UART bridge
@@ -526,9 +538,11 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/4650"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.3:1.0-port0
+    mac: cc:db:a7:0c:73:a0
+    chip: esp32
     peripheral_ids: [periph-oled-fw-128x64]
 
-  - id: mcu-feather-eink-29-gray-fw   # MAC 10:06:1C:18:CD:74, ESP32-PICO-V3-02 rev v3.1 (the Feather ESP32 V2 module) - esptool read-mac 2026-12-09
+  - id: mcu-feather-eink-29-gray-fw   # ESP32-PICO-V3-02 rev v3.1 (the Feather ESP32 V2 module); mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: "Feather ESP32 V2"          # CH9102 1a86:55d4 + ESP32-PICO-V3-02 (esptool 2026-12-09)
@@ -545,9 +559,11 @@ devices:
     power_control: um-hub
     power_hub: {url: http://192.168.1.108, port: 2}  # Smart USB Hub API port = USB port - 1
     usb_serial: '5890006709'
+    mac: 10:06:1c:18:cd:74
+    chip: esp32
     peripheral_ids: [periph-eink-29-gray-fw]
 
-  - id: mcu-pico-eink-154-tricolor  # Wi-Fi MAC 28:CD:C1:0A:A2:84 (CYW43; from wipper_boot_out.txt 2026-12-09, no esptool for RP2040); flash UID = usb_serial
+  - id: mcu-pico-eink-154-tricolor  # mac = CYW43 Wi-Fi MAC from wipper_boot_out.txt 2026-12-09 (no esptool for RP2040); flash UID = usb_serial
     host_id: rpi-hil003
     kind: microcontroller
     model: "Raspberry Pi Pico W"       # confirmed ch6 @ 1-1.4 (solenoid probe 2026-06-12); RP2040 with WiFi
@@ -564,9 +580,11 @@ devices:
     qr_identifier: "https://adafru.it/4868"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.4:1.0
     bootsel_inverted: true
+    mac: 28:cd:c1:0a:a2:84
+    chip: rp2040
     peripheral_ids: [periph-eink-154-tricolor]
 
-  - id: mcu-feather-esp32s2-tft     # MAC 84:F7:03:ED:97:82 (CircuitPython 10.0.1 boot_out.txt 2026-12-09; esptool cannot reach ROM from CircuitPython)
+  - id: mcu-feather-esp32s2-tft     # mac from CircuitPython 10.0.1 boot_out.txt 2026-12-09 (esptool cannot reach ROM from CircuitPython)
     host_id: rpi-hil003
     hub_port_path: "1-1.1.1.6"
     power_control: um-hub
@@ -580,6 +598,8 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/5300"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.6:1.0
+    mac: 84:f7:03:ed:97:82
+    chip: esp32s2
     peripheral_ids: [periph-feather-esp32s2-tft-display]
 
   - id: mcu-feather-esp32s3-tft
@@ -594,7 +614,7 @@ devices:
     qr_identifier: "https://adafru.it/5483"
     peripheral_ids: [periph-feather-esp32s3-tft-display]
 
-  - id: mcu-feather-esp32s3-revtft  # MAC 70:04:1D:CE:0B:20, ESP32-S3 rev v0.1 4MB flash + 2MB PSRAM - esptool read-mac 2026-12-09
+  - id: mcu-feather-esp32s3-revtft  # ESP32-S3 rev v0.1 4MB flash + 2MB PSRAM; mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     hub_port_path: "1-1.1.1.2"
     power_control: um-hub
@@ -608,6 +628,8 @@ devices:
     camera_id: csi-rpi-displays
     qr_identifier: "https://adafru.it/5691"
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.2:1.0
+    mac: 70:04:1d:ce:0b:20
+    chip: esp32s3
     peripheral_ids: [periph-feather-esp32s3-revtft-display]
 
   # rpi-hil006 bench probed 2026-06-17 (MCP23017 @ 0x20, i2c bus 1):
@@ -735,7 +757,7 @@ devices:
     hub_port_path: 1-1.2
     usb: { vid: "1a86", pid: "55d4" }
     usb_serial: 5A6C041464
-  - id: mcu-metro-esp32s3           # MAC 30:30:F9:73:C5:90, ESP32-S3 rev v0.2 + 8MB PSRAM - esptool read-mac 2026-12-09
+  - id: mcu-metro-esp32s3           # ESP32-S3 rev v0.2 + 8MB PSRAM; mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
     model: Metro ESP32-S3
@@ -747,6 +769,8 @@ devices:
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.1.5:1.0
     hub_port_path: 1-1.1.1.5
     power_control: um-hub
+    mac: 30:30:f9:73:c5:90
+    chip: esp32s3
     power_hub: {url: http://192.168.1.108, port: 4}  # Smart USB Hub API port = USB port - 1
 auxes:
   - id: mux-hil006
