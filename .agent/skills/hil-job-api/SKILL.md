@@ -88,6 +88,14 @@ from the device's by-path serial), and the device's wiring (`serial_port`,
 `hub_host_id`, `solenoid_channel`, `flasher`, `build_target`) all come from the
 DB, never the request.
 
+**protoMQ / protobuf refs** (firmware-bench `params`): `protomq_ref` (default
+`displays-v2-testing`), `protomq_repo`, `protobuf_ref` (default `api-v2`),
+`protobuf_repo`, `protomq_script` (a play script to activate). The broker
+imports protos from `protobuf_ref`, so pin it (full SHA) to the proto layout
+the flashed firmware speaks. An alpha.1 build such as UAT `ecdf1ab` with an
+alpha.1 play script needs `protobuf_ref: "5fd06d0c1307d021d51410bacfb224574e0511df"` (`5fd06d0c13`, api-v2 before #235). Full table and rule:
+`docs/api.md` "protoMQ and protobuf refs".
+
 **`target.requires` with `kind: i2c_strand`** matches a strand by component
 capabilities or model short-names (case-insensitive) and **auto-prepends a
 `select_i2c_strand` stage** routing that strand's shared I2C bus to the matched

@@ -359,6 +359,43 @@ compares the two builds).
 
 ---
 
+## protoMQ and protobuf refs (`firmware-bench` params)
+
+Each firmware-bench job that runs `launch_protomq` clones protoMQ into the job
+directory, imports the WipperSnapper protos from a Wippersnapper_Protobuf ref
+(`npm run import-protos`), builds it and starts a private broker. Job params
+pick what gets cloned. When they are absent, controller settings apply (env
+vars in `run/controller.env`):
+
+| param | default (setting / env) | meaning |
+|---|---|---|
+| `protomq_repo` | `https://github.com/adafruit/protomq.git` (`HIL_PROTOMQ_REPO`) | broker repo |
+| `protomq_ref` | `displays-v2-testing` (`HIL_FIRMWARE_BENCH_PROTOMQ_REF`) | broker branch, tag or full 40-char SHA |
+| `protobuf_repo` | `https://github.com/adafruit/Wippersnapper_Protobuf.git` (`HIL_PROTOBUF_REPO`) | proto source for `import-protos` |
+| `protobuf_ref` | `api-v2` (`HIL_PROTOBUF_REF`) | proto ref: branch, tag or **full 40-char SHA** (a short SHA is not fetched) |
+| `protomq_script` | none | play script under protoMQ `scripts/` to activate once the broker is up (e.g. `reverse-tft-s3-demo.json`) |
+| `protomq_pat` | none | token for a private protoMQ fork (never logged) |
+
+The proof logs show what was built: `BUILD_SOURCE` and `PROTOBUF_IMPORT_VERDICT`.
+
+**Pin `protobuf_ref` to the firmware's proto layout.** The broker encodes play
+scripts and `payload_json` with the protos it imported, so they must match what
+the flashed firmware decodes (its `src/protos/VERSION`). `api-v2` moves:
+Protobuf#235 renamed the display interface arms (`spiTft`/`spiEpd` → `spi`),
+#246 drops `Write.name`, and #247 turns `DisplayProperties` field 5 into
+`hide_status_bar`. Scripts written for the alpha.1 layout (`interfaceType.spiTft`,
+`write.name`, e.g. `reverse-tft-s3-demo.json`) need
+`protobuf_ref: "5fd06d0c1307d021d51410bacfb224574e0511df"` (`5fd06d0c13`, the `api-v2` commit before the #235 merge) when
+the DUT runs alpha.1 firmware such as UAT `ecdf1ab`. The controller's own
+display builder takes the layout separately (`inject_protobuf kind=display_add_i8080`,
+`params.proto`).
+
+The `protomq_ref` default is still `displays-v2-testing`, which
+`adafruit/protomq` `main` already contains. It flips to `main` after a bench
+check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
+
+---
+
 ## Timeouts
 
 | knob | where | default | purpose |
