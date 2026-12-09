@@ -145,6 +145,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
         protected_by_host = {
             h["id"]: normalise_protected(h.get("protected_usb_paths")) for h in hosts
         }
+        # um-hub: each host declares its Smart USB Hubs (url + USB path) once,
+        # in power_up.after_channels; every DUT port is validated against it.
+        hub_ctx = _HubContext(db, hosts, protected_by_host)
         refused: set[str] = set()
         for d in devices:
             # A device record pointed at a host's protected USB path (e.g. the
@@ -214,7 +217,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     d.get("power_control"),
                     runtime_values["build_target"],
                     1 if d.get("force_power_probe") else 0,
-                    _seed_power_hub(d, runtime_values["hub_port_path"], existing),
+                    await hub_ctx.seed(d, runtime_values, existing),
                 ),
             )
             if existing:
@@ -386,14 +389,79 @@ async def _existing_device_row(db: aiosqlite.Connection, device_id: str) -> dict
     return dict(row) if row else None
 
 
+class _HubContext:
+    """Per-seed state for ``power_hub`` validation: each host's declared hubs
+    and protected paths, and the ``{url, port}`` already claimed by a device."""
+
+    def __init__(
+        self,
+        db: aiosqlite.Connection,
+        hosts: list[dict[str, Any]],
+        protected_by_host: dict[str, list[str]],
+    ) -> None:
+        from hil_controller.adapters.um_smart_hub import hub_usb_paths
+
+        self.db = db
+        self.protected = dict(protected_by_host)
+        self.hub_paths: dict[str, dict[str, str]] = {
+            h["id"]: hub_usb_paths(h.get("power_up")) for h in hosts
+        }
+        self.claimed: dict[tuple[str, int], str] = {}
+
+    async def _host(self, host_id: str) -> tuple[list[str], dict[str, str]]:
+        if host_id not in self.hub_paths:  # a host only in the DB (web-created)
+            from hil_controller.adapters.um_smart_hub import hub_usb_paths
+
+            cur = await self.db.execute(
+                "SELECT power_up_json, protected_usb_paths_json FROM hosts WHERE id=?",
+                (host_id,),
+            )
+            row = await cur.fetchone()
+            self.hub_paths[host_id] = hub_usb_paths(row[0]) if row else {}
+            self.protected[host_id] = (
+                normalise_protected(json.loads(row[1] or "[]")) if row else []
+            )
+        return self.protected.get(host_id, []), self.hub_paths[host_id]
+
+    async def seed(
+        self,
+        device: dict[str, Any],
+        runtime_values: dict[str, Any],
+        existing: dict[str, Any] | None,
+    ) -> str | None:
+        hub_host = str(runtime_values.get("hub_host_id") or device.get("host_id") or "")
+        protected, hub_paths = await self._host(hub_host)
+        value = _seed_power_hub(
+            device,
+            runtime_values.get("hub_port_path"),
+            existing,
+            hub_paths=hub_paths,
+            protected=protected,
+            claimed=self.claimed,
+        )
+        if value:
+            hub = json.loads(value)
+            self.claimed[(hub["url"], int(hub["port"]))] = str(device.get("id"))
+        return value
+
+
 def _seed_power_hub(
-    device: dict[str, Any], hub_port_path: str | None, existing: dict[str, Any] | None = None
+    device: dict[str, Any],
+    hub_port_path: str | None,
+    existing: dict[str, Any] | None = None,
+    *,
+    hub_paths: dict[str, str] | None = None,
+    protected: list[str] | None = None,
+    claimed: dict[tuple[str, int], str] | None = None,
 ) -> str | None:
     """``power_hub`` as stored JSON; an invalid one is logged and not seeded.
 
-    The Smart USB Hub's controller port (port 0 / USB port 1) and a port that
-    does not match ``hub_port_path`` are refused here as well as in the API, so
-    a YAML typo can never point power at the hub's own ESP32-S3.
+    The Smart USB Hub's controller port (port 0 / USB port 1), a hub not
+    declared on the device's USB host (``power_up.after_channels`` um-hub step),
+    a ``hub_port_path`` that is not that hub's ``usb_path`` + ``.{port + 1}``,
+    a protected path, and a ``{url, port}`` another device already claimed are
+    refused here as well as in the API. The device itself is still seeded, with
+    no ``power_hub``: its power switch then refuses to run (fail closed).
 
     ``hub_port_path`` is runtime-preserved, so a DUT moved by PATCH (new path +
     new ``power_hub``) without ``POST /v1/topology/save`` would otherwise meet
@@ -402,17 +470,30 @@ def _seed_power_hub(
     """
     from hil_controller.adapters.um_smart_hub import device_power_hub, validate_device_power
 
-    try:
+    def _validate(value: Any) -> dict[str, Any] | None:
         hub = validate_device_power(
-            device.get("power_control"), device.get("power_hub"), hub_port_path=hub_port_path
+            device.get("power_control"),
+            value,
+            hub_port_path=hub_port_path,
+            protected_paths=protected or (),
+            hub_paths=hub_paths if hub_paths is not None else {},
         )
+        if hub and claimed is not None:
+            other = claimed.get((hub["url"], int(hub["port"])))
+            if other and other != str(device.get("id")):
+                raise ValueError(
+                    f"um-hub {hub['url']} port {hub['port']} is already the power of "
+                    f"device {other}"
+                )
+        return hub
+
+    try:
+        hub = _validate(device.get("power_hub"))
     except ValueError as exc:
         live = device_power_hub(existing) if existing else None
         if live is not None:
             try:
-                kept = validate_device_power(
-                    device.get("power_control"), live, hub_port_path=hub_port_path
-                )
+                kept = _validate(live)
             except ValueError:
                 kept = None
             if kept:

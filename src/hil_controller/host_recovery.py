@@ -1207,7 +1207,10 @@ PowerUpHook = Callable[..., Awaitable[Any]]
 #:       after_channels:
 #:         - {type: <registered name>, ...step config...}
 #:
-#: An unknown type is logged and reported as skipped; it never fails the pass.
+#: A step that raises is recorded as ``failed: ...`` and retried by the next
+#: pass; an unknown type is recorded as skipped. Either one on the LAST pass
+#: makes the power-up fail (:attr:`PowerUpResult.ok`): a configured step that
+#: never succeeded must not be reported as a good power-up.
 POWER_UP_HOOKS: dict[str, PowerUpHook] = {}
 
 
@@ -1238,8 +1241,19 @@ class PowerUpResult:
     nodes: dict[str, bool] = field(default_factory=dict)
 
     @property
+    def failed_hooks(self) -> list[str]:
+        """``after_channels`` steps whose last pass did not end ``ok``.
+
+        An earlier pass may fail (a smart hub still booting) as long as the last
+        one succeeds."""
+        last: dict[str, dict[str, Any]] = {}
+        for h in self.hooks:
+            last[str(h.get("type"))] = h
+        return [f"{t} ({h.get('status')})" for t, h in last.items() if h.get("status") != "ok"]
+
+    @property
     def ok(self) -> bool:
-        return self.came_back and not self.missing_hubs
+        return self.came_back and not self.missing_hubs and not self.failed_hooks
 
     def __bool__(self) -> bool:
         return self.ok
@@ -1258,9 +1272,13 @@ class PowerUpResult:
                 )
             else:
                 parts.append(f"hubs {', '.join(self.expected_hubs)} enumerated")
-        skipped = [h["type"] for h in self.hooks if h.get("status") != "ok"]
-        if skipped:
-            parts.append(f"after_channels step(s) not run: {', '.join(skipped)}")
+        failed = self.failed_hooks
+        if failed:
+            parts.append(f"after_channels step(s) FAILED: {', '.join(failed)}")
+        else:
+            retried = sorted({h["type"] for h in self.hooks if h.get("status") != "ok"})
+            if retried:
+                parts.append(f"after_channels step(s) ok after a retry: {', '.join(retried)}")
         if self.refused:
             parts.append(f"refused: {'; '.join(self.refused)}")
         return "; ".join(parts)
@@ -1288,7 +1306,9 @@ async def _run_after_channels(
     host_id: str | None,
     pass_no: int,
     report: list[dict[str, Any]] | None,
-) -> None:
+) -> bool:
+    """Run every step for pass *pass_no*; True when all of them ran ``ok``."""
+    all_ok = True
     for step in steps:
         stype = str((step or {}).get("type") or "")
         hook = POWER_UP_HOOKS.get(stype)
@@ -1299,6 +1319,7 @@ async def _run_after_channels(
                 pass_no, stype,
             )
             entry["status"] = "skipped: no handler registered"
+            all_ok = False
         else:
             try:
                 await hook(transport, dict(step), host_id=host_id, pass_no=pass_no)
@@ -1306,8 +1327,10 @@ async def _run_after_channels(
             except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
                 log.warning("power-up pass %d: after_channels %s failed: %s", pass_no, stype, exc)
                 entry["status"] = f"failed: {exc}"
+                all_ok = False
         if report is not None:
             report.append(entry)
+    return all_ok
 
 
 async def cascade_power_up(
@@ -1348,7 +1371,7 @@ async def cascade_power_up(
                 await transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(ch)}"])
             except Exception as exc:  # noqa: BLE001 — keep going; the next pass retries
                 log.warning("power-up pass %d: turn_on ch %s failed: %s", n, ch, exc)
-        await _run_after_channels(
+        hooks_ok = await _run_after_channels(
             transport, after_channels, host_id=host_id, pass_no=n, report=report
         )
         tree: frozenset[str] = frozenset()
@@ -1381,7 +1404,9 @@ async def cascade_power_up(
         snapshots.append(snap)
         log.warning("power-up pass %d: %d USB devices%s", n, len(snap),
                     "" if changed else " (unchanged)")
-        if n >= min_passes and not changed:
+        # A failed after_channels step (e.g. the smart hub still booting) gets
+        # another pass even when the tree is stable, up to max_passes.
+        if n >= min_passes and not changed and hooks_ok:
             break
     return snapshots
 

@@ -10,7 +10,10 @@ Served through ``httpx.MockTransport``. Models what the controller relies on:
 - every other hub endpoint exists too (all-port switch, S3 USB, reboot,
   settings), so a test can prove the controller never calls them;
 - failure injection: ``fail_status`` (HTTP error) and ``timeout`` (transport
-  timeout) for every request.
+  timeout) for every request;
+- the hub's power rails: ``main5v`` / ``upstream5v`` (reported in
+  ``/api/status`` and ``/api/hub``); with main 5 V absent an enabled port's LED
+  state is ``pink`` / ``pinkpulse`` and it reads 0 V, as on the real hub.
 
 ``calls`` records ``(method, path, params)`` for every request.
 """
@@ -57,6 +60,8 @@ class FakeUmHub:
         #: POST /api/port applies the switch, then the reply is lost (timeout).
         self.timeout_after_apply = False
         self.s3_usb_connected = True
+        self.main5v = True
+        self.upstream5v = True
         self.uptime_s = 366
         self.calls: list[tuple[str, str, dict[str, str]]] = []
         self.on_switch = on_switch
@@ -64,10 +69,12 @@ class FakeUmHub:
     # ------------------------------------------------------------------ #
     def _port(self, n: int, *, status_names: bool = False, detail: bool = False) -> dict:
         on = self.enabled[n]
-        volts = 4.86 if on else 0.0
-        ma = 50.0 if on and self.occupied[n] else 0.0
+        volts = 4.86 if on and self.main5v else 0.0
+        ma = 50.0 if on and self.main5v and self.occupied[n] else 0.0
         if self.fault[n]:
             state = "fault"
+        elif on and not self.main5v:
+            state = "pink" if self.occupied[n] else "pinkpulse"
         elif on:
             state = "green" if self.occupied[n] else "pulse"
         else:
@@ -97,8 +104,8 @@ class FakeUmHub:
             "fw": "2.3.0",
             "rst": "POWERON",
             "uptime_s": self.uptime_s,
-            "main5v": True,
-            "upstream5v": True,
+            "main5v": self.main5v,
+            "upstream5v": self.upstream5v,
             "s3_usb_connected": self.s3_usb_connected,
             "ports": [self._port(n, status_names=True) for n in range(1, 7)],
         }
@@ -109,7 +116,7 @@ class FakeUmHub:
             "fw": "2.3.0",
             "uptime_s": self.uptime_s,
             "reset_reason": "POWERON",
-            "power": {"main_5v": True, "upstream_5v": True},
+            "power": {"main_5v": self.main5v, "upstream_5v": self.upstream5v},
             "s3_usb_connected": self.s3_usb_connected,
             "ports_summary": {"count": 6, "powered": sum(self.enabled.values())},
         }

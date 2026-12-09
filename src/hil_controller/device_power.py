@@ -9,7 +9,11 @@ safety checks whatever powers the DUT:
 - ``bridge-port`` / ``bridge-port:force``: an esp-usbip-bridge hub port, with
   the bridge's reported port power as read-back;
 - ``solenoid``: the DUT's MCP23017 solenoid channel (no read-back: the latch
-  state is not observable, only the DUT's enumeration is).
+  state is not observable, only the DUT's enumeration is). The adapter is
+  built through :func:`~hil_controller.adapters.solenoid_hub.solenoid_hub_for_host`
+  with the host's ``hub_feed_channels``, and a device whose channel feeds a
+  whole hub (rpi-hil003 ch0, the Smart USB Hub's supply) is refused outright:
+  switching it would cut every board behind that hub, and the hub itself.
 
 Only ever one device's own port. There is no bulk on/off here, and nothing
 that touches a hub's controller port. Every action is written to the audit log
@@ -29,6 +33,7 @@ from hil_controller.adapters.um_smart_hub import (
     UmHubPortPower,
     db_audit,
     port_power_for_device,
+    rails_problem,
     uses_um_hub_power,
 )
 
@@ -62,7 +67,7 @@ class DevicePower:
             hub = self.impl
             try:
                 port = await hub.read()
-                out.update(readable=True, powered=bool(port.get("enabled")), port=port)
+                out.update(readable=True, powered=False, port=port)
             except UmHubError as exc:
                 out["error"] = str(exc)
                 return out
@@ -70,10 +75,19 @@ class DevicePower:
                 info = await hub.client.hub()
                 out["hub"] = {
                     k: info.get(k)
-                    for k in ("name", "fw", "uptime_s", "reset_reason", "s3_usb_connected")
+                    for k in (
+                        "name", "fw", "uptime_s", "reset_reason", "s3_usb_connected", "power",
+                    )
                 }
             except UmHubError as exc:
                 out["hub_error"] = str(exc)
+                info = None
+            # ``enabled`` is the switch, not power: with the hub's main or
+            # upstream 5 V absent an enabled port is dead (fw docs, LED pink).
+            rails = rails_problem(info) if info is not None else "hub rails unreadable"
+            if port.get("enabled") and rails:
+                out["note"] = f"port enabled but not powered: {rails}"
+            out["powered"] = bool(port.get("enabled")) and not rails
             return out
         if self.kind == "bridge-port":
             from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, find_hub_port
@@ -125,14 +139,18 @@ class DevicePower:
             raise DevicePowerError(f"{type(exc).__name__}: {exc}") from exc
 
 
-def resolve_device_power(
+async def resolve_device_power(
     device: dict[str, Any],
     registry: Any,
     *,
     db_path: str = "",
     source: str = "manual",
 ) -> DevicePower:
-    """Pick the device's power backend. Raises :class:`NoPowerControlError` or ValueError."""
+    """Pick the device's power backend. Raises :class:`NoPowerControlError` or ValueError.
+
+    A solenoid backend needs ``db_path``: without it the host's hub feeds can't
+    be read, so the hub-feed guard would be silently off (refused instead).
+    """
     dev_id = str(device.get("id") or "")
     if uses_um_hub_power(device):
         hub = port_power_for_device(device, source=source, audit=db_audit(db_path))
@@ -164,9 +182,21 @@ def resolve_device_power(
         )
     if registry is None:
         raise NoPowerControlError("host registry not configured")
-    from hil_controller.adapters.solenoid_hub import SolenoidHubAdapter
+    if not db_path:
+        raise NoPowerControlError(
+            "solenoid power needs the controller DB (the host's hub_feed_channels); "
+            "refused rather than switching without the hub-feed guard"
+        )
+    from hil_controller.adapters.solenoid_hub import solenoid_hub_for_host
 
-    adapter = SolenoidHubAdapter(transport=registry.transport_for(hub_host_id))
+    adapter = await solenoid_hub_for_host(
+        db_path, hub_host_id, transport=registry.transport_for(hub_host_id)
+    )
+    if int(channel) in adapter.hub_feed_channels:
+        raise NoPowerControlError(
+            f"device {dev_id}: solenoid ch {channel} feeds a whole hub on {hub_host_id} "
+            "(hub_feed_channels); it is never switched by hand or by the controller"
+        )
     return DevicePower(
         "solenoid", f"solenoid ch {channel} on {hub_host_id}", dev_id, adapter, int(channel)
     )

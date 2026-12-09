@@ -8,6 +8,12 @@
 
 One device's own port per call: there is no bulk switch. A device with a
 running job is refused (409) unless ``force`` is set. Every action is audited.
+
+Switching is authorised like job submission: the token must allow the
+device's pool and carry ``trusted-firmware`` (the capability a firmware-bench
+job, which power-cycles its DUT, needs). ``force`` (interrupting another
+caller's running job) additionally needs the ``admin`` capability (the static
+token has every capability).
 """
 
 from __future__ import annotations
@@ -24,6 +30,31 @@ from hil_controller.queue.worker import TERMINAL_STATES
 
 router = APIRouter(tags=["power"])
 Auth = Annotated[Principal, Depends(require_auth)]
+
+#: Capability a token needs to switch power (same as a firmware-bench job).
+SWITCH_CAPABILITY = "trusted-firmware"
+#: Capability ``force`` needs on top (switching a device a running job holds).
+FORCE_CAPABILITY = "admin"
+
+
+def authorize_switch(auth: Principal, device: dict[str, Any], *, force: bool) -> None:
+    """403 unless *auth* may switch *device*'s power (and use ``force``)."""
+    pool = str(device.get("pool") or "public")
+    if not auth.allows_pool(pool):
+        raise HTTPException(
+            status_code=403, detail=f"Pool '{pool}' not allowed for this token"
+        )
+    if not auth.has_capability(SWITCH_CAPABILITY):
+        raise HTTPException(
+            status_code=403,
+            detail=f"switching device power requires {SWITCH_CAPABILITY} capability",
+        )
+    if force and not (auth.kind == "static" or auth.has_capability(FORCE_CAPABILITY)):
+        raise HTTPException(
+            status_code=403,
+            detail=f"force (switching a device a running job holds) requires "
+            f"{FORCE_CAPABILITY} capability or the static token",
+        )
 
 
 class PowerAction(BaseModel):
@@ -57,11 +88,11 @@ async def running_job(db_path: str, device_id: str) -> str | None:
     return row["id"] if row else None
 
 
-def _resolve(request: Request, device: dict[str, Any], source: str) -> Any:
+async def _resolve(request: Request, device: dict[str, Any], source: str) -> Any:
     from hil_controller.device_power import NoPowerControlError, resolve_device_power
 
     try:
-        return resolve_device_power(
+        return await resolve_device_power(
             device,
             getattr(request.app.state, "host_registry", None),
             db_path=request.app.state.db_path,
@@ -79,7 +110,7 @@ def _resolve(request: Request, device: dict[str, Any], source: str) -> Any:
 async def get_device_power(request: Request, device_id: str, _auth: Auth) -> dict[str, Any]:
     """The device's power backend and its read-back (read-only, switches nothing)."""
     device = await _device(request.app.state.db_path, device_id)
-    power = _resolve(request, device, "api:read")
+    power = await _resolve(request, device, "api:read")
     return {"device_id": device_id, **(await power.state())}
 
 
@@ -96,6 +127,7 @@ async def post_device_power(
 
     db_path: str = request.app.state.db_path
     device = await _device(db_path, device_id)
+    authorize_switch(auth, device, force=body.force)
     job = await running_job(db_path, device_id)
     if job and not body.force:
         raise HTTPException(
@@ -104,7 +136,7 @@ async def post_device_power(
             "switch it anyway",
         )
     source = f"api:{auth.subject or auth.kind}"
-    power = _resolve(request, device, source)
+    power = await _resolve(request, device, source)
     try:
         await power.act(body.action, off_s=body.off_s)
     except DevicePowerError as exc:

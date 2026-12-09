@@ -126,22 +126,56 @@ def _strand_parts(strand: dict[str, Any], key: str) -> Any:
     )
 
 
-def _power_hub_seed_form(device: dict[str, Any]) -> Any:
-    """What the seeder stores for a YAML ``power_hub`` (normalized url, int port;
-    None when invalid, since the seeder refuses it)."""
-    from hil_controller.adapters.um_smart_hub import validate_device_power
+def yaml_power_hub_forms(
+    topology: dict[str, Any], db_hosts: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """What the seeder stores for each YAML device's ``power_hub`` (normalized
+    url, int port; None when the seeder would refuse it), by device id.
 
-    try:
-        return validate_device_power(
-            device.get("power_control"),
-            device.get("power_hub"),
-            hub_port_path=device.get("hub_port_path"),
-        )
-    except ValueError:
-        return None
+    Mirrors the seeder: the hub must be declared on the device's USB host
+    (``power_up.after_channels`` um-hub step, from the YAML host or else the
+    DB's), the path must be that hub's ``usb_path`` + ``.{port + 1}``, and the
+    first YAML device to claim a ``{url, port}`` keeps it.
+    """
+    from hil_controller.adapters.um_smart_hub import hub_usb_paths, validate_device_power
+    from hil_controller.usb_protection import normalise_protected
+
+    hosts: dict[str, dict[str, Any]] = {
+        str(h.get("id")): h for h in db_hosts or [] if isinstance(h, dict)
+    }
+    hosts.update({str(h.get("id")): h for h in topology.get("hosts") or [] if isinstance(h, dict)})
+    claimed: dict[tuple[str, int], str] = {}
+    out: dict[str, Any] = {}
+    for d in topology.get("devices") or []:
+        if not isinstance(d, dict) or "id" not in d:
+            continue
+        host = hosts.get(str(d.get("hub_host_id") or d.get("host_id") or ""), {})
+        try:
+            hub = validate_device_power(
+                d.get("power_control"),
+                d.get("power_hub"),
+                hub_port_path=d.get("hub_port_path"),
+                protected_paths=normalise_protected(host.get("protected_usb_paths")),
+                hub_paths=hub_usb_paths(host.get("power_up")),
+            )
+        except ValueError:
+            hub = None
+        if hub:
+            key = (hub["url"], int(hub["port"]))
+            if key in claimed:
+                hub = None
+            else:
+                claimed[key] = str(d["id"])
+        out[str(d["id"])] = hub
+    return out
 
 
-def _row_diff(section: str, db_row: dict[str, Any], yaml_row: dict[str, Any]) -> dict[str, Any]:
+def _row_diff(
+    section: str,
+    db_row: dict[str, Any],
+    yaml_row: dict[str, Any],
+    power_hubs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for field, default in SEEDED_FIELDS[section].items():
         if section == "strands" and field in ("components", "routes"):
@@ -154,7 +188,7 @@ def _row_diff(section: str, db_row: dict[str, Any], yaml_row: dict[str, Any]) ->
             if section == "devices" and field == "host_id":
                 yaml_v = _norm(yaml_row.get("host_id"))
             if section == "devices" and field == "power_hub":
-                yaml_v = _norm(_power_hub_seed_form(yaml_row))
+                yaml_v = _norm((power_hubs or {}).get(str(yaml_row.get("id"))))
         if db_v != yaml_v:
             out[field] = {"db": db_v, "yaml": yaml_v}
     return out
@@ -164,6 +198,7 @@ def compute_drift(db_export: dict[str, Any], topology: dict[str, Any] | None) ->
     """Diff a :func:`build_export_dict` result against parsed topology YAML."""
     topology = topology or {}
     items: list[dict[str, Any]] = []
+    power_hubs = yaml_power_hub_forms(topology, db_export.get("hosts"))
     for section in SEEDED_FIELDS:
         db_rows = {r["id"]: r for r in db_export.get(section) or []}
         yaml_rows = {r["id"]: r for r in topology.get(section) or [] if "id" in r}
@@ -171,7 +206,7 @@ def compute_drift(db_export: dict[str, Any], topology: dict[str, Any] | None) ->
             if rid not in yaml_rows:
                 items.append({"section": section, "id": rid, "change": "db_only", "fields": {}})
                 continue
-            fields = _row_diff(section, db_row, yaml_rows[rid])
+            fields = _row_diff(section, db_row, yaml_rows[rid], power_hubs)
             if fields:
                 items.append(
                     {"section": section, "id": rid, "change": "reverted_on_restart",

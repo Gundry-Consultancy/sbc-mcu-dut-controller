@@ -1040,6 +1040,7 @@ async def create_device(
         power_hub_json = await _form_power_hub(
             db_path, power_control, power_hub_url, power_hub_port,
             hub_port_path=hub_port_path, hub_host_id=hub_host_id or host_id,
+            device_id=id,
         )
     except ValueError as exc:
         return _tr(
@@ -1182,6 +1183,7 @@ async def _form_power_hub(
     *,
     hub_port_path: str,
     hub_host_id: str,
+    device_id: str = "",
 ) -> str | None:
     """The form's Smart USB Hub fields as ``power_hub_json`` (None unless um-hub).
 
@@ -1189,7 +1191,8 @@ async def _form_power_hub(
     ESP32-S3 (port 0 / USB port 1), ``hub_port_path`` = USB port n+1.
     """
     from hil_controller.adapters.um_smart_hub import (
-        host_protected_usb_paths,
+        host_power_context,
+        um_hub_port_claimant,
         validate_device_power,
     )
 
@@ -1199,11 +1202,24 @@ async def _form_power_hub(
         hub = {"url": url.strip(), "port": port.strip() or None}
     if pc != "um-hub":
         hub = None  # the hub fields only mean something for um-hub
-    async with get_db(db_path) as db:
-        protected = await host_protected_usb_paths(db, hub_host_id)
+    protected, hub_paths = await host_power_context(db_path, hub_host_id)
     value = validate_device_power(
-        pc, hub, hub_port_path=hub_port_path or None, protected_paths=protected
+        pc,
+        hub,
+        hub_port_path=hub_port_path or None,
+        protected_paths=protected,
+        hub_paths=hub_paths,
     )
+    if value:
+        async with get_db(db_path) as db:
+            other = await um_hub_port_claimant(
+                db, value["url"], value["port"], exclude_id=device_id or None
+            )
+        if other:
+            raise ValueError(
+                f"um-hub {value['url']} port {value['port']} is already the power of "
+                f"device {other}"
+            )
     return json.dumps(value) if value else None
 
 
@@ -1254,6 +1270,7 @@ async def update_device(
             power_hub_json = await _form_power_hub(
                 db_path, power_control, power_hub_url, power_hub_port,
                 hub_port_path=hub_port_path, hub_host_id=hub_host_id or host_id,
+                device_id=device_id,
             )
         except ValueError as exc:
             async with get_db(db_path) as db:
@@ -4922,9 +4939,21 @@ async def _solenoid_for_device(request: Request, device_id: str):
     return (hub, int(channel), hub_host_id), None
 
 
-async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLResponse:
+async def _port_power_action(
+    request: Request, device: dict, verb: str, principal: Any = None
+) -> HTMLResponse:
     """UI on/off/cycle for a ``power_control`` device (um-hub or bridge-port)."""
-    from hil_controller.api.power import running_job
+    from fastapi import HTTPException as _HTTPException
+
+    from hil_controller.api.power import authorize_switch, running_job
+
+    if principal is not None:
+        try:
+            authorize_switch(principal, device, force=False)
+        except _HTTPException as exc:
+            return _bench_result_panel(
+                ok=False, title="Not allowed", body_html=html.escape(str(exc.detail))
+            )
     from hil_controller.device_power import (
         DevicePowerError,
         NoPowerControlError,
@@ -4944,7 +4973,7 @@ async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLR
             ),
         )
     try:
-        power = resolve_device_power(
+        power = await resolve_device_power(
             device,
             getattr(request.app.state, "host_registry", None),
             db_path=db_path,
@@ -4975,13 +5004,15 @@ async def _port_power_action(request: Request, device: dict, verb: str) -> HTMLR
 
 async def _solenoid_action(request, device_id, hil_token, verb):
     """Shared handler for the on/off/cycle solenoid UI buttons."""
-    if not (await _check_web_token(request, hil_token)):
+    principal = await _check_web_token(request, hil_token)
+    if not principal:
         return _login_redirect()
     device = await _device_row(request.app.state.db_path, device_id)
     if device is not None and device.get("power_control"):
         # Smart USB Hub / bridge port: the shared manual-power path (read-back,
-        # controller-port guard, audit), same as POST /v1/devices/{id}/power.
-        return await _port_power_action(request, device, verb)
+        # controller-port guard, audit, pool/capability check), same as
+        # POST /v1/devices/{id}/power.
+        return await _port_power_action(request, device, verb, principal)
     got, err = await _solenoid_for_device(request, device_id)
     if err is not None:
         return err

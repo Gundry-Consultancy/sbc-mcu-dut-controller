@@ -34,10 +34,16 @@ Safety rules enforced here, before any request is sent:
 - When the device's ``hub_port_path`` is known its last segment must be
   ``n + 1``; this also rejects the hub's built-in ports (.8 LAN, .9 card
   reader, .10 CH347), which have no API port.
+- Where the device is configured (topology seed, PATCH, web form) the whole
+  path must be the hub's own USB path plus ``.{n + 1}``. The hub's path is
+  declared once, on the host, in its power-up cascade step
+  (``power_up.after_channels: [{type: um-hub, url, usb_path}]``), and no two
+  devices may claim the same ``{url, port}``.
 - ``POST /api/port`` answers 200 and switches nothing for a malformed query,
   so a switch only counts as done when the read-back ``enabled`` matches the
   request; otherwise :class:`UmHubError` is raised and no state change is
-  claimed.
+  claimed. An ON also needs the hub's ``main5v`` and ``upstream5v`` rails
+  (same reply): ``enabled`` with main 5 V absent is a dead port (LED pink).
 
 Every switch is logged (``log.warning``) and handed to an optional async
 ``audit`` callable (see :func:`db_audit`), success or failure.
@@ -72,6 +78,14 @@ ALLOWED_POST_PATHS = frozenset({"/api/port"})
 
 #: Audit-log event written for every switch attempt.
 AUDIT_EVENT = "power.um_hub.switch"
+
+#: ``power_up.after_channels`` step type of the host cascade's Smart USB Hub
+#: step (registered by :func:`register_um_hub_power_up_hook`). Its config also
+#: declares the hub: ``{type: um-hub, url: http://<hub>, usb_path: 1-1.1.1}``.
+POWER_UP_STEP = "um-hub"
+
+#: Port LED states meaning "enabled but no main 5 V" (fw ``rest_api.md``).
+NO_MAIN_5V_STATES = frozenset({"pink", "pinkpulse"})
 
 AuditFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -135,13 +149,103 @@ def check_hub_port_path(n: int, hub_port_path: str | None) -> None:
         )
 
 
-def check_protected_paths(hub_port_path: str | None, protected: Iterable[str]) -> None:
-    """Refuse a device whose ``hub_port_path`` is a host-protected USB path."""
+def check_hub_parent(n: int, hub_port_path: str | None, hub_usb_path: str) -> None:
+    """``hub_port_path`` must be exactly the hub's ``usb_path`` + ``.{n + 1}``.
+
+    The last segment alone proves nothing (``1-1.4`` on another hub also ends
+    ``.4``); with the full path a device on a different hub can never be bound
+    to this hub's port and switch another board's power.
+    """
     path = (hub_port_path or "").strip()
-    if path and path in {str(p).strip() for p in protected}:
-        raise UmHubForbiddenPortError(
-            f"hub_port_path {path} is a protected USB path on this host (never switched)"
+    want = f"{hub_usb_path.strip()}.{n + 1}"
+    if not path:
+        raise ValueError(
+            f"power_control um-hub needs hub_port_path (expected {want} for port {n})"
         )
+    if path != want:
+        raise UmHubForbiddenPortError(
+            f"hub_port_path {path} is not USB port {n + 1} of the Smart USB Hub at "
+            f"{hub_usb_path} (expected {want}; API n = USB port - 1)"
+        )
+
+
+def check_protected_paths(hub_port_path: str | None, protected: Iterable[str]) -> None:
+    """Refuse a device whose ``hub_port_path`` is a host-protected USB path
+    (exact busid or the same port chain, as everywhere else: ``usb_protection``)."""
+    from hil_controller.usb_protection import protected_hit
+
+    path = (hub_port_path or "").strip()
+    hit = protected_hit(path, [str(p).strip() for p in protected]) if path else None
+    if hit:
+        raise UmHubForbiddenPortError(
+            f"hub_port_path {path} is a protected USB path on this host ({hit}; never switched)"
+        )
+
+
+def hub_usb_paths(power_up: Any) -> dict[str, str]:
+    """``{hub base url: hub usb_path}`` declared by a host's ``power_up``.
+
+    Read from its ``after_channels`` steps of type :data:`POWER_UP_STEP`
+    (``{type: um-hub, url, usb_path}``). *power_up* may be the topology mapping
+    or the DB's ``power_up_json`` string. Steps without both keys are skipped.
+    """
+    if isinstance(power_up, str):
+        try:
+            power_up = json.loads(power_up)
+        except ValueError:
+            return {}
+    if not isinstance(power_up, dict):
+        return {}
+    out: dict[str, str] = {}
+    for step in power_up.get("after_channels") or []:
+        if not isinstance(step, dict) or str(step.get("type") or "") != POWER_UP_STEP:
+            continue
+        url, usb_path = step.get("url"), str(step.get("usb_path") or "").strip()
+        if not url or not usb_path:
+            continue
+        try:
+            out[hub_base_url(str(url))] = usb_path
+        except ValueError:
+            continue
+    return out
+
+
+def check_hub_declared(url: str, hub_paths: dict[str, str]) -> str:
+    """The declared ``usb_path`` of the hub at *url*, or raise."""
+    base = hub_base_url(url)
+    if base not in hub_paths:
+        raise ValueError(
+            f"Smart USB Hub {base} is not declared on this device's USB host: add "
+            f"{{type: {POWER_UP_STEP}, url: {base}, usb_path: <the hub's USB path>}} to "
+            "the host's power_up.after_channels"
+        )
+    return hub_paths[base]
+
+
+async def um_hub_port_claimant(
+    db: Any, url: str, port: int, *, exclude_id: str | None = None
+) -> str | None:
+    """The id of another device already powered from ``{url, port}``, else None."""
+    base = hub_base_url(url)
+    async with db.execute(
+        "SELECT id, power_hub_json FROM devices WHERE LOWER(COALESCE(power_control, '')) = ?",
+        (POWER_CONTROL_UM_HUB,),
+    ) as cur:
+        rows = [dict(r) for r in await cur.fetchall()]
+    for r in rows:
+        if exclude_id is not None and r["id"] == exclude_id:
+            continue
+        hub = device_power_hub(r)
+        if not hub:
+            continue
+        try:
+            if hub_base_url(str(hub.get("url") or hub.get("host") or "")) == base and int(
+                hub.get("port")
+            ) == int(port):
+                return str(r["id"])
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def normalize_power_hub(
@@ -149,10 +253,14 @@ def normalize_power_hub(
     *,
     hub_port_path: str | None = None,
     protected_paths: Iterable[str] = (),
+    hub_paths: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate a ``power_hub`` mapping and return ``{"url": ..., "port": n}``.
 
     Accepts ``{"url": ..., "port": n}`` (``host`` is an alias of ``url``).
+    With ``hub_paths`` (:func:`hub_usb_paths` of the device's USB host; every
+    configuration path passes it) the hub must be declared there and
+    ``hub_port_path`` must be its ``usb_path`` + ``.{n + 1}``.
     Raises :class:`ValueError` (or its subclass
     :class:`UmHubForbiddenPortError`) with an operator-readable message.
     """
@@ -171,6 +279,8 @@ def normalize_power_hub(
         raise ValueError("power_hub.port is required (API port 1..6 = USB port 2..7)")
     port = check_port(value.get("port"))
     check_hub_port_path(port, hub_port_path)
+    if hub_paths is not None:
+        check_hub_parent(port, hub_port_path, check_hub_declared(url, hub_paths))
     check_protected_paths(hub_port_path, protected_paths)
     return {"url": url, "port": port}
 
@@ -181,6 +291,7 @@ def validate_device_power(
     *,
     hub_port_path: str | None = None,
     protected_paths: Iterable[str] = (),
+    hub_paths: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Cross-field check of a device's merged power fields.
 
@@ -194,36 +305,37 @@ def validate_device_power(
         if not has_hub:
             raise ValueError("power_control um-hub needs power_hub: {url, port}")
         return normalize_power_hub(
-            power_hub, hub_port_path=hub_port_path, protected_paths=protected_paths
+            power_hub,
+            hub_port_path=hub_port_path,
+            protected_paths=protected_paths,
+            hub_paths=hub_paths,
         )
     if has_hub:
         raise ValueError("power_hub is only used with power_control: um-hub")
     return None
 
 
-async def host_protected_usb_paths(db: Any, host_id: str | None) -> list[str]:
-    """The host's ``protected_usb_paths`` (USB paths never switched or reset).
+async def host_power_context(
+    db_path: str, host_id: str | None
+) -> tuple[list[str], dict[str, str]]:
+    """``(protected_usb_paths, hub_usb_paths)`` of *host_id* from the DB, for
+    validating a device's ``power_hub`` (both empty for an unknown host)."""
+    from hil_controller.usb_protection import host_protected_usb_paths
 
-    Read defensively with ``SELECT *`` so this works before and after the host
-    column exists (it arrives with the host hub-feed work, #45): a host with no
-    such column or value protects nothing extra. The Smart USB Hub's own
-    controller port is refused regardless (:func:`check_hub_port_path`).
-    """
-    if not host_id:
-        return []
-    async with db.execute("SELECT * FROM hosts WHERE id = ?", (host_id,)) as cur:
-        row = await cur.fetchone()
-    if row is None:
-        return []
-    r = dict(row)
-    raw = r.get("protected_usb_paths_json", r.get("protected_usb_paths"))
-    if not raw:
-        return []
-    try:
-        value = json.loads(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        return []
-    return [str(v) for v in value] if isinstance(value, list) else []
+    protected = await host_protected_usb_paths(db_path, host_id)
+    paths: dict[str, str] = {}
+    if db_path and host_id:
+        from hil_controller.db.connection import get_db
+
+        try:
+            async with get_db(db_path) as db:
+                cur = await db.execute("SELECT power_up_json FROM hosts WHERE id=?", (host_id,))
+                row = await cur.fetchone()
+        except Exception:  # noqa: BLE001 — an old DB without the column
+            row = None
+        if row is not None:
+            paths = hub_usb_paths(row["power_up_json"])
+    return protected, paths
 
 
 def device_power_hub(device: dict[str, Any]) -> dict[str, Any] | None:
@@ -259,6 +371,27 @@ def _norm_port(entry: dict[str, Any]) -> dict[str, Any]:
     if "mon" in out and "monitor" not in out:
         out["monitor"] = out.pop("mon")
     return out
+
+
+def rails_problem(body: Any) -> str | None:
+    """Why the hub's ports are not actually powered, else None.
+
+    Reads ``main5v`` / ``upstream5v`` (``/api/status``, the ``POST /api/port``
+    reply) or ``power.main_5v`` / ``power.upstream_5v`` (``/api/hub``). A
+    missing field counts as absent: only a reported ``true`` proves power.
+    """
+    if not isinstance(body, dict):
+        return "no hub status"
+    power = body.get("power") if isinstance(body.get("power"), dict) else {}
+    main = body.get("main5v", power.get("main_5v"))
+    upstream = body.get("upstream5v", power.get("upstream_5v"))
+    missing = [
+        name for name, value in (("main 5V", main), ("upstream 5V", upstream))
+        if value is not True
+    ]
+    if missing:
+        return f"hub reports {' and '.join(missing)} absent"
+    return None
 
 
 def _find_port(body: Any, n: int) -> dict[str, Any] | None:
@@ -353,6 +486,16 @@ class UmSmartHubClient:
                 f"POST {self.base_url}/api/port n={n} on={int(on)}: read-back says "
                 f"enabled={entry.get('enabled')} (the hub did not apply the switch)"
             )
+        if on:
+            # enabled is the switch, not power: the reply's rails must be up too.
+            problem = rails_problem(body)
+            if problem is None and str(entry.get("state") or "") in NO_MAIN_5V_STATES:
+                problem = f"port LED state {entry.get('state')} (no main 5V)"
+            if problem:
+                raise UmHubError(
+                    f"POST {self.base_url}/api/port n={n} on=1: port enabled but not "
+                    f"powered: {problem} (infra error, not a test verdict)"
+                )
         return entry
 
 
@@ -642,11 +785,15 @@ def port_power_for_device(
 # --------------------------------------------------------------------------- #
 
 
-async def um_hub_ports_for_host(db_path: str, host_id: str) -> list[dict[str, Any]]:
+async def um_hub_ports_for_host(
+    db_path: str, host_id: str, *, hub_paths: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """The host's um-hub DUT ports: ``[{device_id, url, port}]`` sorted by url, port.
 
     A device belongs to the host whose USB it is on (``hub_host_id``, else
     ``host_id``). Rows with an invalid ``power_hub`` are skipped with a warning.
+    With ``hub_paths`` only hubs declared there are returned, and each device's
+    ``hub_port_path`` must be that hub's ``usb_path`` + ``.{n + 1}``.
     """
     from hil_controller.db.connection import get_db
 
@@ -661,7 +808,9 @@ async def um_hub_ports_for_host(db_path: str, host_id: str) -> list[dict[str, An
     for r in rows:
         try:
             cfg = normalize_power_hub(
-                device_power_hub(r) or {}, hub_port_path=r.get("hub_port_path")
+                device_power_hub(r) or {},
+                hub_port_path=r.get("hub_port_path"),
+                hub_paths=hub_paths,
             )
         except ValueError as exc:
             log.warning("um-hub: device %s skipped, bad power_hub: %s", r.get("id"), exc)
@@ -729,8 +878,9 @@ async def um_hub_power_up(
     device_id}]``), switched in the given order. Each pass reads every hub's
     ports once, then sends ``on=1`` only to ports that read **disabled**, so an
     already-on port is never touched. It never switches anything off and never
-    uses the all-port endpoint. A port that cannot be read or switched is
-    logged (and audited) and retried on the next pass. Returns one entry per
+    uses the all-port endpoint. A port that cannot be read or switched, or a
+    hub whose main / upstream 5 V is absent (``/api/hub``), is an error for the
+    pass; ports are retried on the next pass. Returns one entry per
     pass: ``{"pass", "switched": [...], "errors": [...]}``.
     """
     results: list[dict[str, Any]] = []
@@ -743,10 +893,15 @@ async def um_hub_power_up(
             if url in states:
                 continue
             try:
+                hub_client = UmSmartHubClient(url, client=client)
                 states[url] = {
-                    int(e["n"]): bool(e.get("enabled"))
-                    for e in await UmSmartHubClient(url, client=client).ports()
+                    int(e["n"]): bool(e.get("enabled")) for e in await hub_client.ports()
                 }
+                # An enabled port is only powered with the hub's rails up; a
+                # port already on but dead is an error, not "nothing to do".
+                problem = rails_problem(await hub_client.hub())
+                if problem:
+                    errors.append(f"{url}: ports not powered: {problem}")
             except UmHubError as exc:
                 errors.append(f"{url}: read failed: {exc}")
                 log.warning("um-hub power-up pass %d: %s read failed: %s", p, url, exc)
@@ -784,19 +939,64 @@ async def um_hub_cascade_step(
     *,
     passes: int = 2,
     settle_s: float = 2.0,
+    step: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """The host power-up cascade's Smart USB Hub step (register as an after-channels hook).
+    """The host power-up cascade's Smart USB Hub step (see :func:`make_um_hub_power_up_hook`).
 
     Runs once the host's solenoid channels (which feed the hub) are on: every
     ``um-hub`` device port of ``host_id`` is switched ON in hub/port order,
     ``passes`` times, only where it reads off (:func:`um_hub_power_up`).
     Audited as ``power.um_hub.switch`` with source ``power-up``. A host with no
-    ``um-hub`` devices is a no-op.
+    ``um-hub`` devices is a no-op. With a ``step`` (``{type: um-hub, url,
+    usb_path}``) only that hub's ports are switched, and only devices whose
+    ``hub_port_path`` is under its ``usb_path``.
     """
-    ports = await um_hub_ports_for_host(db_path, host_id)
+    hub_paths = hub_usb_paths({"after_channels": [step]}) if step else None
+    if step is not None and not hub_paths:
+        raise ValueError(
+            f"power_up.after_channels {POWER_UP_STEP} step needs url and usb_path: {step}"
+        )
+    ports = await um_hub_ports_for_host(db_path, host_id, hub_paths=hub_paths)
+    if hub_paths:
+        ports = [p for p in ports if p["url"] in hub_paths]
     if not ports:
         return []
     return await um_hub_power_up(
         ports, passes=passes, settle_s=settle_s, source=f"power-up:{host_id}",
         audit=db_audit(db_path),
     )
+
+
+def make_um_hub_power_up_hook(db_path: str) -> Callable[..., Awaitable[list[dict[str, Any]]]]:
+    """The ``after_channels`` handler for ``{type: um-hub, url, usb_path}`` steps.
+
+    :mod:`hil_controller.host_recovery` calls it as ``await hook(transport,
+    step, host_id=..., pass_no=...)`` once per cascade pass; the cascade itself
+    loops, so each call is one pass (``passes=1``, no settle of its own). Any
+    read or switch error raises (:class:`UmHubError`), so the pass is recorded
+    as failed and a power-up whose last pass failed is not ``ok``.
+    """
+
+    async def _hook(
+        transport: Any, step: dict[str, Any], *, host_id: str | None, pass_no: int
+    ) -> list[dict[str, Any]]:
+        del transport  # the hub is driven over HTTP, not the host's shell
+        if not host_id:
+            raise UmHubError("um-hub power-up step needs the host id")
+        results = await um_hub_cascade_step(
+            db_path, host_id, passes=1, settle_s=0.0, step=step
+        )
+        errors = [e for r in results for e in r.get("errors") or []]
+        if errors:
+            raise UmHubError(f"um-hub power-up pass {pass_no}: {'; '.join(errors)}")
+        return results
+
+    return _hook
+
+
+def register_um_hub_power_up_hook(db_path: str) -> None:
+    """Register :func:`make_um_hub_power_up_hook` for :data:`POWER_UP_STEP` steps."""
+    from hil_controller.host_recovery import register_power_up_hook
+
+    register_power_up_hook(POWER_UP_STEP, make_um_hub_power_up_hook(db_path))
+

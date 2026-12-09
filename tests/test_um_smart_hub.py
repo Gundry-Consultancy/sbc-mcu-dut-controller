@@ -437,6 +437,10 @@ TOPO = f"""\
 hosts:
   - id: rpi-hil003
     addr: 192.168.1.180
+    power_up:
+      mode: cascade
+      after_channels:
+      - {{type: um-hub, url: {BASE_URL}, usb_path: "1-1.1.1"}}
 devices:
   - id: mcu-c5
     host_id: rpi-hil003
@@ -794,3 +798,280 @@ async def test_job_teardown_turns_back_on_a_port_found_on(hub, no_sleep):
     hub._switch = real_switch  # type: ignore[method-assign]
     await a._power_off_dut()
     assert hub.enabled[3] is True
+
+
+# --------------------------------------------------------------------------- #
+# review fixes (2026-12-09)                                                   #
+# --------------------------------------------------------------------------- #
+
+HUB_PATHS = {BASE_URL: "1-1.1.1"}
+
+
+class _RecordingSsh:
+    """A host transport that records every command (nothing may run)."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def exec(self, argv: list[str], **_kw: Any) -> _R:
+        self.calls.append(" ".join(argv))
+        return _R(0, "")
+
+
+# H1: manual solenoid power goes through the host-aware factory -------------- #
+async def test_manual_power_never_switches_a_hub_feed_channel(api, monkeypatch):
+    """rpi-hil003 ch0 feeds the Maker hub. A device row that still holds
+    solenoid_channel 0 (runtime-preserved from before #48) must not be
+    switchable through POST /v1/devices/{id}/power (or the MCP tool, which
+    calls it): that would cut the hub and every DUT behind it."""
+    c, db = api
+    async with get_db(db) as conn:
+        await conn.execute("UPDATE hosts SET hub_feed_channels_json='[0]' WHERE id='rpi-hil003'")
+        await conn.execute("UPDATE devices SET solenoid_channel=0 WHERE id='mcu-plain'")
+        await conn.commit()
+    ssh = _RecordingSsh()
+    app = c._transport.app  # type: ignore[attr-defined]
+    monkeypatch.setattr(app.state.host_registry, "transport_for", lambda _h: ssh)
+    for action in ("off", "cycle", "on"):
+        r = await c.post("/v1/devices/mcu-plain/power", json={"action": action})
+        assert r.status_code == 409, r.text
+        assert "feeds a whole hub" in r.text
+    assert ssh.calls == []
+
+
+async def test_resolved_solenoid_adapter_carries_the_hub_feeds(tmp_path):
+    from hil_controller.adapters.solenoid_hub import HubFeedChannelError
+    from hil_controller.device_power import NoPowerControlError, resolve_device_power
+
+    db, _topo = await _seed(tmp_path, TOPO.split("  - id: mcu-bad", maxsplit=1)[0])
+    async with get_db(db) as conn:
+        await conn.execute("UPDATE hosts SET hub_feed_channels_json='[0]' WHERE id='rpi-hil003'")
+        await conn.commit()
+    ssh = _RecordingSsh()
+
+    class _Reg:
+        def transport_for(self, _host: str) -> _RecordingSsh:
+            return ssh
+
+    dev = {"id": "mcu-x", "host_id": "rpi-hil003", "solenoid_channel": 2}
+    power = await resolve_device_power(dev, _Reg(), db_path=db)
+    assert power.kind == "solenoid" and power.impl.hub_feed_channels == frozenset({0})
+    with pytest.raises(HubFeedChannelError):  # the adapter guard is live as a backstop
+        await power.impl.port_off(0)
+    with pytest.raises(NoPowerControlError, match="feeds a whole hub"):
+        await resolve_device_power({**dev, "solenoid_channel": 0}, _Reg(), db_path=db)
+    with pytest.raises(NoPowerControlError, match="hub-feed guard"):
+        await resolve_device_power(dev, _Reg(), db_path="")  # no DB: no guard, so refused
+    assert ssh.calls == []
+
+
+# H2: the cascade step is registered and its errors fail the power-up -------- #
+class _TreeHost:
+    def __init__(self, tree: set[str]) -> None:
+        self.tree = tree
+        self.calls: list[str] = []
+
+    async def exec(self, argv: list[str], **_kw: Any) -> _R:
+        self.calls.append(" ".join(argv))
+        if argv[:2] == ["ls", "-1"]:
+            return _R(0, "\n".join(sorted(self.tree)))
+        if argv[:2] == ["test", "-e"]:
+            name = argv[2].rsplit("/", 1)[-1]
+            return _R(0 if name in self.tree else 1)
+        return _R(0, "")
+
+
+UM_STEP = {"type": "um-hub", "url": BASE_URL, "usb_path": "1-1.1.1"}
+
+
+async def test_app_startup_registers_the_um_hub_power_up_step(api):
+    assert host_recovery.POWER_UP_HOOKS.get(umh.POWER_UP_STEP) is not None
+
+
+async def test_power_up_runs_the_um_hub_step_each_pass(tmp_path, hub, no_sleep, monkeypatch):
+    db, _topo = await _seed(tmp_path)
+    monkeypatch.setitem(
+        host_recovery.POWER_UP_HOOKS, umh.POWER_UP_STEP, umh.make_um_hub_power_up_hook(db)
+    )
+    hub.enabled.update({3: False, 1: False})  # mcu-c5 is port 3; port 1 has no device
+    host = _TreeHost({"usb1", "1-1", "1-1.1", "1-1.1.1"})
+    result = await host_recovery.power_up_host(
+        host,
+        channel_nodes=[(4, "/dev/a4")],
+        power_up={"mode": "cascade", "after_channels": [UM_STEP],
+                  "expect_hubs": ["1-1.1.1"]},
+        host_id="rpi-hil003",
+    )
+    assert result.ok, result.describe()
+    assert [(h["type"], h["pass"], h["status"]) for h in result.hooks] == [
+        ("um-hub", 1, "ok"), ("um-hub", 2, "ok")]
+    assert hub.enabled[3] is True and hub.enabled[1] is False
+    assert [q for _p, q in hub.posts()] == [{"n": "3", "on": "1"}]  # ON once, only port 3
+    assert hub.forbidden_calls() == []
+
+
+@pytest.mark.parametrize("fault", ["http", "no-main-5v"])
+async def test_um_hub_step_error_fails_the_power_up(tmp_path, hub, no_sleep, monkeypatch, fault):
+    db, _topo = await _seed(tmp_path)
+    monkeypatch.setitem(
+        host_recovery.POWER_UP_HOOKS, umh.POWER_UP_STEP, umh.make_um_hub_power_up_hook(db)
+    )
+    hub.enabled[3] = False
+    if fault == "http":
+        hub.fail_status = 500  # hub unreachable / erroring on every pass
+    else:
+        hub.main5v = False  # the port switches on, but nothing powers it
+    host = _TreeHost({"usb1", "1-1", "1-1.1", "1-1.1.1"})
+    result = await host_recovery.power_up_host(
+        host,
+        channel_nodes=[(4, "/dev/a4")],
+        power_up={"mode": "cascade", "after_channels": [UM_STEP], "max_passes": 3},
+        host_id="rpi-hil003",
+    )
+    assert not result.ok
+    assert result.failed_hooks and result.failed_hooks[0].startswith("um-hub (failed: ")
+    assert "after_channels step(s) FAILED: um-hub" in result.describe()
+    assert result.passes == 3
+    assert all(h["status"].startswith("failed: ") for h in result.hooks)
+
+
+async def test_um_hub_step_needs_a_declared_hub(tmp_path, hub, no_sleep):
+    db, _topo = await _seed(tmp_path)
+    hook = umh.make_um_hub_power_up_hook(db)
+    with pytest.raises(ValueError, match="url and usb_path"):
+        await hook(None, {"type": "um-hub", "url": BASE_URL}, host_id="rpi-hil003", pass_no=1)
+    # a step for another hub switches nothing on this one
+    hub.enabled[3] = False
+    await hook(None, {"type": "um-hub", "url": "http://10.0.0.9", "usb_path": "1-1.2"},
+               host_id="rpi-hil003", pass_no=1)
+    assert hub.posts() == []
+
+
+async def test_live_topology_declares_the_maker_hub_step():
+    import yaml
+
+    repo = Path(__file__).resolve().parents[1]
+    topo = yaml.safe_load((repo / "run" / "topology.yaml").read_text(encoding="utf-8"))
+    host = next(h for h in topo["hosts"] if h["id"] == "rpi-hil003")
+    assert umh.hub_usb_paths(host["power_up"]) == {"http://192.168.1.108": "1-1.1.1"}
+
+
+# M3: the full path must be the declared hub's port; one device per port ----- #
+@pytest.mark.parametrize("path, match", [
+    ("1-1.4", "not USB port 4 of the Smart USB Hub at 1-1.1.1"),  # another hub's .4
+    ("1-1.1.2.4", "not USB port 4"),
+    (None, "needs hub_port_path"),
+])
+def test_full_hub_port_path_is_checked(path, match):
+    with pytest.raises(ValueError, match=match):
+        validate_device_power("um-hub", {"url": BASE_URL, "port": 3},
+                              hub_port_path=path, hub_paths=HUB_PATHS)
+    assert validate_device_power("um-hub", {"url": BASE_URL, "port": 3},
+                                 hub_port_path="1-1.1.1.4", hub_paths=HUB_PATHS) == {
+        "url": BASE_URL, "port": 3}
+
+
+def test_hub_must_be_declared_on_the_host():
+    with pytest.raises(ValueError, match="not declared"):
+        validate_device_power("um-hub", {"url": BASE_URL, "port": 3},
+                              hub_port_path="1-1.1.1.4", hub_paths={})
+
+
+def test_protected_path_matches_by_port_chain():
+    with pytest.raises(UmHubForbiddenPortError, match="protected"):
+        umh.check_protected_paths("1-1.1.1.4", ["2-1.1.1.4"])  # same chain, other bus
+
+
+async def test_patch_rejects_a_port_another_device_holds(api):
+    c, db = api
+    async with get_db(db) as conn:
+        await conn.execute(
+            "INSERT INTO devices (id, host_id, kind, status, power_control, power_hub_json) "
+            "VALUES ('mcu-other', 'rpi-hil003', 'microcontroller', 'available', 'um-hub', ?)",
+            (json.dumps({"url": BASE_URL, "port": 1}),),
+        )
+        await conn.commit()
+    r = await c.patch("/v1/devices/mcu-plain", json={
+        "power_control": "um-hub", "power_hub": {"url": BASE_URL, "port": 1}})
+    assert r.status_code == 422 and "already the power of device mcu-other" in r.text
+    # A device on another hub's port .4 can't claim this hub's port 3.
+    r = await c.patch("/v1/devices/mcu-plain", json={
+        "hub_port_path": "1-1.4", "power_control": "um-hub",
+        "power_hub": {"url": BASE_URL, "port": 3}})
+    assert r.status_code == 422 and "not USB port 4" in r.text
+    # Re-saving mcu-c5's own port is not a clash with itself.
+    r = await c.patch("/v1/devices/mcu-c5", json={"power_hub": {"url": BASE_URL, "port": 3}})
+    assert r.status_code == 200, r.text
+
+
+async def test_seed_refuses_a_second_claim_and_a_foreign_path(tmp_path):
+    db, topo = await _seed(tmp_path, TOPO.split("  - id: mcu-bad", maxsplit=1)[0] + f"""\
+  - id: mcu-dupe
+    host_id: rpi-hil003
+    kind: microcontroller
+    hub_port_path: 1-1.1.1.4
+    power_control: um-hub
+    power_hub: {{url: {BASE_URL}, port: 3}}
+  - id: mcu-genesys
+    host_id: rpi-hil003
+    kind: microcontroller
+    hub_port_path: 1-1.2
+    power_control: um-hub
+    power_hub: {{url: {BASE_URL}, port: 1}}
+""")
+    async with get_db(db) as conn:
+        rows = {r["id"]: r["power_hub_json"] for r in await (
+            await conn.execute("SELECT id, power_hub_json FROM devices")).fetchall()}
+    assert json.loads(rows["mcu-c5"]) == {"url": BASE_URL, "port": 3}
+    assert rows["mcu-dupe"] is None and rows["mcu-genesys"] is None  # seeded, unpowered
+    drift = await topology_drift(db, str(topo))
+    assert [i for i in drift["items"] if i["id"].startswith("mcu-")] == []
+
+
+# M4: switching is authorised like job submission ---------------------------- #
+async def test_manual_power_needs_pool_capability_and_admin_for_force(api, hub, no_sleep):
+    from tests.test_auth_policy import _mint_token
+
+    c, db = api
+
+    async def _post(token: str, body: dict[str, Any]) -> Any:
+        return await c.post("/v1/devices/mcu-c5/power", json=body,
+                            headers={"Authorization": f"Bearer {token}"})
+
+    other_pool = await _mint_token(db, pool="ci-only", capabilities=["trusted-firmware"])
+    r = await _post(other_pool, {"action": "off"})
+    assert r.status_code == 403 and "Pool 'public'" in r.text
+    no_cap = await _mint_token(db, pool="public")
+    r = await _post(no_cap, {"action": "off"})
+    assert r.status_code == 403 and "trusted-firmware" in r.text
+    ci = await _mint_token(db, pool="public", capabilities=["trusted-firmware"])
+    r = await _post(ci, {"action": "off", "force": True})
+    assert r.status_code == 403 and "admin" in r.text
+    assert hub.posts() == []
+    r = await _post(ci, {"action": "off"})
+    assert r.status_code == 200 and hub.enabled[3] is False
+    admin = await _mint_token(db, pool="public", capabilities=["trusted-firmware", "admin"])
+    r = await _post(admin, {"action": "on", "force": True})
+    assert r.status_code == 200 and hub.enabled[3] is True
+
+
+# M5: enabled is not powered without the hub's rails ------------------------- #
+@pytest.mark.parametrize("rail", ["main5v", "upstream5v"])
+async def test_on_without_hub_rails_is_an_infra_error(hub, rail):
+    hub.enabled[3] = False
+    setattr(hub, rail, False)
+    with pytest.raises(UmHubError, match="enabled but not powered"):
+        await UmSmartHubClient(BASE_URL).set_port(3, True)
+    assert hub.enabled[3] is True  # switched, but not claimed as powered
+    # OFF needs no rails.
+    await UmSmartHubClient(BASE_URL).set_port(3, False)
+
+
+async def test_power_state_needs_the_rails(api, hub):
+    c, _db = api
+    hub.main5v = False
+    state = (await c.get("/v1/devices/mcu-c5/power")).json()
+    assert state["port"]["enabled"] is True and state["powered"] is False
+    assert "main 5V absent" in state["note"]
+    r = await c.post("/v1/devices/mcu-c5/power", json={"action": "on"})
+    assert r.status_code == 502 and "not powered" in r.text

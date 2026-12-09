@@ -482,7 +482,7 @@ async def test_power_up_ok_and_after_channels_hook_runs_each_pass(no_sleep, monk
         channel_nodes=[(4, "/dev/a4")],
         power_up={
             "mode": "cascade",
-            "after_channels": [{"type": "test-smart-hub", "hub": "1-1.1.1"}, {"type": "nope"}],
+            "after_channels": [{"type": "test-smart-hub", "hub": "1-1.1.1"}],
             "expect_hubs": ["1-1.1.1"],
         },
         host_id="rpi-hil003",
@@ -492,8 +492,42 @@ async def test_power_up_ok_and_after_channels_hook_runs_each_pass(no_sleep, monk
     # the hook runs after the channel presses of the pass
     assert host.calls.index("hook 1-1.1.1") > host.calls.index("bash -lc ~/turn_on.sh 4")
     statuses = {(h["type"], h["status"]) for h in result.hooks}
-    assert ("nope", "skipped: no handler registered") in statuses
     assert ("test-smart-hub", "ok") in statuses
+
+
+async def test_power_up_fails_when_an_after_channels_step_never_succeeds(no_sleep) -> None:
+    # Review #50 H2: a hook error (or a step with no handler) used to be logged
+    # and the power-up still reported ok.
+    host = _Host({"usb1", "1-1", "1-1.1", "1-1.1.1"})
+    result = await hr.power_up_host(
+        host,
+        channel_nodes=[(4, "/dev/a4")],
+        power_up={"mode": "cascade", "after_channels": [{"type": "nope"}], "max_passes": 3},
+        host_id="rpi-hil003",
+    )
+    assert not result.ok and result.came_back
+    assert result.failed_hooks == ["nope (skipped: no handler registered)"]
+    assert "after_channels step(s) FAILED: nope" in result.describe()
+    assert result.passes == 3  # a failing step gets every pass up to max_passes
+
+
+async def test_power_up_ok_when_a_step_recovers_on_a_later_pass(no_sleep, monkeypatch) -> None:
+    host = _Host({"usb1", "1-1", "1-1.1", "1-1.1.1"})
+
+    async def hook(transport, step, *, host_id, pass_no):
+        if pass_no == 1:
+            raise RuntimeError("hub still booting")
+
+    monkeypatch.setitem(hr.POWER_UP_HOOKS, "flaky-hub", hook)
+    result = await hr.power_up_host(
+        host,
+        channel_nodes=[(4, "/dev/a4")],
+        power_up={"mode": "cascade", "after_channels": [{"type": "flaky-hub"}]},
+        host_id="rpi-hil003",
+    )
+    assert result.ok and result.failed_hooks == []
+    assert [h["status"] for h in result.hooks] == ["failed: hub still booting", "ok"]
+    assert "ok after a retry: flaky-hub" in result.describe()
 
 
 def test_register_power_up_hook() -> None:

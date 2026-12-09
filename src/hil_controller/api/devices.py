@@ -323,7 +323,8 @@ async def patch_device(
             from hil_controller.adapters.um_smart_hub import (
                 POWER_CONTROL_UM_HUB,
                 device_power_hub,
-                host_protected_usb_paths,
+                host_power_context,
+                um_hub_port_claimant,
                 validate_device_power,
             )
 
@@ -335,15 +336,27 @@ async def patch_device(
             else:
                 hub_in = None  # leaving um-hub (or never on it) drops the hub config
             hub_host = merged.get("hub_host_id") or merged.get("host_id")
+            protected, hub_paths = await host_power_context(db_path, hub_host)
             try:
                 hub = validate_device_power(
                     merged.get("power_control"),
                     hub_in,
                     hub_port_path=merged.get("hub_port_path"),
-                    protected_paths=await host_protected_usb_paths(db, hub_host),
+                    protected_paths=protected,
+                    hub_paths=hub_paths,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from None
+            if hub:
+                other = await um_hub_port_claimant(
+                    db, hub["url"], hub["port"], exclude_id=device_id
+                )
+                if other:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"um-hub {hub['url']} port {hub['port']} is already the power "
+                        f"of device {other}",
+                    )
             changes["power_hub_json"] = json.dumps(hub) if hub else None
         status_now = changes.get("status", row["status"])
         if status_now == "available":

@@ -58,14 +58,18 @@ hosts:
   # (or POST /v1/hosts/rpi-hil003/power-up after a manual one) every port is
   # enabled in order, twice, until the USB tree stops changing. ch0 is only
   # verified ON, by 1-1.1.1 enumerating (expect_hubs). The Maker hub's own DUT
-  # ports are switched by its web API; that step goes in after_channels once a
-  # smart-hub power backend registers its handler (host_recovery.POWER_UP_HOOKS).
+  # ports are switched by its web API in after_channels (um-hub step, each pass:
+  # ON only, only ports that read off; a failure on the last pass fails the
+  # power-up). The step also declares the hub once: every power_control: um-hub
+  # device must sit at <usb_path>.<port + 1> (API port n = USB port - 1).
   power_up:
     mode: cascade
     order: [4, 5, 6, 1, 2, 3]
     min_passes: 2
     max_passes: 4
     expect_hubs: ["1-1", "1-1.1", "1-1.1.1"]
+    after_channels:
+    - {type: um-hub, url: http://192.168.1.108, usb_path: "1-1.1.1"}
 - id: rpi-hil004
   role: sbc-fleet
   addr: rpi-hil004

@@ -32,6 +32,14 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
         await seed_topology(_db_path, _topology_file)
         await startup_sweep(_db_path)
 
+        # Host power-up cascade step for Smart USB Hub ports
+        # (power_up.after_channels: [{type: um-hub, url, usb_path}]). Every
+        # power-up runs in this process (reboot recovery, POST /v1/hosts/{id}/
+        # power-up, and the MCP power_up_host tool, which calls that endpoint).
+        from hil_controller.adapters.um_smart_hub import register_um_hub_power_up_hook
+
+        register_um_hub_power_up_hook(_db_path)
+
         event_bus = EventBus()
 
         host_registry = None
