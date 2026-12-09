@@ -2327,7 +2327,11 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
       payload_json  object encoded with the job's imported ProtoMQ schema. OR
       payload_hex   raw BrokerToDevice bytes (hex; spaces ok). OR
       kind          a known builder: "display_add_i8080".
-      params        kwargs for the builder.
+      params        kwargs for the builder. display_add_i8080 takes
+                    params.proto (or stage proto) = the firmware's display
+                    proto layout: "alpha.1" | "alpha.2" | "alpha.5" (default,
+                    Protobuf#246 / firmware #1191). "alpha.6" (Protobuf#247)
+                    fails the stage: #247 comments out the i8080 interface.
       uid / topic   target override; otherwise wait_for_checkin derives the uid.
       checkin_timeout_s (150), settle_s (0), io_username ("hil").
       expect_i2c    optional reading bounds / sea-level reference assertion.
@@ -2366,22 +2370,45 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
     elif payload_hex:
         payload = bytes.fromhex(payload_hex.replace(" ", ""))
     elif kind == "display_add_i8080":
-        from hil_controller.adapters.ws_display_inject import build_display_add_i8080
+        from hil_controller.adapters.ws_display_inject import (
+            build_display_add_i8080,
+            resolve_i8080_layout,
+        )
 
         p = stage.get("params", {})
-        payload = build_display_add_i8080(
-            name=p.get("name", "tft-i8080"),
-            driver=p.get("driver", "ST7789"),
-            data_pins=p["data_pins"],
-            cs=p["cs"],
-            dc=p["dc"],
-            rst=p["rst"],
-            width=int(p.get("width", 320)),
-            height=int(p.get("height", 170)),
-            rotation=int(p.get("rotation", 1)),
-            text_size=int(p.get("text_size", 2)),
-            status_bar=bool(p.get("status_bar", True)),
-        )
+        # Wire layout of the flashed firmware's display.proto (alpha.1 / alpha.2 /
+        # alpha.5 = Protobuf#246, the default; #247 has no i8080 arm and is
+        # refused). params.proto wins over a stage-level proto.
+        try:
+            layout = resolve_i8080_layout(p.get("proto") or stage.get("proto"))
+        except ValueError as exc:
+            raise StageError(f"inject_protobuf display_add_i8080: {exc}") from exc
+        ctx.log_line(f"inject_protobuf: display_add_i8080 proto={layout}")
+        try:
+            payload = build_display_add_i8080(
+                name=p.get("name", "tft-i8080"),
+                driver=p.get("driver", "ST7789"),
+                data_pins=p["data_pins"],
+                cs=p["cs"],
+                dc=p["dc"],
+                rst=p["rst"],
+                width=int(p.get("width", 320)),
+                height=int(p.get("height", 170)),
+                rotation=int(p.get("rotation", 1)),
+                text_size=int(p.get("text_size", 2)),
+                status_bar=bool(p.get("status_bar", True)),
+                wr=p.get("wr"),
+                rd=p.get("rd"),
+                # backlight / power are sent only for alpha.1 / alpha.2; later
+                # layouts make them board defines in the firmware.
+                backlight=p.get("backlight"),
+                power=p.get("power"),
+                backlight_inverted=bool(p.get("backlight_inverted", False)),
+                power_inverted=bool(p.get("power_inverted", False)),
+                proto=layout,
+            )
+        except ValueError as exc:
+            raise StageError(f"inject_protobuf display_add_i8080: {exc}") from exc
     else:
         raise StageError("inject_protobuf needs payload_hex or a known kind")
 

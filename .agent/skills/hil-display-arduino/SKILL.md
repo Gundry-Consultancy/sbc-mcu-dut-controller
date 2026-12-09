@@ -51,8 +51,9 @@ means writing a spec, not editing the driver.
   "sequence": [
     { "step": "display_add", "interface": "i8080", "name": "tft", "driver": "ST7789",
       "data_pins": ["D39","D40","D41","D42","D45","D46","D47","D48"],
-      "cs": "D6", "dc": "D7", "rst": "D5",
-      "width": 320, "height": 170, "rotation": 1, "text_size": 2, "status_bar": true },
+      "cs": "D6", "dc": "D7", "rst": "D5", "wr": "D8", "rd": "D9",
+      "width": 320, "height": 170, "rotation": 1, "text_size": 2, "status_bar": true,
+      "proto": "alpha.5" },
     { "step": "display_write", "name": "tft", "message": "line1\nline2" },
     { "step": "capture", "exposure_us": 32000, "gain": 3.0,
       "roi": [1270,770,235,135,2304,1296], "out": "/tmp/hil-display-capture.jpg" }
@@ -63,9 +64,42 @@ means writing a spec, not editing the driver.
 Step kinds (each takes optional `settle_s`):
 - **`display_add`** — `interface: i8080` uses the controller's
   `display_add_i8080` builder; for SPI or others pass an explicit controller
-  `kind` or a raw `payload_hex`.
-- **`display_write`** — `{name, message}`; the driver encodes the
-  `ws.signal` → `ws.display.Write` protobuf locally.
+  `kind` or a raw `payload_hex`. i8080 pins: `data_pins` (D0..D7), `cs`, `dc`,
+  `rst`, `wr`/`rd` (`pin_write`/`pin_read`; the builder refuses `alpha.1` without `wr`,
+  as that firmware rejects the Add). `status_bar` always means "show the bar" (default `true`).
+- **`proto`** (on `display_add`, passed to the builder as `params.proto`) — the
+  wire layout of the flashed firmware's `display.proto`, named after its
+  `src/protos/VERSION`. The controller cannot detect it; pick it per build:
+
+  | `proto` | Protobuf source / firmware | i8080 tag | `backlight` / `power` | field 5 of `DisplayProperties` | Write |
+  |---|---|---|---|---|---|
+  | `alpha.1` | `api-v2` 5fd06d0c13 / `migrate-api-v2` 317d8807, UAT #1114 | 6 | sent (`Add` 11 / 12) | `status_bar` | by `name` |
+  | `alpha.2` | Protobuf#235 / Arduino #1170 | 4 | sent | `status_bar` | by `name` |
+  | `alpha.5` (default) | Protobuf#246 (head `0b22433`) / Arduino #1191 | 4 | dropped (board defines) | `status_bar` (plain bool) | by descriptor |
+  | `alpha.6` | Protobuf#247, merged to `api-v2` as `7e536f8` | **none**: refused | n/a | `optional hide_status_bar` (inverted) | n/a |
+
+  **Protobuf#247 has no i8080 encoding.** It comments out the board-fixed
+  interfaces (`TtlRgb666Descriptor`, `I8080Descriptor`, `DsiDescriptor`;
+  `Descriptor` tags 3/4/5) until a later protobuf PR reintroduces them as a
+  repeated pin list. So `proto: alpha.6` fails the `display_add_i8080` stage
+  with a clear error, and the i8080 builder will change again with that PR.
+  #247's `hide_status_bar` polarity (field 5, true = hide) still applies to every
+  SPI/I2C display Add under #247: `encode_display_properties(..., proto="alpha.6")`
+  omits field 5 when the bar is wanted and sends `hide_status_bar = true` only
+  for `"status_bar": false`, so a bar is never hidden by accident.
+  Set `backlight_inverted` / `power_inverted` for active-low rails (alpha.1/2
+  only). An unknown value fails the stage.
+  **Companion change:** the firmware repo's `hil_display_test.py` must forward
+  `proto` into the stage params (at `migrate-api-v2` it forwards only the pin /
+  geometry keys), so until it does every spec gets the default `alpha.5`.
+- **`display_write`** — `{name, message}`; `name` picks the earlier
+  `display_add` step. For `alpha.5` the Write is
+  `ws.display.Write{descriptor=1, content.message=2}`, identifying the display
+  by its `Descriptor` (i8080: `{i8080=4 {pin_cs=9}}`, as the firmware matches
+  i8080 displays on cs only). For `alpha.1`/`alpha.2` it is
+  `Write{name=1, message=3}`. The controller's
+  `ws_display_inject.build_display_write_i8080(cs=, message=, name=, proto=)`
+  builds either.
 - **`component_add`** / **`inject`** — any `ws.signal.BrokerToDevice`. Give a
   controller builder `kind` + `params` (e.g. add an I2C sensor between display
   writes for a fuller test, once a builder exists) **or** raw `payload_hex`.
