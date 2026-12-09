@@ -304,7 +304,11 @@ For the ready Tachyon MCP connection and provider configs, see
 recipe using the rpi-hil006 solenoid hub (not rpi-displays), a firmware SHA-256,
 and `params.protobuf_ref` pinned to a full commit SHA. ProtoMQ is cloned and
 rebuilt with `npm run import-protos` per job; inspect `BUILD_SOURCE` and
-`PROTOBUF_IMPORT_VERDICT` in proof logs.
+`PROTOBUF_IMPORT_VERDICT` in proof logs. The related params are `protomq_ref`,
+`protomq_repo`, `protobuf_repo` and `protomq_script` (see `docs/api.md`
+"protoMQ and protobuf refs"). Match `protobuf_ref` to the firmware's
+`src/protos/VERSION`; `api-v2` changes the display wire layout between
+alpha.1, #235, #246 and #247.
 
 For `inject_i2c_probe`, current api-v2 uses string pin names, e.g. `"D40"` and
 `"D41"` for QT Py S3 STEMMA. Legacy pre-alignment firmware uses integer `40`
