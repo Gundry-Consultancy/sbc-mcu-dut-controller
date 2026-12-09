@@ -45,6 +45,8 @@ class DeviceDetail(DeviceSummary):
     current_job: str | None
     host: dict[str, Any] | None
     auxes: list[dict[str, Any]]
+    #: Reconciler always runs the active power probe (no presence-first pre-check).
+    force_power_probe: bool = False
 
 
 @router.get("", response_model=list[DeviceSummary])
@@ -193,6 +195,15 @@ class DevicePatch(BaseModel):
     power_control: str | None = None
     camera_id: str | None = None
     qr_identifier: str | None = None
+    #: true = the availability reconciler skips its passive presence pre-check
+    #: for this device and always runs the active power probe (and may switch a
+    #: solenoid channel shared with other devices); null/false clears it.
+    force_power_probe: bool | None = None
+
+    @field_validator("force_power_probe")
+    @classmethod
+    def _flag(cls, v: bool | None) -> bool:
+        return bool(v)
 
     @field_validator("unavailable_kind")
     @classmethod
@@ -317,6 +328,7 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         current_job=job_row["id"] if job_row else None,
         host=dict(host_row) if host_row else None,
         auxes=[dict(a) for a in aux_rows],
+        force_power_probe=bool(dict(row).get("force_power_probe")),
     )
 
 

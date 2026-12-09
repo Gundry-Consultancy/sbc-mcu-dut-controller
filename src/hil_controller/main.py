@@ -103,19 +103,31 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
             # bridge port) is on by default; HIL_AVAIL_ACTIVE_PROBE=false opts out,
             # and the reconciler then only observes and records why a device is
             # absent.
+            # Presence first: an already-enumerated device is never switched;
+            # HIL_AVAIL_FORCE_POWER_PROBE=true (or a device's force_power_probe)
+            # skips that pre-check. Shared solenoid channels are never switched
+            # without the per-device field.
             active_probe = bool(settings.avail_active_probe)
+            force_power_probe = bool(settings.avail_force_power_probe)
             log.info(
                 "availability reconciler presence probe: %s",
-                "ACTIVE (may switch solenoid/bridge port power)"
+                (
+                    "ACTIVE, presence first (switches solenoid/bridge port power only "
+                    "for absent devices)"
+                    if not force_power_probe
+                    else "ACTIVE, forced (HIL_AVAIL_FORCE_POWER_PROBE: always switches "
+                    "power, except shared solenoid channels)"
+                )
                 if active_probe
                 else "passive (never switches power)",
             )
             _transport_for = host_registry.transport_for if host_registry is not None else None
-
-            async def _presence_probe(device: dict) -> tuple[bool, str | None]:
-                return await host_recovery.probe_device_presence(
-                    device, _transport_for, active_power=active_probe
-                )
+            _presence_probe = host_recovery.make_presence_probe(
+                _db_path,
+                _transport_for,
+                active_power=active_probe,
+                force_power_probe=force_power_probe,
+            )
 
             reconciler = AvailabilityReconciler(
                 db_path=_db_path, probe=_presence_probe, host_reboot_fn=_reboot_host

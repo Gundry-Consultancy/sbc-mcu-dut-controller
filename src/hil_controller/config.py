@@ -82,6 +82,17 @@ class Settings(BaseSettings):
     # so a device on on-demand power stays flagged until a job or an operator
     # powers it.
     avail_active_probe: bool = True
+    # Presence first: before switching any power, the active probe checks
+    # passively whether the device is already enumerated. If it is, power is
+    # left alone and the device heals ("present before power probe"); only an
+    # absent device gets the power probe. Set HIL_AVAIL_FORCE_POWER_PROBE=true
+    # to skip that passive pre-check on every device and always run the power
+    # probe (for benches whose presence check can lie, e.g. a hub that
+    # enumerates while the DUT behind it is dead). The per-device topology
+    # field ``force_power_probe: true`` does the same for one device. Neither
+    # re-enables power when HIL_AVAIL_ACTIVE_PROBE=false. A solenoid channel
+    # shared by several devices is only switched with the per-device field.
+    avail_force_power_probe: bool = False
     # Expected DUT-host downtime advertised to CI callers when a wedge/auto-reboot
     # is triggered: the flagged devices get retry_after = now + this many seconds
     # (and the reason notes "back ~Ns"), so a `wait_for_target_available` CI helper

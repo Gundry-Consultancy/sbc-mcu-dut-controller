@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
@@ -219,12 +219,49 @@ async def validate_bridge_presence(
 
 PASSIVE_NOTE = "passive probe; power not switched"
 
+#: Reason a probe reports when the device was already enumerated, so no power
+#: was switched (the presence-first rule). Logged by the reconciler on heal.
+PRESENT_BEFORE_POWER = "present before power probe"
+
+
+def device_forces_power_probe(device: dict[str, Any], *, force_global: bool = False) -> bool:
+    """True if the presence-first pre-check is skipped for *device*.
+
+    ``force_global`` is ``HIL_AVAIL_FORCE_POWER_PROBE``; the per-device field is
+    ``devices.force_power_probe`` (topology ``force_power_probe: true``).
+    """
+    return bool(force_global or device.get("force_power_probe"))
+
+
+async def solenoid_channel_peers(db_path: str, device: dict[str, Any]) -> list[str]:
+    """Other devices on the same solenoid channel of the same host, sorted.
+
+    The key is ``(hub_host_id or host_id, solenoid_channel)``: the host whose
+    ``turn_on.sh`` / ``turn_off.sh`` the probe runs. All devices count, whatever
+    their status, because switching the channel powers every one of them.
+    A channel feeding boards that have no device record (e.g. a whole hub) is
+    invisible here; record those boards with the channel to get the guard.
+    """
+    channel = device.get("solenoid_channel")
+    host_id = device.get("hub_host_id") or device.get("host_id")
+    if channel is None or not host_id:
+        return []
+    async with get_db(db_path) as db:
+        cur = await db.execute(
+            "SELECT id FROM devices WHERE solenoid_channel = ? "
+            "AND COALESCE(NULLIF(hub_host_id, ''), host_id) = ? AND id != ? ORDER BY id",
+            (int(channel), host_id, device.get("id") or ""),
+        )
+        return [r["id"] for r in await cur.fetchall()]
+
 
 async def probe_device_presence(
-    device: dict,
+    device: dict[str, Any],
     transport_for: Callable[[str], Any] | None,
     *,
     active_power: bool = True,
+    force_power_probe: bool = False,
+    shared_channel_with: Sequence[str] = (),
 ) -> tuple[bool, str | None]:
     """The availability reconciler's presence probe: ``(present, reason)``.
 
@@ -233,14 +270,37 @@ async def probe_device_presence(
     carries a reason, which the reconciler stores as ``unavailable_reason``.
 
     ``active_power`` (``HIL_AVAIL_ACTIVE_PROBE``, default **on**) decides whether
-    the probe may switch power. On: a solenoid device is validated with
-    :func:`validate_presence_active` (channel on -> check -> off) and a
-    bridge-port device with :func:`validate_bridge_presence` (an observed prior
-    port state is restored; an unknown one is never switched). Off (opt-out):
-    solenoid channels and bridge ports are never touched, so a DUT that is
-    idle-off under on-demand power reads as absent and the reason says the
-    probe was passive.
+    the probe may switch power at all. Off (opt-out): solenoid channels and
+    bridge ports are never touched, so a DUT that is idle-off under on-demand
+    power reads as absent and the reason says the probe was passive.
+
+    On, the **presence-first rule** applies before any power action:
+
+    1. Passive check first. A device that is already enumerated (someone
+       powered it, a job left it on, it is always-powered) is left exactly as
+       it is: no power call, result ``(True, PRESENT_BEFORE_POWER)``. On an SSH
+       host a present node with a dirty dmesg is reported unhealthy, still
+       without touching power.
+    2. Only an absent device gets the active probe: a solenoid device via
+       :func:`validate_presence_active` (channel on -> check -> off) and a
+       bridge-port device via :func:`validate_bridge_presence` (an observed
+       prior port state is restored; an unknown one is never switched). A
+       solenoid that was off before the probe is put back off: a device that
+       only appears when powered is on on-demand power, and its idle state is
+       off.
+    3. A solenoid channel that other device records share
+       (``shared_channel_with``, see :func:`solenoid_channel_peers`) is never
+       switched by the probe: switching it would power-cycle the other boards
+       too. The device is checked passively and the reason names the peers.
+
+    ``force_power_probe`` (``HIL_AVAIL_FORCE_POWER_PROBE``) or the device's own
+    ``force_power_probe`` field skips step 1 and always runs the active probe,
+    for a device whose presence check can lie (a hub that enumerates while the
+    DUT behind it is dead). Only the per-device field lifts step 3: a global
+    switch must not cut power to a channel that feeds other boards. Neither
+    override does anything when ``active_power`` is off.
     """
+    from hil_controller.adapters.esp_usbip_bridge import BridgePortPower, bridge_power_force
     from hil_controller.hosts.esp_bridge import bridge_client_of
 
     if transport_for is None:
@@ -248,6 +308,8 @@ async def probe_device_presence(
     host_id = device.get("hub_host_id") or device.get("host_id")
     node = presence_node(device)
     channel = device.get("solenoid_channel")
+    dev_id = device.get("id")
+    forced = device_forces_power_probe(device, force_global=force_power_probe)
     if not host_id:
         return False, "presence probe: device has no host"
     try:
@@ -260,6 +322,14 @@ async def probe_device_presence(
         busid = device.get("hub_port_path")
         if not busid:
             return False, f"presence probe: no hub_port_path on bridge {host_id}"
+        would_switch = active_power and bridge_power_force(device) is not None
+        if would_switch and not forced:
+            if await BridgePortPower(bridge, str(busid)).present():
+                log.info(
+                    "presence probe: %s on bridge %s port %s %s; power not switched",
+                    dev_id, host_id, busid, PRESENT_BEFORE_POWER,
+                )
+                return True, PRESENT_BEFORE_POWER
         if await validate_bridge_presence(bridge, device, active=active_power):
             return True, None
         reason = f"not detected on bridge {host_id} port {busid}"
@@ -278,6 +348,34 @@ async def probe_device_presence(
             return False, f"host {host_id} unreachable"
         return False, "presence probe: no serial_port or hub_port_path to check"
     if channel is not None and active_power:
+        shared = list(shared_channel_with)
+        per_device_force = bool(device.get("force_power_probe"))
+        if not forced or (shared and not per_device_force):
+            if await _node_present(transport, node):
+                errors = await dmesg_usb_error_count(transport)
+                if errors:
+                    return False, (
+                        f"{errors} recent USB errors in {host_id} dmesg "
+                        f"({node} {PRESENT_BEFORE_POWER}; solenoid channel {channel} "
+                        "not switched)"
+                    )
+                log.info(
+                    "presence probe: %s %s on %s %s; solenoid channel %s not switched",
+                    dev_id, node, host_id, PRESENT_BEFORE_POWER, channel,
+                )
+                return True, PRESENT_BEFORE_POWER
+            if shared and not per_device_force:
+                log.warning(
+                    "presence probe: %s absent, but solenoid channel %s on %s is shared "
+                    "with %s; not switching it (set force_power_probe on the device to "
+                    "allow)",
+                    dev_id, channel, host_id, ", ".join(shared),
+                )
+                return False, (
+                    f"{node} not present on {host_id} (solenoid channel {channel} is "
+                    f"shared with {', '.join(shared)}; power not switched, set "
+                    "force_power_probe to override)"
+                )
         if await validate_presence_active(transport, channel=int(channel), node=node):
             return True, None
         return False, (
@@ -294,6 +392,31 @@ async def probe_device_presence(
     if errors:
         return False, f"{errors} recent USB errors in {host_id} dmesg"
     return True, None
+
+
+def make_presence_probe(
+    db_path: str,
+    transport_for: Callable[[str], Any] | None,
+    *,
+    active_power: bool = True,
+    force_power_probe: bool = False,
+) -> Callable[[dict[str, Any]], Awaitable[tuple[bool, str | None]]]:
+    """Build the reconciler's probe: :func:`probe_device_presence` plus the
+    shared-solenoid-channel lookup in *db_path* (``main.py`` wires this in)."""
+
+    async def _probe(device: dict[str, Any]) -> tuple[bool, str | None]:
+        peers: list[str] = []
+        if active_power and device.get("solenoid_channel") is not None:
+            peers = await solenoid_channel_peers(db_path, device)
+        return await probe_device_presence(
+            device,
+            transport_for,
+            active_power=active_power,
+            force_power_probe=force_power_probe,
+            shared_channel_with=peers,
+        )
+
+    return _probe
 
 
 async def dmesg_usb_error_count(transport: Any, *, tail: int = 60) -> int:

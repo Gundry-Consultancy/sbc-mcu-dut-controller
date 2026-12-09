@@ -128,8 +128,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     (id, host_id, kind, model, capabilities_json, usb_json,
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
-                     bootsel_channel, bootsel_inverted, power_control, build_target)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     bootsel_channel, bootsel_inverted, power_control, build_target,
+                     force_power_probe)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -147,7 +148,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     bootsel_channel=excluded.bootsel_channel,
                     bootsel_inverted=excluded.bootsel_inverted,
                     power_control=excluded.power_control,
-                    build_target=excluded.build_target
+                    build_target=excluded.build_target,
+                    force_power_probe=excluded.force_power_probe
                 """,
                 (
                     d["id"],
@@ -170,6 +172,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     runtime_values["bootsel_inverted"],
                     d.get("power_control"),
                     runtime_values["build_target"],
+                    1 if d.get("force_power_probe") else 0,
                 ),
             )
             if existing:
