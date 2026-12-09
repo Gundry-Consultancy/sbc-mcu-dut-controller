@@ -349,13 +349,16 @@ git submodule update --init --recursive
 
 The script is idempotent. It does two things:
 
-1. **`vendor/protomq`** — sets *two* push URLs on `origin`
-   (`tyeth-ai-assisted/protomq` and `tyeth/protomq`), so any push
-   from inside that submodule reaches both forks. User explicitly
-   asked for this: "always ensure it's pushed to the tyeth fork".
-2. **`vendor/wippersnapper-arduino`** — adds an `upstream` remote
-   pointing at `adafruit/Adafruit_Wippersnapper_Arduino` (fetch
-   only; upstreaming goes via PR, not direct push).
+1. **`vendor/protomq`** — `origin` fetches from `adafruit/protomq`
+   but its only push URL is `tyeth/protomq`, so a push from inside
+   that submodule reaches the fork and never upstream ("always
+   ensure it's pushed to the tyeth fork"). Upstreaming is a separate,
+   deliberate PR (`tyeth/protomq` forks `AdafruitInternalDev/protomq`,
+   a different fork network from `adafruit/protomq`).
+2. **`vendor/wippersnapper-arduino`** — `origin` fetches from
+   `adafruit/Adafruit_Wippersnapper_Arduino`; its only push URL is
+   the fork `tyeth/adafruit-Adafruit_Wippersnapper_Arduino`. The
+   script removes the old `upstream` remote if present.
 
 Parallel-session submodule bumps will keep landing on `main`. When
 integrating, run `git submodule update --init --recursive` after

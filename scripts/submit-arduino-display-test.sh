@@ -19,7 +19,7 @@
 #   WIPPERSNAPPER_REF      WipperSnapper Arduino git ref, default: main
 #   PROTOMQ_REPO           default: https://github.com/tyeth/protomq.git
 #   PROTOMQ_REF            protoMQ git ref, default: main
-#   MQTT_HOST              ProtoMQ broker host, default: rpi-displays.local
+#   MQTT_HOST              ProtoMQ broker host, default: the host in HIL_API_BASE
 #   MQTT_PORT              ProtoMQ MQTT port, default: 1884
 #   IO_USERNAME            Adafruit IO username (leave blank for local ProtoMQ only)
 #   IO_KEY                 Adafruit IO key
@@ -37,7 +37,9 @@ WIPPERSNAPPER_REPO="${WIPPERSNAPPER_REPO:-https://github.com/adafruit/Adafruit_W
 WIPPERSNAPPER_REF="${WIPPERSNAPPER_REF:-main}"
 PROTOMQ_REPO="${PROTOMQ_REPO:-https://github.com/tyeth/protomq.git}"
 PROTOMQ_REF="${PROTOMQ_REF:-main}"
-MQTT_HOST="${MQTT_HOST:-rpi-displays.local}"
+# The firmware-bench broker runs on the controller, so default to its host.
+_api_host="${HIL_API_BASE#*://}"; _api_host="${_api_host%%/*}"; _api_host="${_api_host%%:*}"
+MQTT_HOST="${MQTT_HOST:-${_api_host:-localhost}}"
 MQTT_PORT="${MQTT_PORT:-1884}"
 IO_USERNAME="${IO_USERNAME:-}"
 IO_KEY="${IO_KEY:-}"

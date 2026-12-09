@@ -1,5 +1,5 @@
 # Example: MCU DUTs served by an ESP32 USB/IP bridge (esp-usbip-bridge firmware,
-# https://github.com/tyeth-ai-assisted/esp-usbip-bridge/tree/s31-function-coreboard-ethernet
+# https://github.com/tyeth/esp-usbip-bridge
 # README "Controller API"), with bridge hub-port power and the bridge's I2C
 # strand analog-switch mux.
 #

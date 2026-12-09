@@ -113,16 +113,16 @@ docs/
   API.md                   # to follow once endpoints firm up
   DEPLOY.md                # systemd unit, user creation, udev rules
 vendor/                    # git submodules — see vendor/README.md
-  protomq/                 # tyeth-ai-assisted/protomq @ displays-v2-testing
-                           #   (dual-push to tyeth/protomq)
+  protomq/                 # adafruit/protomq @ main
+                           #   (fetch upstream; push only to tyeth/protomq)
   usbip-autoattach/        # Gundry-Consultancy/sbc-mcu-dut-autoattach @ main
   hil-detection/           # Gundry-Consultancy/sbc-mcu-dut-detection @ main
-  wippersnapper-arduino/   # tyeth-ai-assisted/adafruit-Adafruit_Wippersnapper_Arduino @ migrate-api-v2
-                           #   (fetch-only upstream remote to adafruit/...)
+  wippersnapper-arduino/   # adafruit/Adafruit_Wippersnapper_Arduino @ migrate-api-v2
+                           #   (fetch upstream; push only to tyeth/adafruit-Adafruit_Wippersnapper_Arduino)
                            # Python WS variant is private/unreleased — not vendored;
                            # wiring info for SBC targets comes from vendor/protomq/scripts.
 scripts/
-  setup-submodules.sh      # dual-push for vendor/protomq, upstream remote for WS Arduino
+  setup-submodules.sh      # fork-only push URLs for vendor/protomq + vendor/wippersnapper-arduino
 examples/                  # caller-side templates a downstream repo copies into its CI
   wippersnapper-arduino/secrets.example.json
   wippersnapper-python/{secrets.example.json,.env.example}
@@ -872,7 +872,7 @@ drop, sandboxing). See §15 OQ11.
 #### 10.1.1 esp-usbip-bridge hosts (`transport: esp-usbip-bridge`)
 
 An **ESP32 USB/IP bridge** — an ESP32 running the
-[esp-usbip-bridge](https://github.com/tyeth-ai-assisted/esp-usbip-bridge/tree/s31-function-coreboard-ethernet)
+[esp-usbip-bridge](https://github.com/tyeth/esp-usbip-bridge)
 firmware (README, "Controller API"), e.g. an ESP32-S31-Function-CoreBoard-1
 on Ethernet with a USB hub on its host port — is a first-class USB-server
 host. It serves standard USB/IP on TCP 3240 and an HTTP controller API on
@@ -1083,8 +1083,9 @@ Two variants exist, both speaking ProtoMQ; the bench can target
 either with the same job-submission shape.
 
 - **Arduino** — `vendor/wippersnapper-arduino` (the `migrate-api-v2`
-  branch of the ai-assisted fork; `upstream` remote points at
-  `adafruit/Adafruit_Wippersnapper_Arduino` for upstreaming via PR).
+  branch of `adafruit/Adafruit_Wippersnapper_Arduino`; `origin` pushes
+  only to the `tyeth/adafruit-Adafruit_Wippersnapper_Arduino` fork, and
+  changes go upstream via PR).
   Targets microcontrollers (ESP32-S2/S3, SAMD51, RP2040). Flashed via
   esptool / uf2-msc / picotool. Consumes `secrets.json` (`io_username`,
   `io_key`, `network_type_wifi.{network_ssid,network_password}`, plus
