@@ -16,15 +16,22 @@ def _varint(n):
 def _lenfield(field, payload):
     return _varint((field << 3) | 2) + _varint(len(payload)) + payload
 
+PROTO_LAYOUTS = ("alpha.1", "alpha.2", "alpha.5", "alpha.6")
+
 def i8080_descriptor(cs):
-    """ws.display.InterfaceDescriptor{i8080=4 {pin_cs=9}} — the firmware matches
-    i8080 displays on cs only, so that is all a Write needs to identify one."""
+    """ws.display.Descriptor{i8080=4 {pin_cs=9}} — the firmware matches i8080
+    displays on cs only, so that is all a Write needs to identify one."""
     return _lenfield(4, _lenfield(9, cs.encode()))
 
-def display_write_signal(descriptor, message):
-    """ws.signal.BrokerToDevice(display=36) -> ws.display.B2D(write=3)
-    -> ws.display.Write{descriptor=1, content.message=2}."""
-    write = _lenfield(1, descriptor) + _lenfield(2, message.encode())
+def display_write_signal(proto, name, cs, message):
+    """ws.signal.BrokerToDevice(display=36) -> ws.display.B2D(write=3) -> Write.
+
+    alpha.1 / alpha.2 firmware: Write{name=1, message=3} (looked up by name).
+    alpha.5 / alpha.6 (Protobuf#246 / #247): Write{descriptor=1, content.message=2}."""
+    if proto in ("alpha.1", "alpha.2"):
+        write = _lenfield(1, name.encode()) + _lenfield(3, message.encode())
+    else:
+        write = _lenfield(1, i8080_descriptor(cs)) + _lenfield(2, message.encode())
     return _lenfield(36, _lenfield(3, write))
 
 def _req(method, url, token, body=None, ctype="application/json", timeout=60.0):
@@ -42,6 +49,9 @@ def main():
     ap.add_argument("--window-minutes", type=int, default=25)
     ap.add_argument("--deadline-s", type=int, default=420)
     ap.add_argument("--no-power-cycle", action="store_true")
+    ap.add_argument("--proto", choices=PROTO_LAYOUTS, default="alpha.6",
+                    help="display.proto layout of the flashed firmware "
+                         "(src/protos/VERSION); alpha.6 = Wippersnapper_Protobuf#247")
     args = ap.parse_args()
 
     base = (os.environ.get("HIL_API_BASE") or "http://192.168.1.169:8080").rstrip("/")
@@ -52,10 +62,14 @@ def main():
         "data_pins": ["D39","D40","D41","D42","D45","D46","D47","D48"],
         "cs": "D6", "dc": "D7", "rst": "D5", "wr": "D8", "rd": "D9",
         "width": 320, "height": 170, "rotation": 1, "text_size": 2, "status_bar": True,
+        # alpha.1/alpha.2 only; later layouts take these from board defines.
+        "backlight": "D38", "power": "D15",
+        "proto": args.proto,
     }
     inject = {"type": "inject_protobuf", "kind": "display_add_i8080", "settle_s": 5,
               "params": display_params, "uid": args.uid}
-    write_sig = display_write_signal(i8080_descriptor(display_params["cs"]), args.message)
+    write_sig = display_write_signal(args.proto, display_params["name"],
+                                     display_params["cs"], args.message)
     write = {"type": "inject_protobuf", "settle_s": 5, "uid": args.uid,
              "payload_hex": write_sig.hex()}
     stages = []
