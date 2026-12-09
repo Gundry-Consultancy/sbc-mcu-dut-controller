@@ -120,7 +120,9 @@ the thin async wrapper that calls it on a timer.
      (every device) or `force_power_probe: true` on the device (topology YAML,
      `PATCH /v1/devices/{id}`, round-trips through `POST /v1/topology/save`)
      skips the presence-first check and always runs the active probe. Neither
-     override switches anything when `HIL_AVAIL_ACTIVE_PROBE=false`.
+     override switches anything when `HIL_AVAIL_ACTIVE_PROBE=false`. Not to be
+     confused with `power_control: bridge-port:force`, which only makes the
+     bridge accept a port POST on a hub that doesn't report per-port switching.
 
    **Opt out** with `HIL_AVAIL_ACTIVE_PROBE=false`: the probe is then passive,
    never switches a solenoid or bridge port, reads an idle-off device as
