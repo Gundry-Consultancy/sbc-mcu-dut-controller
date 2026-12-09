@@ -352,7 +352,9 @@ The script is idempotent. It does two things:
 1. **`vendor/protomq`** — `origin` fetches from `adafruit/protomq`
    but its only push URL is `tyeth/protomq`, so a push from inside
    that submodule reaches the fork and never upstream ("always
-   ensure it's pushed to the tyeth fork"). Upstreaming goes via PR.
+   ensure it's pushed to the tyeth fork"). Upstreaming is a separate,
+   deliberate PR (`tyeth/protomq` forks `AdafruitInternalDev/protomq`,
+   a different fork network from `adafruit/protomq`).
 2. **`vendor/wippersnapper-arduino`** — `origin` fetches from
    `adafruit/Adafruit_Wippersnapper_Arduino`; its only push URL is
    the fork `tyeth/adafruit-Adafruit_Wippersnapper_Arduino`. The

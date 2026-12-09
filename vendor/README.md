@@ -36,8 +36,11 @@ can't express:
 
 - **`vendor/protomq`** — `origin` fetches from `adafruit/protomq` but
   has a single push URL, `tyeth/protomq`. A `git push` from inside the
-  submodule lands on the fork only; changes reach upstream via a PR
-  from the fork.
+  submodule lands on the fork only. Upstreaming to `adafruit/protomq` is
+  a separate, deliberate PR: `tyeth/protomq` is a fork of
+  `AdafruitInternalDev/protomq`, not of `adafruit/protomq`, so that PR's
+  branch has to be pushed explicitly (by URL) into `adafruit/protomq`'s
+  network.
 - **`vendor/wippersnapper-arduino`** — same pattern: `origin` fetches
   from `adafruit/Adafruit_Wippersnapper_Arduino` and pushes only to
   `tyeth/adafruit-Adafruit_Wippersnapper_Arduino`. The script also
@@ -90,7 +93,7 @@ To work on a submodule and push the change:
 cd vendor/protomq
 git checkout main                      # submodules are checked out detached by default
 # ... make edits, commit ...
-git push                                # goes to the tyeth/protomq fork only; open a PR upstream
+git push                                # goes to the tyeth/protomq fork only
 cd ../..
 git add vendor/protomq                  # bump the pin in this repo
 git commit -m "vendor: bump protomq pin"

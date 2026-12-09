@@ -9,9 +9,12 @@
 # Why: both upstream repos are adafruit/*, where the maintainer's token has
 # push/admin rights. A bare `git push` inside a submodule must never land on
 # upstream without a PR, so each origin gets a single push URL pointing at the
-# personal fork. Changes reach adafruit/* only via a PR from that fork.
+# personal fork. Changes reach adafruit/* only through a deliberate PR.
 # We push to the fork rather than a dummy `no_push` URL so that the normal
 # "commit in the submodule, push, open a PR" flow still works.
+# Note: tyeth/protomq sits in the AdafruitInternalDev/protomq fork network, not
+# adafruit/protomq's, so a GitHub PR to adafruit/protomq has to come from a
+# branch in adafruit/protomq's own network (pushed explicitly, by URL).
 #
 # Run once after `git submodule update --init`. Safe to re-run.
 
