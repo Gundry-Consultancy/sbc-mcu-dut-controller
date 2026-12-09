@@ -197,17 +197,48 @@ async def test_reboot_host_command_sequence(tmp_path, monkeypatch):
             return _R(0)
 
     tp = FakeTransport()
-    ok = await hr.reboot_host(tp, wait_back_s=4, poll_s=2)
-    assert ok is True
+    ok = await hr.reboot_host(
+        tp, channel_nodes=[(2, "/dev/serial/by-path/s2")], wait_back_s=4, poll_s=2
+    )
+    assert ok and ok.came_back
     flat = [" ".join(c) for c in tp.calls]
-    assert any("all_off" in c for c in flat)
+    # No blind all_off / all_on any more: only the device's own channel is pressed.
+    assert not any("all_off" in c or "all_on" in c for c in flat)
     assert any(c == "sudo reboot" for c in flat)
     assert any(c == "true" for c in flat)  # waited for it back
-    assert any("all_on" in c for c in flat)
-    # ordering: all_off and reboot before all_on
-    assert flat.index(next(c for c in flat if "all_off" in c)) < flat.index(
-        next(c for c in flat if "all_on" in c)
+    # Nothing is switched off before the reboot (pre_off is opt-in): reboot ->
+    # bring-up turn_on -> the on-demand turn_off after the presence check.
+    reboot = flat.index("sudo reboot")
+    assert not any("turn_off" in c for c in flat[:reboot])
+    assert reboot < flat.index("bash -lc ~/turn_on.sh 2") < flat.index("bash -lc ~/turn_off.sh 2")
+
+
+@pytest.mark.asyncio
+async def test_reboot_host_pre_off_is_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(hr.asyncio, "sleep", _noop_sleep)
+
+    class FakeTransport:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def exec(self, argv):
+            self.calls.append(" ".join(argv))
+            return type("R", (), {"exit_status": 0, "stdout": ""})()
+
+    tp = FakeTransport()
+    ok = await hr.reboot_host(
+        tp,
+        channel_nodes=[(0, "/dev/feed"), (2, "/dev/s2")],
+        hub_feed_channels=[0],
+        power_up={"mode": "cascade", "pre_off": True},
+        wait_back_s=4,
+        poll_s=2,
     )
+    assert ok
+    reboot = tp.calls.index("sudo reboot")
+    # opted in: device channel 2 off before the reboot; feed ch0 never touched
+    assert tp.calls[:reboot] == ["bash -lc ~/turn_off.sh 2"]
+    assert not any(c.endswith(".sh 0") for c in tp.calls)
 
 
 @pytest.mark.asyncio
@@ -259,7 +290,7 @@ async def test_reboot_host_sequential_per_channel_bringup(monkeypatch):
         wait_back_s=4,
         poll_s=2,
     )
-    assert ok is True
+    assert ok and ok.came_back
     flat = [" ".join(c) for c in tp.calls]
     assert any("turn_on.sh 4" in c for c in flat) and any("turn_on.sh 1" in c for c in flat)
     assert not any("all_on" in c for c in flat)  # sequential, NOT the all_on storm

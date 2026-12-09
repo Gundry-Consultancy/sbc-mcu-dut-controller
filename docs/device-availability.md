@@ -134,6 +134,11 @@ the thin async wrapper that calls it on a timer.
      switched. If one board on such a channel is given `solenoid_channel`,
      record the other boards on it with the same channel too, or the guard
      cannot tell that the channel is shared.
+   - **Hub-feed channels are never switched, by anything.** List a channel that
+     feeds a whole hub on its host (`hub_feed_channels: [0]` in the topology;
+     rpi-hil003 ch0 is set). The probe then checks a device on it passively
+     only, whatever the overrides (per-device `force_power_probe` included);
+     reboots, bring-ups, job power and stage recovery skip it too.
    - **Overrides** for a device whose presence check can lie (a hub that
      enumerates while the DUT behind it is dead): `HIL_AVAIL_FORCE_POWER_PROBE=true`
      (every device) or `force_power_probe: true` on the device (topology YAML,
@@ -223,7 +228,7 @@ skipped.
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
 | `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
-| `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery run `all_off → reboot → all_on` |
+| `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery reboot the host (reboot → sequential/cascade power-up with hub verification; hub-feed channels never pressed; no pre-reboot OFF unless `power_up.pre_off`) |
 
 ## Status / scope
 
@@ -236,13 +241,26 @@ skipped.
   `retry_*` / `build_target`, so DB-set availability survives re-seed (verified
   live); `model` / `capabilities` / port fields stay topology-authoritative.
 - **Wedged-host auto-recovery (dwc_otg):** when `enter_bootloader` exhausts all
-  recovery *and* the by-path serial node is still absent, it raises
+  recovery, the by-path serial node is still absent, *and* the host shows
+  host-level evidence (`host_recovery.WedgeEvidence`: host-controller errors in
+  dmesg, the DUT's parent hub missing, or an always-on peer missing together
+  with its own parent hub), it raises
   `HostUsbWedgedError`; firmware-bench flags the host's devices
-  `unavailable/temporary` + the host `reboot_required` (and the registry refuses
-  new jobs on them). The reconciler then drains in-flight jobs and — gated by
-  `HIL_AUTO_HOST_REBOOT` — reboots the host (`all_off → sudo reboot → wait →
-  all_on`) and clears the devices. Validated live 2026-06-15. See
-  `host_recovery.py` and the memory `dwc-otg-wedge-hides-bench-reboot-fixes`.
+  `unavailable/temporary` (rows already `permanent` are left alone) + the host
+  `reboot_required` (and the registry refuses new jobs on them). Without that
+  evidence it raises `DutLostError` instead and flags only the device (a blank
+  native-USB ESP32-S2 erased by the job is the 2026-12-09 example). The
+  reconciler then drains in-flight jobs and — gated by `HIL_AUTO_HOST_REBOOT` —
+  reboots the host (`sudo reboot` → wait → `power_up_host`: sequential
+  on/check/off per device channel, or `cascade`: every port on in order, ≥2
+  passes until the USB tree is stable, ports left on; a host
+  `hub_feed_channels` entry is never pressed, only verified by its hub
+  enumerating) and clears the wedge-flagged devices. Nothing is switched off
+  before the reboot unless `power_up.pre_off: true`. A host that comes back
+  with an expected hub dark is not rebooted again; its devices stay flagged
+  with the hub named. After a **manual** reboot, run `POST
+  /v1/hosts/{id}/power-up` (MCP `power_up_host`). See `host_recovery.py` and
+  the hil-bench-recovery skill.
 - **Next** (see [`HANDOFF.md`](HANDOFF.md) for the full plan):
   1. **Tolerate a host reboot between test runs** — a CI job runs 3 firmware-bench
      jobs in sequence; an auto-reboot mid-job must not hard-fail the rest.

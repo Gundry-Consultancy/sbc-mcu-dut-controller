@@ -44,6 +44,28 @@ hosts:
   - mcp23017
   - usbip-server
   - cameras
+  # ch0 powers the Unexpected Maker Smart USB Hub at 1-1.1.1 (6 DUT ports +
+  # built-ins behind it): the controller never switches it (no reboot all_off,
+  # no probe, no job power, refused by the solenoid adapter itself).
+  hub_feed_channels: [0]
+  # 1-1.1.1.1 is that hub's own ESP32-S3 controller, NOT a DUT: resetting it
+  # (esptool, an open, a uhubctl/port switch) reboots the hub controller and
+  # every Maker DUT port drops. No stage, route or recovery step may touch it.
+  protected_usb_paths: ["1-1.1.1.1"]
+  # 7-port hub = Genesys 1-1 (ports 1-1.2/.3/.4 = ch4/ch5/ch6) + Genesys 1-1.1
+  # (1-1.1.2/.3/.4 = ch1/ch2/ch3; 1-1.1.1 = ch0, the hub feed). The second
+  # section only enumerates once every upstream port is on, so after a reboot
+  # (or POST /v1/hosts/rpi-hil003/power-up after a manual one) every port is
+  # enabled in order, twice, until the USB tree stops changing. ch0 is only
+  # verified ON, by 1-1.1.1 enumerating (expect_hubs). The Maker hub's own DUT
+  # ports are switched by its web API; that step goes in after_channels once a
+  # smart-hub power backend registers its handler (host_recovery.POWER_UP_HOOKS).
+  power_up:
+    mode: cascade
+    order: [4, 5, 6, 1, 2, 3]
+    min_passes: 2
+    max_passes: 4
+    expect_hubs: ["1-1", "1-1.1", "1-1.1.1"]
 - id: rpi-hil004
   role: sbc-fleet
   addr: rpi-hil004

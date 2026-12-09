@@ -255,6 +255,16 @@ async def patch_device(
                         raise HTTPException(
                             status_code=422, detail=f"unknown {field}: {changes[field]!r}"
                         )
+        from hil_controller.usb_protection import device_record_refusal
+
+        addressing = {"host_id", "hub_host_id", "hub_port_path", "serial_port"}
+        refused = (
+            await device_record_refusal(db, {**changes, "id": device_id}, current=dict(row))
+            if addressing & changes.keys()
+            else None
+        )
+        if refused:
+            raise HTTPException(status_code=422, detail=refused)
         if "capabilities" in changes:
             changes["capabilities_json"] = json.dumps(changes.pop("capabilities"))
         status_now = changes.get("status", row["status"])

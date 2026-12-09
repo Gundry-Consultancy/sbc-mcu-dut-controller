@@ -368,9 +368,10 @@ async def test_power_cycle_fallback_allowed_by_model_hint_without_flasher() -> N
 
 @pytest.mark.asyncio
 async def test_recover_via_hub_raises_host_wedged_when_node_absent() -> None:
-    """Full recovery exhausted (touch + USB-JTAG reset + hub cycle) AND the serial
-    node never appears → HostUsbWedgedError (not a generic StageError), so the
-    controller can flag the host for reboot."""
+    """Full recovery exhausted (touch + USB-JTAG reset + hub cycle), the serial
+    node never appears AND the host shows it too (the DUT's parent hub is gone)
+    → HostUsbWedgedError (not a generic StageError), so the controller can flag
+    the host for reboot."""
 
     class _FakeFlasher:
         async def force_download_via_reset(self, **kw):
@@ -386,9 +387,9 @@ async def test_recover_via_hub_raises_host_wedged_when_node_absent() -> None:
 
     dut = _transport()
     dut.exec = AsyncMock(side_effect=dut_exec)
-    ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4})
+    ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4, "hub_port_path": "1-1.2"})
     ctx.make_flasher = lambda which: _FakeFlasher()  # type: ignore[method-assign]
-    with pytest.raises(HostUsbWedgedError):
+    with pytest.raises(HostUsbWedgedError, match="parent hub 1-1 MISSING"):
         await _recover_download_via_hub({}, ctx, reason="touch + USB-JTAG reset failed")
 
 

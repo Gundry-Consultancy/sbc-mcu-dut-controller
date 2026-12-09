@@ -56,31 +56,10 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
             from hil_controller.hosts.esp_bridge import bridge_client_of
 
             # Reboot fn for wedged-host recovery: build the host's transport from
-            # the registry and run the all_off → reboot → all_on sequence. Gated
-            # by HIL_AUTO_HOST_REBOOT inside recover_wedged_hosts.
-            async def _channel_nodes(host_id: str) -> list[tuple[int, str]]:
-                """(solenoid_channel, by-path node) for the host's devices, channel-sorted.
-
-                Drives the gentle sequential per-channel bring-up after a reboot (one
-                channel at a time, avoiding the all_on dwc_otg storm)."""
-                from hil_controller.db.connection import get_db
-
-                rows: list[tuple[int, str]] = []
-                async with get_db(_db_path) as db:
-                    cur = await db.execute(
-                        "SELECT solenoid_channel, serial_port FROM devices "
-                        "WHERE (host_id=? OR hub_host_id=?) AND solenoid_channel IS NOT NULL",
-                        (host_id, host_id),
-                    )
-                    for r in await cur.fetchall():
-                        rows.append((int(r["solenoid_channel"]), r["serial_port"] or ""))
-                # dedupe channels (multiple device rows can share one), sort for determinism
-                seen: dict[int, str] = {}
-                for ch, node in rows:
-                    seen.setdefault(ch, node)
-                return sorted(seen.items())
-
-            async def _reboot_host(host_id: str) -> bool:
+            # the registry and run reboot_host (sudo reboot -> power_up_host; hub
+            # feeds never touched, nothing switched off unless power_up.pre_off).
+            # Gated by HIL_AUTO_HOST_REBOOT inside recover_wedged_hosts.
+            async def _reboot_host(host_id: str) -> Any:
                 if host_registry is None:
                     return False
                 try:
@@ -92,10 +71,8 @@ def create_app(db_path: str | None = None, topology_file: str | None = None) -> 
                     # flagged for an operator (power-cycle the bridge itself).
                     log.warning("host %s is an esp-usbip-bridge: no automatic reboot", host_id)
                     return False
-                channel_nodes = await _channel_nodes(host_id)
-                return await host_recovery.reboot_host(
-                    transport, channel_nodes=channel_nodes or None
-                )
+                plan = await host_recovery.host_power_plan(_db_path, host_id)
+                return await host_recovery.reboot_host(transport, **plan.kwargs())
 
             # Presence probe: is the device actually back on its host? Lets the
             # reconciler auto-clear a temporary outage once the device

@@ -70,7 +70,18 @@ CREATE TABLE IF NOT EXISTS hosts (
     -- (default http://<addr>) and the NAME of the env var holding its bearer
     -- token. The token value itself is never stored.
     api_url             TEXT,
-    token_env           TEXT
+    token_env           TEXT,
+    -- USB power layout (see host_recovery.py "Hub-feed channels"). JSON list of
+    -- solenoid channels that power a whole downstream hub, not one DUT: the
+    -- controller never switches them (reboot, bring-up, probe, job power).
+    hub_feed_channels_json TEXT NOT NULL DEFAULT '[]',
+    -- JSON object: how to bring the host's USB tree up after a reboot
+    -- ({"mode": "sequential"|"cascade", ...}); NULL = sequential.
+    power_up_json       TEXT,
+    -- JSON list of USB busids (e.g. ["1-1.1.1.1"], a smart hub's own
+    -- controller) that no stage, route or recovery step may reset, flash, open
+    -- or power-switch (see usb_protection.py).
+    protected_usb_paths_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS devices (

@@ -350,6 +350,19 @@ def create_server(
         )
 
     @server.tool(annotations=MUTATING)
+    async def power_up_host(host_id: str) -> Any:
+        """Power a bench host's USB tree up and verify it, e.g. after a manual reboot.
+
+        Runs the host's power-up routine (ON presses only in cascade mode; hub-feed
+        channels and protected USB paths are never switched) and reports whether
+        every expected hub enumerated (`ok`, `missing_hubs`). Refused while jobs
+        run on the host. Clears a host's wedge flag when the tree comes up whole.
+        """
+        return await client.request(
+            "POST", f"/v1/hosts/{_segment(host_id)}/power-up", timeout=300
+        )
+
+    @server.tool(annotations=MUTATING)
     async def cancel_job(job_id: str) -> Any:
         """Cancel this job and let the controller release its hardware lease."""
         return await client.request("POST", f"/v1/jobs/{_segment(job_id)}/cancel")

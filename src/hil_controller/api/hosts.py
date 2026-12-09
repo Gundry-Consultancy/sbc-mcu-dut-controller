@@ -29,6 +29,24 @@ class HostSummary(BaseModel):
     device_count: int
     # Merged detected+override hardware, live load, and work-speed score.
     hardware: dict[str, Any] | None = None
+    # Solenoid channels feeding a whole hub (never switched by the controller)
+    # and the post-reboot power-up mode; see host_recovery.py.
+    hub_feed_channels: list[int] = []
+    power_up: dict[str, Any] | None = None
+    # USB busids the controller never resets, flashes, opens or power-switches.
+    protected_usb_paths: list[str] = []
+
+
+def _power_fields(row: Any) -> dict[str, Any]:
+    keys = row.keys()
+    feeds = row["hub_feed_channels_json"] if "hub_feed_channels_json" in keys else None
+    power_up = row["power_up_json"] if "power_up_json" in keys else None
+    protected = row["protected_usb_paths_json"] if "protected_usb_paths_json" in keys else None
+    return {
+        "hub_feed_channels": json.loads(feeds or "[]"),
+        "power_up": json.loads(power_up) if power_up else None,
+        "protected_usb_paths": json.loads(protected or "[]"),
+    }
 
 
 class HostDetail(HostSummary):
@@ -63,6 +81,7 @@ async def list_hosts(request: Request, _auth: Auth) -> list[HostSummary]:
             capabilities=json.loads(r["capabilities_json"]),
             device_count=r["device_count"],
             hardware=host_hardware.host_hw_view(dict(r)),
+            **_power_fields(r),
         )
         for r in rows
     ]
@@ -102,6 +121,7 @@ async def get_host(request: Request, host_id: str, _auth: Auth) -> HostDetail:
         capabilities=json.loads(row["capabilities_json"]),
         device_count=len(device_rows),
         hardware=host_hardware.host_hw_view(dict(row)),
+        **_power_fields(row),
         ssh_user=row["ssh_user"],
         devices=[dict(d) for d in device_rows],
         recent_jobs=[dict(j) for j in job_rows],
@@ -248,3 +268,57 @@ async def list_exportable_busids(
         ],
         error=inventory.error,
     )
+
+
+@router.post("/{host_id}/power-up")
+async def power_up_host_route(request: Request, host_id: str, _auth: Auth) -> dict[str, Any]:
+    """Bring the host's USB tree up and verify it (the post-reboot routine).
+
+    Run it after a MANUAL reboot of a bench host (the auto-reboot path runs it
+    itself). It follows the host's ``power_up`` (cascade or sequential), never
+    switches a hub-feed channel, and then checks that every expected hub
+    enumerated (``power_up.expect_hubs`` plus the parent hubs of always-powered
+    devices). ``ok: false`` with ``missing_hubs`` means a hub stayed dark: power
+    it by hand (its feed channel, or a smart hub's own port control).
+
+    When the host was flagged ``reboot_required`` (a USB wedge), a successful
+    power-up clears that flag and the wedge-flagged devices; a power-up with a
+    dark hub sets the host available again but keeps those devices unavailable
+    with a reason naming the hub.
+
+    Refused (409) while jobs run on the host: the sequential mode switches device
+    channels off again, which would cut a running DUT.
+    """
+    from hil_controller import host_recovery
+
+    db_path: str = request.app.state.db_path
+    async with get_db(db_path) as db:
+        cur = await db.execute("SELECT id, status, transport FROM hosts WHERE id=?", (host_id,))
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    if (row["transport"] or "ssh") in ("none", "esp-usbip-bridge"):
+        raise HTTPException(
+            status_code=409, detail=f"host {host_id} has no shell transport to power up"
+        )
+    active = await host_recovery.host_active_job_count(db_path, host_id)
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"host {host_id} has {active} job(s) in flight; power-up refused",
+        )
+    registry = getattr(request.app.state, "host_registry", None)
+    try:
+        transport = registry.transport_for(host_id) if registry is not None else None
+    except KeyError:
+        transport = None
+    if transport is None:
+        raise HTTPException(status_code=409, detail=f"no transport for host {host_id}")
+    plan = await host_recovery.host_power_plan(db_path, host_id)
+    result = await host_recovery.power_up_host(transport, **plan.kwargs())
+    body = {"host_id": host_id, **result.as_dict(), "recovery": None}
+    if result.ok or row["status"] == "reboot_required":
+        # A whole tree clears wedge / dark-hub flags whatever the host status;
+        # a dark hub on a reboot_required host stops the reboot loop.
+        body["recovery"] = await host_recovery.apply_power_up_result(db_path, host_id, result)
+    return body

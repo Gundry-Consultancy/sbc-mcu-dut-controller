@@ -132,7 +132,21 @@ class HostUsbWedgedError(StageError):
     appeared. That signature — a DUT absent from the bus that no power-cycle
     brings back — points at a wedged host USB stack (the Pi's ``dwc_otg``, which
     is NOT runtime-rebindable) rather than a stuck board, so the controller can
-    react by flagging the host for a reboot instead of just failing the job."""
+    react by flagging the host for a reboot instead of just failing the job.
+
+    Raised ONLY with host-level evidence (see
+    :class:`~hil_controller.host_recovery.WedgeEvidence`): host-controller errors
+    in dmesg, the DUT's parent hub gone, or an always-on peer device missing too.
+    A single DUT that vanishes on its own raises :class:`DutLostError` instead."""
+
+
+class DutLostError(StageError):
+    """The DUT left USB and no recovery brought it back, but the host looks
+    healthy (no host-controller errors, parent hub present, always-on peers
+    present). That is a board problem, not a host wedge: typically a native-USB
+    ESP32-S2 erased by this very job, which does not enumerate at all until BOOT
+    (GPIO0) is held during RESET. The host is NOT flagged for a reboot; only the
+    device is marked unavailable."""
 
 
 class _RecordingTransport:
@@ -290,6 +304,28 @@ class BenchContext:
     #: Controller-local path of the job's firmware image. ``bridge_rescue`` stages
     #: upload it to the bridge themselves, so it is never staged on a USB host.
     local_firmware_path: str = ""
+    #: Solenoid channels of the DUT's host that feed a whole hub (host
+    #: ``hub_feed_channels``). Stages never switch them, even when the device
+    #: record names one as its ``solenoid_channel``.
+    hub_feed_channels: frozenset[int] = frozenset()
+    #: OTHER devices on the DUT's host that should be enumerated right now (no
+    #: on-demand channel of their own), as ``(serial_node, parent_hub_busid)``
+    #: (a bare node string = parent unknown). Wedge evidence: a peer gone
+    #: together with its parent hub points at the host USB stack; a peer gone
+    #: under a present hub is that hub's ports switched off, not a wedge. Idle
+    #: on-demand DUTs are off by design and are never listed.
+    host_peer_nodes: list[Any] = field(default_factory=list)
+    #: False when the DUT's USB lives on another box (esp-usbip-bridge DUTs
+    #: attached over USB/IP): the local sysfs/dmesg then say nothing about it.
+    usb_on_dut_host: bool = True
+    #: What this job last did that can knock the DUT off USB by itself ("erase",
+    #: "flash write", "reset", "blank flash" ...). A DUT that disappears after
+    #: one of these is reported as lost, never as a host wedge.
+    dut_disturbed: str = ""
+    #: USB busids of the DUT's host that are infrastructure, never a DUT (host
+    #: ``protected_usb_paths``, e.g. a smart hub's own controller). No stage may
+    #: address them: :func:`run_stages` refuses the pipeline up front.
+    protected_usb_paths: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Route both transports through the recorder so every command — esptool,
@@ -541,6 +577,8 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         state = await _diagnose_boot_state(stage, ctx, flasher)
     else:
         state = "unknown"
+    if state == "blank_or_corrupt_flash":
+        ctx.dut_disturbed = ctx.dut_disturbed or "blank flash"
     if state in ("blank_or_corrupt_flash", "bootloader_error", "app_panic", "unknown"):
         ctx.log_line("rectify: forcing download via USB-JTAG reset (--before default_reset)")
         if await flasher.force_download_via_reset(
@@ -579,12 +617,36 @@ def _bridge_power(ctx: BenchContext) -> BridgePortPower | None:
     return BridgePortPower(client, str(port), force=force)
 
 
-def _has_hub_power(ctx: BenchContext) -> bool:
-    """True when the DUT can be power-cycled (solenoid channel or bridge port)."""
-    return (
-        ctx.device.get("solenoid_channel") is not None
-        or bridge_power_force(ctx.device) is not None
+def _switchable_channel(ctx: BenchContext) -> int | None:
+    """The DUT's own solenoid channel, or None when it has none or the channel
+    feeds a whole hub (host ``hub_feed_channels``): a hub-feed channel is never
+    switched by a stage, it would power-cycle every board behind that hub."""
+    channel = ctx.device.get("solenoid_channel")
+    if channel is None:
+        return None
+    if int(channel) in ctx.hub_feed_channels:
+        return None
+    return int(channel)
+
+
+def _solenoid(ctx: BenchContext) -> SolenoidHubAdapter:
+    """The DUT host's solenoid hub, carrying its hub feeds: the adapter itself
+    refuses to cut a hub-feed channel, whatever the stage asked for."""
+    return SolenoidHubAdapter(
+        transport=ctx.hub_transport, sudo=ctx.sudo, hub_feed_channels=ctx.hub_feed_channels
     )
+
+
+def _feed_note(ctx: BenchContext) -> str:
+    channel = ctx.device.get("solenoid_channel")
+    if channel is not None and int(channel) in ctx.hub_feed_channels:
+        return f" (solenoid ch {channel} feeds a whole hub on this host; never switched)"
+    return ""
+
+
+def _has_hub_power(ctx: BenchContext) -> bool:
+    """True when the DUT can be power-cycled (its own solenoid channel or a bridge port)."""
+    return _switchable_channel(ctx) is not None or bridge_power_force(ctx.device) is not None
 
 
 def _power_label(ctx: BenchContext, bridge: BridgePortPower | None) -> str:
@@ -607,10 +669,12 @@ async def _hub_power_cycle(
     the job log as complete as the solenoid CLI transcript.
     """
     if bridge is None:
-        channel = ctx.device.get("solenoid_channel")
+        channel = _switchable_channel(ctx)
         if channel is None:
-            raise StageError("no solenoid channel or bridge hub port to power-cycle")
-        hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+            raise StageError(
+                "no solenoid channel or bridge hub port to power-cycle" + _feed_note(ctx)
+            )
+        hub = _solenoid(ctx)
         try:
             await hub.power_cycle(
                 int(channel), off_s=off_s, settle_s=settle_s, post_off_s=post_off_s
@@ -643,9 +707,11 @@ async def _recover_download_via_hub(
     no solenoid channel (or bridge hub port) to cycle.
     """
     bridge = _bridge_power(ctx)
-    channel = ctx.device.get("solenoid_channel")
+    channel = _switchable_channel(ctx)
     if channel is None and bridge is None:
-        raise StageError(f"{reason}: no solenoid channel to power-cycle for recovery")
+        raise StageError(
+            f"{reason}: no solenoid channel to power-cycle for recovery" + _feed_note(ctx)
+        )
     # Recovery means clearing a wedge, so depower generously (long OFF hold +
     # depower settle) rather than a quick latch toggle — a brief off often won't
     # drop a wedged native-USB board's power. Tunable via the stage.
@@ -691,10 +757,7 @@ async def _recover_download_via_hub(
         # signal instead of a generic StageError.
         port = ctx.flash_serial_port or ctx.log_serial_port
         if port and not await _serial_node_present(ctx, port):
-            raise HostUsbWedgedError(
-                f"{reason}: serial node {port!r} absent after full recovery "
-                "(touch + USB-JTAG reset + hub power-cycle) — host USB stack likely wedged"
-            ) from exc
+            await _raise_dut_absent(ctx, reason=reason, port=port, exc=exc)
         raise
     ctx.log_line("device is in ROM download mode (after hub recovery)")
 
@@ -715,7 +778,7 @@ async def _enter_bootloader_sam(stage: dict[str, Any], ctx: BenchContext) -> Non
     attempts = int(stage.get("attempts", 3))
     settle_s = float(stage.get("settle_s", 2.0))
     catch_s = float(stage.get("catch_s", 30.0))
-    channel = ctx.device.get("solenoid_channel")
+    channel = _switchable_channel(ctx)
     # uf2-msc takes the tight 1200-touch hammer (catch_s); bossac (SAM-BA) the plain loop.
     supports_catch = which == "uf2-msc"
 
@@ -837,6 +900,8 @@ async def _stage_erase(stage: dict[str, Any], ctx: BenchContext) -> None:
         else:
             await flasher.erase()
 
+    # Set BEFORE the call: an erase that fails partway can still leave it blank.
+    ctx.dut_disturbed = "erase"
     await _retry_step(ctx, stage, label="erase", do=_do)
 
 
@@ -863,6 +928,7 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
             f"flash {artifact.path} @ 0x{(artifact.offset or 0):X} via {which}"
             + _reset_flags(stage)
         )
+        ctx.dut_disturbed = ctx.dut_disturbed or "flash write"
         try:
             result = await _retry_step(ctx, stage, label="flash", do=_do)
             if result.bytes_written:
@@ -926,6 +992,42 @@ async def _stage_start_serial_log(stage: dict[str, Any], ctx: BenchContext) -> N
     await ctx.start_serial()
 
 
+async def _raise_dut_absent(
+    ctx: BenchContext, *, reason: str, port: str, exc: BaseException
+) -> None:
+    """The DUT's serial node never came back after full recovery: classify it.
+
+    Raises :class:`HostUsbWedgedError` only with host-level evidence
+    (:func:`~hil_controller.host_recovery.gather_wedge_evidence`): host-controller
+    errors in dmesg, the DUT's parent hub gone, or an always-on peer missing.
+    Otherwise it is this board alone, e.g. a native-USB ESP32-S2 this job just
+    erased, and :class:`DutLostError` is raised: the host is not flagged.
+    """
+    from hil_controller.host_recovery import gather_wedge_evidence
+
+    busid = ctx.device.get("hub_port_path") if ctx.usb_on_dut_host else None
+    peers = ctx.host_peer_nodes if ctx.usb_on_dut_host else []
+    evidence = await gather_wedge_evidence(
+        ctx.dut_transport, busid=str(busid) if busid else None, peer_nodes=peers
+    )
+    detail = evidence.describe()
+    ctx.log_line(f"DUT absent after recovery; host evidence: {detail}")
+    if evidence.wedged:
+        raise HostUsbWedgedError(
+            f"{reason}: serial node {port!r} absent after full recovery "
+            "(touch + USB-JTAG reset + hub power-cycle) and the host shows it too "
+            f"({detail}) — host USB stack likely wedged"
+        ) from exc
+    after = f" right after this job's {ctx.dut_disturbed}" if ctx.dut_disturbed else ""
+    raise DutLostError(
+        f"{reason}: DUT serial node {port!r} absent after full recovery{after}, but the "
+        f"host looks healthy ({detail}). Not a host USB wedge: the host is NOT flagged "
+        "for a reboot. A blank native-USB ESP32-S2/S3 (no app) does not enumerate until "
+        "BOOT (GPIO0) is held during RESET: needs manual BOOT+RESET, then a reflash "
+        "(infra error, not a test verdict)"
+    ) from exc
+
+
 async def _serial_node_present(ctx: BenchContext, path: str) -> bool:
     """True if the DUT's by-path serial node currently exists on the DUT host."""
     if not path:
@@ -973,9 +1075,12 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
     decision, an unmapped device degrades to an esptool soft reset with a warning
     rather than failing the run.
     """
-    channel = ctx.device.get("solenoid_channel")
+    channel = _switchable_channel(ctx)
+    if channel is None and ctx.device.get("solenoid_channel") is not None:
+        ctx.log_line("power_cycle: using the esptool reset" + _feed_note(ctx))
     bridge = _bridge_power(ctx)
     force_esptool = str(stage.get("reset_via") or "").lower() in ("esptool", "soft_reset", "reset")
+    ctx.dut_disturbed = ctx.dut_disturbed or "reset"
     if (channel is None and bridge is None) or force_esptool:
         if not _esptool_resettable(ctx.device):
             raise StageError(
@@ -1012,13 +1117,14 @@ async def _stage_power_cycle(stage: dict[str, Any], ctx: BenchContext) -> None:
     if bridge is not None:
         await _power_cycle_via_bridge(stage, ctx, bridge)
         return
+    assert channel is not None  # the esptool branch above took the no-channel case
 
     off_s = float(stage.get("off_s", 1.0))
     settle_s = float(stage.get("settle_s", 2.0))
     post_off_s = float(stage.get("post_off_s", 0.0))
     port = ctx.log_serial_port or ctx.flash_serial_port
     detect = bool(stage.get("await_enumeration", True)) and bool(port)
-    hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+    hub = _solenoid(ctx)
 
     if not detect:
         ctx.log_line(f"power-cycle solenoid channel {channel} (off {off_s}s, settle {settle_s}s)")
@@ -1500,13 +1606,19 @@ async def _stage_enter_bootsel(stage: dict[str, Any], ctx: BenchContext) -> None
     if bootsel_ch is None:
         await _bootsel_via_touch(stage, ctx, "enter_bootsel")
         return
+    if power_ch is not None and int(power_ch) in ctx.hub_feed_channels:
+        raise StageError(
+            f"enter_bootsel: solenoid ch {power_ch} feeds a whole hub on this host and is "
+            "never switched; BOOTSEL entry by power-cycle is not possible (infra error, "
+            "not a test verdict)"
+        )
     if power_ch is None:
         raise StageError(
             f"enter_bootsel: device {ctx.device.get('id') or '(unknown)'} has no "
             "solenoid_channel to power-cycle while BOOTSEL is held"
         )
     inverted = bool(stage.get("bootsel_inverted", ctx.device.get("bootsel_inverted") or False))
-    hub = SolenoidHubAdapter(transport=ctx.hub_transport, sudo=ctx.sudo)
+    hub = _solenoid(ctx)
     ctx.log_line(
         f"enter_bootsel: hold ch {bootsel_ch}{' (inverted)' if inverted else ''}, "
         f"power-cycle ch {power_ch}"
@@ -1753,6 +1865,7 @@ async def _stage_esptool_rescue(stage: dict[str, Any], ctx: BenchContext) -> Non
                 f"mac={mac} flash={flash_mb}"
             )
         elif action == "erase_flash":
+            ctx.dut_disturbed = "erase"
             await _retry_step(
                 ctx, stage, label="erase_flash",
                 do=lambda: flasher.erase(before=before, after=after),
@@ -3885,10 +3998,40 @@ def validate_stages(stages: list[dict[str, Any]]) -> None:
 
 
 async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
-    """Run each stage in order, logging progress. Aborts on the first failure."""
+    """Run each stage in order, logging progress. Aborts on the first failure.
+
+    Refuses up front (before any stage touches the bench) when the DUT or any
+    stage port parameter addresses one of the host's ``protected_usb_paths``.
+    """
     validate_stages(stages)
+    _refuse_protected_usb_paths(stages, ctx)
     total = len(stages)
     for i, stage in enumerate(stages, start=1):
         stype = stage["type"]
         ctx.log_line(f"── stage {i}/{total}: {stype} ──")
         await STAGE_HANDLERS[stype](stage, ctx)
+
+
+def _refuse_protected_usb_paths(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
+    from hil_controller.usb_protection import (
+        device_protected_hit,
+        protected_hit,
+        refusal,
+        stage_protected_hit,
+    )
+
+    protected = list(ctx.protected_usb_paths)
+    if not protected:
+        return
+    hit = device_protected_hit(ctx.device, protected)
+    for port in (ctx.flash_serial_port, ctx.log_serial_port):
+        hit = hit or (
+            f"port {port} (protected {p})" if (p := protected_hit(port, protected)) else None
+        )
+    if hit:
+        raise StageError(refusal("job", hit) + " (infra error, not a test verdict)")
+    for i, stage in enumerate(stages, start=1):
+        hit = stage_protected_hit(stage, protected)
+        if hit:
+            what = f"stage {i} ({stage.get('type')})"
+            raise StageError(refusal(what, hit) + " (infra error, not a test verdict)")
