@@ -15,19 +15,27 @@ The caller picks the layout with ``proto``, named after the firmware's
   (12); field 5 ``status_bar`` (proto3 bool); ``Write{name=1, message=3}``.
 - ``alpha.2``: Protobuf#235 (firmware #1170). i8080 at tag 4; otherwise as
   alpha.1.
-- ``alpha.5``: Protobuf#246 (firmware #1191). i8080 at tag 4; no backlight /
-  power in Add; field 5 ``optional bool status_bar`` (absent = shown);
+- ``alpha.5`` (**default**): Protobuf#246 (firmware #1191, the LilyGo
+  T-Display-S3 build in use). i8080 at tag 4; no backlight / power in Add;
+  field 5 ``optional bool status_bar`` (absent = shown);
   ``Write{descriptor=1, content.message=2}``.
-- ``alpha.6`` (**default**): Protobuf#247 (``api-v2-display-cleanup``
-  ``d43a0b2``). As alpha.5, but field 5 is ``hide_status_bar`` (inverted).
+- ``alpha.6``: Protobuf#247 (``api-v2-display-cleanup``, head ``4932fe5``).
+  Field 5 becomes ``hide_status_bar`` (inverted). **#247 comments out the
+  board-fixed interfaces** (``TtlRgb666Descriptor``, ``I8080Descriptor``,
+  ``DsiDescriptor``; ``Descriptor`` tags 3/4/5) until a later protobuf PR
+  reintroduces them as a repeated pin list, so there is **no i8080 encoding**
+  under alpha.6: the i8080 builders raise ``ValueError`` (a ``StageError`` in
+  the stage). :func:`encode_display_properties` still supports alpha.6 for
+  the SPI/I2C display Adds that #247 keeps.
 
-Tags common to every layout (names as in #247):
+Tags common to the i8080 layouts (names as in #247):
 
     signal.BrokerToDevice.display          = 36
     display.B2D{add=1, remove=2, write=3, modify=4}
     display.Add{name=1, type=2, driver=3, panel=4, descriptor=5 (alpha.1/2:
                 interface_type), config_display=9, write=10}
-    display.Descriptor{spi=1, i2c=2, ttl_rgb666=3, i8080=4, dsi=5}   (alpha.2+)
+    display.Descriptor{spi=1, i2c=2, ttl_rgb666=3, i8080=4, dsi=5}   (alpha.2-5;
+                       alpha.6 keeps only spi=1, i2c=2)
     display.I8080Descriptor{pin_d0=1..pin_d7=8, pin_cs=9, pin_dc=10, pin_rst=11,
                             pin_write=12, pin_read=13}
     display.DisplayProperties{width=1, height=2, rotation=3, text_size=4, [5]}
@@ -60,7 +68,9 @@ _SIGNAL_B2D_DISPLAY = 36  # ws.signal.BrokerToDevice.display
 _CLASS_TFT = 2            # ws.display.DisplayClass.DC_TFT
 
 PROTO_LAYOUTS: tuple[str, ...] = ("alpha.1", "alpha.2", "alpha.5", "alpha.6")
-DEFAULT_PROTO_LAYOUT = "alpha.6"  # Wippersnapper_Protobuf#247
+#: Layouts that can carry an i8080 display (#247 / alpha.6 comments it out).
+I8080_PROTO_LAYOUTS: tuple[str, ...] = ("alpha.1", "alpha.2", "alpha.5")
+DEFAULT_PROTO_LAYOUT = "alpha.5"  # Wippersnapper_Protobuf#246, firmware #1191
 _PROTO_ALIASES = {
     "2.0.0-alpha.1": "alpha.1",
     "2.0.0-alpha.2": "alpha.2",
@@ -73,7 +83,7 @@ _PROTO_ALIASES = {
 
 
 def resolve_proto_layout(proto: str | None) -> str:
-    """Normalise a ``proto`` selector; ``None``/empty gives the default (#247).
+    """Normalise a ``proto`` selector; ``None``/empty gives the default (alpha.5).
 
     Raises ``ValueError`` for an unknown value so a typo never silently sends
     the wrong wire layout.
@@ -88,6 +98,20 @@ def resolve_proto_layout(proto: str | None) -> str:
             f"{', '.join(PROTO_LAYOUTS)} (default {DEFAULT_PROTO_LAYOUT})"
         )
     return key
+
+
+def resolve_i8080_layout(proto: str | None) -> str:
+    """:func:`resolve_proto_layout`, refusing layouts with no i8080 encoding."""
+    layout = resolve_proto_layout(proto)
+    if layout not in I8080_PROTO_LAYOUTS:
+        raise ValueError(
+            f"display proto {layout} (Wippersnapper_Protobuf#247) has no i8080 encoding: "
+            "#247 comments out I8080Descriptor / Descriptor.i8080 (tag 4) until a later "
+            "protobuf PR reintroduces parallel interfaces; use proto "
+            f"{' / '.join(I8080_PROTO_LAYOUTS)} for firmware that still has i8080 "
+            f"(default {DEFAULT_PROTO_LAYOUT})"
+        )
+    return layout
 
 
 def _i8080_tag(layout: str) -> int:
@@ -171,7 +195,7 @@ def encode_i8080_descriptor(
     proto: str | None = None,
 ) -> bytes:
     """ws.display.Descriptor (alpha.1: InterfaceDescriptor) carrying the i8080 arm."""
-    layout = resolve_proto_layout(proto)
+    layout = resolve_i8080_layout(proto)
     return _len_field(_i8080_tag(layout), encode_i8080_pins(data_pins, cs, dc, rst, wr, rd))
 
 
@@ -199,10 +223,11 @@ def build_display_add_i8080(
     """Full ``ws.signal.BrokerToDevice`` bytes carrying a display Add (i8080 TFT).
 
     ``proto`` selects the wire layout (see the module docstring); default
-    ``alpha.6`` (Protobuf#247). ``backlight`` / ``power`` are encoded only for
-    alpha.1/alpha.2; later layouts have no such fields.
+    ``alpha.5`` (Protobuf#246). ``alpha.6`` (#247) raises ``ValueError``: it has
+    no i8080 arm. ``backlight`` / ``power`` are encoded only for alpha.1/alpha.2;
+    later layouts have no such fields.
     """
-    layout = resolve_proto_layout(proto)
+    layout = resolve_i8080_layout(proto)
     if layout == "alpha.1" and not wr:
         # migrate-api-v2 beginI8080() rejects wr < 0 ("Invalid i8080 control pins!").
         raise ValueError("proto alpha.1 firmware needs the i8080 write strobe pin (wr)")
@@ -241,11 +266,11 @@ def build_display_write_i8080(
     """``ws.signal.BrokerToDevice`` bytes carrying a text Write to an i8080 display.
 
     alpha.1/alpha.2: ``Write{name=1, message=3}`` (the firmware looks the display
-    up by name). alpha.5/alpha.6: ``Write{descriptor=1, content.message=2}``; the
+    up by name). alpha.5: ``Write{descriptor=1, content.message=2}``; the
     firmware matches i8080 displays on ``pin_cs`` only, so the descriptor carries
-    just ``{i8080=4 {pin_cs=9}}``.
+    just ``{i8080=4 {pin_cs=9}}``. alpha.6 (#247) raises: no i8080 arm.
     """
-    layout = resolve_proto_layout(proto)
+    layout = resolve_i8080_layout(proto)
     if layout in ("alpha.1", "alpha.2"):
         if not name:
             raise ValueError(f"proto {layout} Write is keyed by display name")

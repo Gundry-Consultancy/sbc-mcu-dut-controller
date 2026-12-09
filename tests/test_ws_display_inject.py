@@ -7,7 +7,8 @@ One wire layout per firmware ``src/protos/VERSION`` (see ws_display_inject):
 - alpha.2 (Protobuf#235): i8080 at tag 4, otherwise as alpha.1.
 - alpha.5 (Protobuf#246): i8080 at tag 4, no backlight/power, optional
   status_bar=5, Write{descriptor=1, content.message=2}.
-- alpha.6 (Protobuf#247, default): as alpha.5 but field 5 is hide_status_bar.
+- alpha.6 (Protobuf#247): field 5 is hide_status_bar, and the i8080 interface
+  is commented out, so the i8080 builders refuse it. Default is alpha.5.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import pytest
 
 from hil_controller.adapters.ws_display_inject import (
     DEFAULT_PROTO_LAYOUT,
-    PROTO_LAYOUTS,
+    I8080_PROTO_LAYOUTS,
     build_display_add_i8080,
     build_display_write_i8080,
     encode_display_properties,
@@ -28,7 +29,7 @@ from hil_controller.adapters.ws_display_inject import (
 )
 
 DATA_PINS = ["D39", "D40", "D41", "D42", "D45", "D46", "D47", "D48"]
-I8080_TAG = {"alpha.1": 6, "alpha.2": 4, "alpha.5": 4, "alpha.6": 4}
+I8080_TAG = {"alpha.1": 6, "alpha.2": 4, "alpha.5": 4}
 
 
 def _decode(buf: bytes) -> list[tuple[int, Any]]:
@@ -103,11 +104,21 @@ def _i8080_fields(payload: bytes, tag: int) -> list[tuple[int, Any]]:
 # --- layout selector --------------------------------------------------------
 
 
-def test_default_layout_is_protobuf_247() -> None:
-    assert DEFAULT_PROTO_LAYOUT == "alpha.6"
-    assert resolve_proto_layout(None) == "alpha.6"
-    assert resolve_proto_layout("") == "alpha.6"
-    assert _build() == _build(proto="alpha.6")
+def test_default_layout_is_protobuf_246() -> None:
+    assert DEFAULT_PROTO_LAYOUT == "alpha.5"
+    assert resolve_proto_layout(None) == "alpha.5"
+    assert resolve_proto_layout("") == "alpha.5"
+    assert _build() == _build(proto="alpha.5")
+    assert I8080_PROTO_LAYOUTS == ("alpha.1", "alpha.2", "alpha.5")
+
+
+@pytest.mark.parametrize("proto", ["alpha.6", "pb247", "2.0.0-alpha.6"])
+def test_i8080_refused_under_protobuf_247(proto: str) -> None:
+    # #247 comments out I8080Descriptor / Descriptor.i8080: no wire encoding exists.
+    with pytest.raises(ValueError, match="no i8080 encoding"):
+        _build(proto=proto)
+    with pytest.raises(ValueError, match="no i8080 encoding"):
+        build_display_write_i8080(cs="D6", message="hi", proto=proto)
 
 
 @pytest.mark.parametrize(
@@ -135,7 +146,7 @@ def test_unknown_layout_raises(bad: str) -> None:
 # --- i8080 descriptor -------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", PROTO_LAYOUTS)
+@pytest.mark.parametrize("layout", I8080_PROTO_LAYOUTS)
 def test_i8080_tag_and_pins_per_layout(layout: str) -> None:
     pins = _i8080_fields(_build(proto=layout, rd="D9"), I8080_TAG[layout])
     assert [_one(pins, n).decode() for n in range(1, 9)] == DATA_PINS
@@ -146,7 +157,7 @@ def test_i8080_tag_and_pins_per_layout(layout: str) -> None:
     assert _one(pins, 13) == b"D9"  # pin_read
 
 
-@pytest.mark.parametrize("layout", ["alpha.2", "alpha.5", "alpha.6"])
+@pytest.mark.parametrize("layout", ["alpha.2", "alpha.5"])
 def test_wr_rd_omitted_when_unset(layout: str) -> None:
     pins = _i8080_fields(_build(proto=layout, wr=None), 4)
     assert not [f for f, _ in pins if f in (12, 13)]
@@ -196,7 +207,7 @@ def test_no_rails_when_not_given(layout: str) -> None:
     assert sorted(f for f, _ in add) == [1, 2, 3, 5, 9]
 
 
-@pytest.mark.parametrize("layout", ["alpha.5", "alpha.6"])
+@pytest.mark.parametrize("layout", ["alpha.5"])
 def test_backlight_and_power_dropped_from_alpha5(layout: str) -> None:
     plain = _build(proto=layout, rd="D9")
     with_rails = _build(proto=layout, rd="D9", backlight="D38", power="D15")
@@ -207,7 +218,7 @@ def test_backlight_and_power_dropped_from_alpha5(layout: str) -> None:
 # --- Add header + DisplayProperties / status bar polarity -------------------
 
 
-@pytest.mark.parametrize("layout", PROTO_LAYOUTS)
+@pytest.mark.parametrize("layout", I8080_PROTO_LAYOUTS)
 def test_add_header(layout: str) -> None:
     add = _add_fields(_build(proto=layout))
     assert _one(add, 1) == b"tft-19-i8080"
@@ -226,9 +237,6 @@ def test_add_header(layout: str) -> None:
         # alpha.5: optional bool status_bar, sent explicitly either way.
         ("alpha.5", True, [1]),
         ("alpha.5", False, [0]),
-        # alpha.6 / #247: hide_status_bar. Showing the bar = field absent.
-        ("alpha.6", True, []),
-        ("alpha.6", False, [1]),
     ],
 )
 def test_status_bar_polarity_per_layout(
@@ -239,10 +247,13 @@ def test_status_bar_polarity_per_layout(
     assert [v for f, v in props if f == 5] == field5
 
 
-def test_default_never_hides_the_status_bar() -> None:
-    # F-4: under #247 field 5 = 1 means "hide"; the default must not send it.
-    props = _decode(encode_display_properties(320, 170, 1, 2, True))
-    assert 5 not in [f for f, _ in props]
+@pytest.mark.parametrize(("status_bar", "field5"), [(True, []), (False, [1])])
+def test_protobuf_247_hide_status_bar_polarity(status_bar: bool, field5: list[int]) -> None:
+    # F-4: #247 field 5 is hide_status_bar (true = hide). Showing the bar = field
+    # absent, so a #247 display Add (SPI/I2C) never hides the bar by accident.
+    props = _decode(encode_display_properties(320, 170, 1, 2, status_bar, proto="alpha.6"))
+    assert [v for f, v in props if f in (1, 2, 3, 4)] == [320, 170, 1, 2]
+    assert [v for f, v in props if f == 5] == field5
 
 
 # --- Write ------------------------------------------------------------------
@@ -261,8 +272,8 @@ def test_write_by_name_needs_name() -> None:
         build_display_write_i8080(cs="D6", message="hi", proto="alpha.1")
 
 
-@pytest.mark.parametrize("layout", ["alpha.5", "alpha.6"])
-def test_write_by_descriptor_for_alpha5_alpha6(layout: str) -> None:
+@pytest.mark.parametrize("layout", ["alpha.5"])
+def test_write_by_descriptor_for_alpha5(layout: str) -> None:
     sig = build_display_write_i8080(cs="D6", message="hi", name="tft", proto=layout)
     write = _decode(_one(_decode(_one(_decode(sig), 36)), 3))
     assert [f for f, _ in write] == [1, 2]
@@ -307,7 +318,7 @@ def _stage(proto: str | None = None, where: str = "params") -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("proto", "where", "layout"),
     [
-        (None, "params", "alpha.6"),
+        (None, "params", "alpha.5"),
         ("alpha.1", "params", "alpha.1"),
         ("alpha.5", "stage", "alpha.5"),
     ],
@@ -339,3 +350,15 @@ async def test_stage_unknown_layout_is_stage_error(monkeypatch) -> None:
     monkeypatch.setattr(module, "WsI2cProbeInjector", lambda **kw: AsyncMock())
     with pytest.raises(StageError, match="unknown display proto layout"):
         await run_stages([_stage("alpha.9")], _stage_ctx([]))
+
+
+@pytest.mark.asyncio
+async def test_stage_refuses_i8080_under_protobuf_247(monkeypatch) -> None:
+    import hil_controller.adapters.ws_i2c_inject as module
+    from hil_controller.adapters.bench_stages import StageError, run_stages
+
+    injector = AsyncMock()
+    monkeypatch.setattr(module, "WsI2cProbeInjector", lambda **kw: injector)
+    with pytest.raises(StageError, match="no i8080 encoding"):
+        await run_stages([_stage("alpha.6")], _stage_ctx([]))
+    injector._echo.assert_not_awaited()

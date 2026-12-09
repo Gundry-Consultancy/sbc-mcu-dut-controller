@@ -53,7 +53,7 @@ means writing a spec, not editing the driver.
       "data_pins": ["D39","D40","D41","D42","D45","D46","D47","D48"],
       "cs": "D6", "dc": "D7", "rst": "D5", "wr": "D8", "rd": "D9",
       "width": 320, "height": 170, "rotation": 1, "text_size": 2, "status_bar": true,
-      "proto": "alpha.6" },
+      "proto": "alpha.5" },
     { "step": "display_write", "name": "tft", "message": "line1\nline2" },
     { "step": "capture", "exposure_us": 32000, "gain": 3.0,
       "roi": [1270,770,235,135,2304,1296], "out": "/tmp/hil-display-capture.jpg" }
@@ -75,18 +75,25 @@ Step kinds (each takes optional `settle_s`):
   |---|---|---|---|---|---|
   | `alpha.1` | `api-v2` 5fd06d0c13 / `migrate-api-v2` 317d8807, UAT #1114 | 6 | sent (`Add` 11 / 12) | `status_bar` | by `name` |
   | `alpha.2` | Protobuf#235 / Arduino #1170 | 4 | sent | `status_bar` | by `name` |
-  | `alpha.5` | Protobuf#246 / Arduino #1191 | 4 | dropped (board defines) | `optional status_bar` | by descriptor |
-  | `alpha.6` (default) | Protobuf#247 | 4 | dropped (board defines) | `hide_status_bar` (inverted) | by descriptor |
+  | `alpha.5` (default) | Protobuf#246 / Arduino #1191 | 4 | dropped (board defines) | `optional status_bar` | by descriptor |
+  | `alpha.6` | Protobuf#247 | **none**: refused | n/a | `hide_status_bar` (inverted) | n/a |
 
-  With `alpha.6` the builder omits field 5 when the bar is wanted and sends
-  `hide_status_bar = true` only for `"status_bar": false`, so a bar is never
-  hidden by accident. Set `backlight_inverted` / `power_inverted` for
-  active-low rails (alpha.1/2 only). An unknown value fails the stage.
+  **Protobuf#247 has no i8080 encoding.** It comments out the board-fixed
+  interfaces (`TtlRgb666Descriptor`, `I8080Descriptor`, `DsiDescriptor`;
+  `Descriptor` tags 3/4/5) until a later protobuf PR reintroduces them as a
+  repeated pin list. So `proto: alpha.6` fails the `display_add_i8080` stage
+  with a clear error, and the i8080 builder will change again with that PR.
+  #247's `hide_status_bar` polarity (field 5, true = hide) still applies to every
+  SPI/I2C display Add under #247: `encode_display_properties(..., proto="alpha.6")`
+  omits field 5 when the bar is wanted and sends `hide_status_bar = true` only
+  for `"status_bar": false`, so a bar is never hidden by accident.
+  Set `backlight_inverted` / `power_inverted` for active-low rails (alpha.1/2
+  only). An unknown value fails the stage.
   **Companion change:** the firmware repo's `hil_display_test.py` must forward
   `proto` into the stage params (at `migrate-api-v2` it forwards only the pin /
-  geometry keys), so until it does every spec gets the default `alpha.6`.
+  geometry keys), so until it does every spec gets the default `alpha.5`.
 - **`display_write`** — `{name, message}`; `name` picks the earlier
-  `display_add` step. For `alpha.5`/`alpha.6` the Write is
+  `display_add` step. For `alpha.5` the Write is
   `ws.display.Write{descriptor=1, content.message=2}`, identifying the display
   by its `Descriptor` (i8080: `{i8080=4 {pin_cs=9}}`, as the firmware matches
   i8080 displays on cs only). For `alpha.1`/`alpha.2` it is

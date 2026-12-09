@@ -16,7 +16,8 @@ def _varint(n):
 def _lenfield(field, payload):
     return _varint((field << 3) | 2) + _varint(len(payload)) + payload
 
-PROTO_LAYOUTS = ("alpha.1", "alpha.2", "alpha.5", "alpha.6")
+# i8080-capable display.proto layouts; Protobuf#247 (alpha.6) comments i8080 out.
+PROTO_LAYOUTS = ("alpha.1", "alpha.2", "alpha.5")
 
 def i8080_descriptor(cs):
     """ws.display.Descriptor{i8080=4 {pin_cs=9}} — the firmware matches i8080
@@ -27,7 +28,7 @@ def display_write_signal(proto, name, cs, message):
     """ws.signal.BrokerToDevice(display=36) -> ws.display.B2D(write=3) -> Write.
 
     alpha.1 / alpha.2 firmware: Write{name=1, message=3} (looked up by name).
-    alpha.5 / alpha.6 (Protobuf#246 / #247): Write{descriptor=1, content.message=2}."""
+    alpha.5 (Protobuf#246): Write{descriptor=1, content.message=2}."""
     if proto in ("alpha.1", "alpha.2"):
         write = _lenfield(1, name.encode()) + _lenfield(3, message.encode())
     else:
@@ -49,9 +50,10 @@ def main():
     ap.add_argument("--window-minutes", type=int, default=25)
     ap.add_argument("--deadline-s", type=int, default=420)
     ap.add_argument("--no-power-cycle", action="store_true")
-    ap.add_argument("--proto", choices=PROTO_LAYOUTS, default="alpha.6",
+    ap.add_argument("--proto", choices=PROTO_LAYOUTS, default="alpha.5",
                     help="display.proto layout of the flashed firmware "
-                         "(src/protos/VERSION); alpha.6 = Wippersnapper_Protobuf#247")
+                         "(src/protos/VERSION); alpha.5 = Wippersnapper_Protobuf#246 "
+                         "(firmware #1191). #247 has no i8080 interface.")
     args = ap.parse_args()
 
     base = (os.environ.get("HIL_API_BASE") or "http://192.168.1.169:8080").rstrip("/")

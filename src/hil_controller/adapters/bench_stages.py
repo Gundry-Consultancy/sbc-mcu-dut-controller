@@ -2273,8 +2273,9 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
       kind          a known builder: "display_add_i8080".
       params        kwargs for the builder. display_add_i8080 takes
                     params.proto (or stage proto) = the firmware's display
-                    proto layout: "alpha.1" | "alpha.2" | "alpha.5" |
-                    "alpha.6" (Protobuf#247, default).
+                    proto layout: "alpha.1" | "alpha.2" | "alpha.5" (default,
+                    Protobuf#246 / firmware #1191). "alpha.6" (Protobuf#247)
+                    fails the stage: #247 comments out the i8080 interface.
       uid / topic   target override; otherwise wait_for_checkin derives the uid.
       checkin_timeout_s (150), settle_s (0), io_username ("hil").
       expect_i2c    optional reading bounds / sea-level reference assertion.
@@ -2315,15 +2316,15 @@ async def _stage_inject_protobuf(stage: dict[str, Any], ctx: BenchContext) -> No
     elif kind == "display_add_i8080":
         from hil_controller.adapters.ws_display_inject import (
             build_display_add_i8080,
-            resolve_proto_layout,
+            resolve_i8080_layout,
         )
 
         p = stage.get("params", {})
         # Wire layout of the flashed firmware's display.proto (alpha.1 / alpha.2 /
-        # alpha.5 / alpha.6 = Protobuf#247, the default). params.proto wins over
-        # a stage-level proto.
+        # alpha.5 = Protobuf#246, the default; #247 has no i8080 arm and is
+        # refused). params.proto wins over a stage-level proto.
         try:
-            layout = resolve_proto_layout(p.get("proto") or stage.get("proto"))
+            layout = resolve_i8080_layout(p.get("proto") or stage.get("proto"))
         except ValueError as exc:
             raise StageError(f"inject_protobuf display_add_i8080: {exc}") from exc
         ctx.log_line(f"inject_protobuf: display_add_i8080 proto={layout}")
