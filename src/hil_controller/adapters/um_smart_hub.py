@@ -239,9 +239,8 @@ async def um_hub_port_claimant(
         if not hub:
             continue
         try:
-            if hub_base_url(str(hub.get("url") or hub.get("host") or "")) == base and int(
-                hub.get("port")
-            ) == int(port):
+            same_url = hub_base_url(str(hub.get("url") or hub.get("host") or "")) == base
+            if same_url and int(str(hub.get("port"))) == int(port):
                 return str(r["id"])
         except (TypeError, ValueError):
             continue
@@ -382,7 +381,8 @@ def rails_problem(body: Any) -> str | None:
     """
     if not isinstance(body, dict):
         return "no hub status"
-    power = body.get("power") if isinstance(body.get("power"), dict) else {}
+    raw = body.get("power")
+    power: dict[str, Any] = raw if isinstance(raw, dict) else {}
     main = body.get("main5v", power.get("main_5v"))
     upstream = body.get("upstream5v", power.get("upstream_5v"))
     missing = [
