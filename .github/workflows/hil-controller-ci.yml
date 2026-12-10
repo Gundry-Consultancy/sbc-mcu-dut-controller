@@ -45,6 +45,8 @@ jobs:
   # against the Wippersnapper_Protobuf ref the builders target, and fail if
   # any of them still skips (A-27).
   node-sender:
+    permissions:
+      contents: read  # npm ci runs third-party install scripts
     runs-on: ubuntu-latest
     env:
       PROTOBUF_REF: 7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8  # api-v2, Protobuf#247
@@ -81,7 +83,7 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install -e ".[test]"
+        run: pip install -e ".[test,mcp]"  # mcp: the MCP proto_send tool test
 
       - name: Node sender tests
         shell: bash  # -eo pipefail: a failing pytest fails the step despite the tee
