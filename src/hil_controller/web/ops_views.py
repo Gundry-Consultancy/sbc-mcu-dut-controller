@@ -130,6 +130,23 @@ def _csv(value: str) -> list[str]:
     return [p.strip() for p in (value or "").split(",") if p.strip()]
 
 
+async def _device_records(db_path: str) -> dict[str, dict[str, Any]]:
+    """Device rows keyed by id, shaped like the record firmware-bench picks its
+    default flash cycle from (``usb_json`` parsed to ``usb``)."""
+    async with get_db(db_path) as db:
+        async with db.execute("SELECT * FROM devices") as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        usb = row.pop("usb_json", None)
+        try:
+            row["usb"] = json.loads(usb) if usb else None
+        except ValueError:
+            row["usb"] = None
+        out[str(row["id"])] = row
+    return out
+
+
 async def _device_choices(db_path: str) -> list[dict[str, Any]]:
     async with get_db(db_path) as db:
         async with db.execute(
@@ -547,11 +564,14 @@ def prepare_raw_job(
     broker_host: str = "",
     broker_port: str = "",
     device_id: str = "",
+    devices: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate raw JSON into the exact ``JobRequest`` dict ``POST /v1/jobs`` would store.
 
     Returns ``{"errors", "warnings", "format", "request", "secret_values"}``; ``request``
-    is UNREDACTED and must only be shown through :func:`redact`.
+    is UNREDACTED and must only be shown through :func:`redact`. *devices* (id ->
+    device row, see :func:`_device_records`) lets an AgentJob with firmware and
+    no ``params.stages`` get its device's flash cycle, as the MCP does.
     """
     from hil_controller.adapters.bench_stages import StageError, validate_stages, walk_stages
     from hil_controller.api.jobs import JobRequest
@@ -611,7 +631,7 @@ def prepare_raw_job(
                     f"Replace the placeholder secret values: {sorted(placeholders)}"
                 )
                 return out
-            request = build_job(job)
+            request = build_job(job, (devices or {}).get(job.device_id or ""))
         else:
             if device_id:
                 data.setdefault("target", {})
@@ -719,6 +739,7 @@ async def raw_job_validate(
         broker_host=broker_host,
         broker_port=broker_port,
         device_id=device_id,
+        devices=await _device_records(request.app.state.db_path),
     )
     ctx = _raw_ctx(prepared)
     ctx["mode"] = "validate"
@@ -748,6 +769,7 @@ async def raw_job_submit(
         broker_host=broker_host,
         broker_port=broker_port,
         device_id=device_id,
+        devices=await _device_records(request.app.state.db_path),
     )
     if prepared["request"] is not None:
         from hil_controller.api.jobs import JobRequest

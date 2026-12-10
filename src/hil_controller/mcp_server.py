@@ -253,25 +253,54 @@ def create_server(
         """Discover live bench targets, including unavailable devices and reasons."""
         return await client.request("GET", "/v1/targets")
 
+    async def device_for(job: AgentJob) -> tuple[dict[str, Any] | None, str | None]:
+        """The target's device record when its flash cycle depends on it.
+
+        Only fetched for a firmware job on an explicit device with no
+        ``params.stages`` (otherwise the record changes nothing). A failed
+        lookup falls back to ``None`` (the ESP32 esptool cycle) with a note.
+        """
+        if not job.firmware or not job.device_id or "stages" in job.params:
+            return None, None
+        try:
+            record = await client.request("GET", f"/v1/devices/{quote(job.device_id, safe='')}")
+        except Exception as exc:  # noqa: BLE001 - preview/submit still work, with a note
+            return None, (
+                f"device {job.device_id} record unavailable ({type(exc).__name__}); "
+                "the ESP32 esptool flash cycle was used. Pass params.stages to choose."
+            )
+        return (record if isinstance(record, dict) else None), None
+
     @server.tool(annotations=READ_ONLY)
-    def prepare_job(job: AgentJob) -> dict[str, Any]:
-        """Preview a job without hardware changes; secret values are omitted."""
+    async def prepare_job(job: AgentJob) -> dict[str, Any]:
+        """Preview a job without hardware changes; secret values are omitted.
+
+        With firmware and no params.stages, the flash cycle shown is the one
+        the target device uses (read from its device record).
+        """
         client.secret_values.update(v.get_secret_value() for v in job.secrets.values())
-        request = build_job(job)
+        device, note = await device_for(job)
+        request = build_job(job, device)
         request["secrets"] = {
             k: "[supplied]" if k in job.secrets else "[public test default]"
             for k in request["secrets"]
         }
-        return {
+        out: dict[str, Any] = {
             "request": client.sanitize(request),
             "wifi_help": WIFI_HELP,
             "next": "Call submit_job with the original AgentJob, not this redacted preview.",
         }
+        if note:
+            out["device_note"] = note
+        return out
 
     @server.tool(annotations=MUTATING)
     async def submit_job(job: AgentJob) -> Any:
         """Run on real hardware; may flash/reset the selected DUT."""
-        request = build_job(job)
+        device, note = await device_for(job)
+        if note:
+            logging.getLogger(__name__).warning("submit_job: %s", note)
+        request = build_job(job, device)
         client.secret_values.update(v.get_secret_value() for v in job.secrets.values())
         return await client.request("POST", "/v1/jobs", json=request)
 
