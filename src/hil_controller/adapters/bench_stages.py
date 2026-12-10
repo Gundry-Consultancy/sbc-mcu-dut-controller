@@ -2690,6 +2690,17 @@ async def _raise_dut_absent(
             f"({detail}) — host USB stack likely wedged"
         ) from exc
     after = f" right after this job's {ctx.dut_disturbed}" if ctx.dut_disturbed else ""
+    if evidence.peers_ports_off:
+        # Other boards under a present hub are gone too: that hub's downstream
+        # ports are off (e.g. a smart hub whose controller reset), not a blank DUT.
+        raise DutLostError(
+            f"{reason}: DUT serial node {port!r} absent after full recovery{after}, and "
+            f"other boards under the same (present) hub are gone too "
+            f"({', '.join(evidence.peers_ports_off)}): the hub's downstream ports are "
+            f"off. Not a host USB wedge: the host is NOT flagged for a reboot. Switch "
+            "the hub's ports back on (host power-up, e.g. POST /v1/hosts/<host>/power-up) "
+            f"and retry ({detail}; infra error, not a test verdict)"
+        ) from exc
     raise DutLostError(
         f"{reason}: DUT serial node {port!r} absent after full recovery{after}, but the "
         f"host looks healthy ({detail}). Not a host USB wedge: the host is NOT flagged "
