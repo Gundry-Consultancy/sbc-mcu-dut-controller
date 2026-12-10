@@ -4,7 +4,8 @@ Stages report their outcome as verdict lines in the event stream
 (``CHECKIN_VERDICT ok=true uid=...``, ``INJECT_VERDICT ...``,
 ``PICOTOOL_VERDICT ...``, ``PROTO_SEND_VERDICT ...``). The worker feeds every
 log message on a :data:`VERDICT_STREAMS` stream through
-:func:`collect_verdicts`; on the terminal state the collected dict is written to ``jobs.summary`` as JSON, so
+:func:`collect_verdicts`; on the terminal state the collected dict is written
+to ``jobs.summary`` as JSON, so
 ``GET /v1/jobs/{id}`` answers "did it check in?" without scraping events.
 The last line of each verdict wins.
 """
