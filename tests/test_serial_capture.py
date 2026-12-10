@@ -378,3 +378,89 @@ async def test_node_watch_passes_reader_output_through(tmp_path: Path) -> None:
     proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE)
     out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
     assert out.strip() == b"boot ok"
+
+
+def test_node_watch_script_has_no_single_quotes() -> None:
+    """The script travels as one single-quoted ``bash -c`` argument over SSH."""
+    from hil_controller.adapters.serial_capture import _NODE_WATCH_SCRIPT
+
+    assert "'" not in _NODE_WATCH_SCRIPT
+
+
+#: Reader stand-in for socat: prints its own pid, then blocks like socat on a tty.
+_PID_READER = ["sh", "-c", "echo $$; exec sleep 30"]
+
+
+def _alive(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _wait_gone(pid: int, timeout: float = 2.0) -> bool:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while loop.time() < end:
+        if not _alive(pid):
+            return True
+        await asyncio.sleep(0.05)
+    return not _alive(pid)
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+async def test_node_watch_killed_wrapper_takes_reader_with_it(tmp_path: Path, sig: str) -> None:
+    """A-16: killing the wrapper (transport subprocess cleanup) must not orphan socat."""
+    import signal
+
+    node = tmp_path / "ttyACM0"
+    node.write_text("x")
+    argv = node_watch_argv(str(node), _PID_READER, poll_s=1)
+    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE)
+    assert proc.stdout is not None
+    reader_pid = int(await asyncio.wait_for(proc.stdout.readline(), timeout=5))
+    assert _alive(reader_pid)
+
+    proc.send_signal(getattr(signal, sig))
+    await asyncio.wait_for(proc.wait(), timeout=2)
+    try:
+        assert await _wait_gone(reader_pid), "reader orphaned after the wrapper was killed"
+    finally:
+        if _alive(reader_pid):
+            import os
+
+            os.kill(reader_pid, signal.SIGKILL)
+
+
+@_needs_posix_bash
+@pytest.mark.asyncio
+async def test_node_watch_ends_when_parent_goes_away(tmp_path: Path) -> None:
+    """A-16: when the wrapper's parent (SSH session / controller) dies, the
+    wrapper notices on its next poll and releases the port."""
+    import os
+    import signal
+
+    node = tmp_path / "ttyACM0"
+    node.write_text("x")
+    wrapper = node_watch_argv(str(node), _PID_READER, poll_s=0.2)
+    # An intermediate parent we can SIGKILL (no traps run, like a dropped session).
+    parent = await asyncio.create_subprocess_exec(
+        "bash", "-c", '"$@" & wait', "fake-sshd", *wrapper,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert parent.stdout is not None
+    reader_pid = int(await asyncio.wait_for(parent.stdout.readline(), timeout=5))
+    assert _alive(reader_pid)
+
+    parent.kill()
+    await parent.wait()
+    try:
+        assert await _wait_gone(reader_pid, timeout=3), "reader kept the port after the parent died"
+    finally:
+        if _alive(reader_pid):
+            os.kill(reader_pid, signal.SIGKILL)
