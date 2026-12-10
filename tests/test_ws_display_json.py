@@ -374,8 +374,14 @@ def test_v1_has_no_modify_or_mux() -> None:
     ("action", "params", "match"),
     [
         ("add", {**TFT, "spi": {"pin_cs": "D42"}}, r"params\.pin_sck: required"),
-        ("write", {"spi": {"pin_sck": "D36"}, "message": "x"}, r"params\.spi\.pin_cs: required"),
-        ("remove", {"spi": {"pin_sck": "D36"}}, r"params\.spi\.pin_cs: required"),
+        ("write", {"spi": {"pin_cs": "D42"}, "message": "x"}, r"params\.pin_sck: required"),
+        ("add", {**LED, "i2c": {"pin_scl": "D4", "pin_sda": "D3", "address": 0x70,
+                                "mux_channel": 3}},
+         r"params\.i2c\.mux_channel: needs i2c\.mux_address"),
+        ("modify", {**TFT, "previous": {"spi": {**TFT["spi"], "pin_cz": "D1"}}},
+         r"params\.previous\.spi\.pin_cz: unknown parameter"),
+        ("modify", {**TFT, "previous": {"i2c": {"pin_scl": "D4", "adress": 1}}},
+         r"params\.previous\.i2c\.adress: unknown parameter"),
         ("add", {**TFT, "colour": "red"}, r"params\.colour: unknown parameter"),
         ("add", {**TFT, "spi": {**TFT["spi"], "pin_dcx": "D1"}}, r"params\.spi\.pin_dcx"),
         ("add", {**TFT, "display_class": "lcd"}, r"params\.display_class"),
@@ -390,3 +396,64 @@ def test_v1_has_no_modify_or_mux() -> None:
 def test_param_errors_name_the_field(action: str, params: dict, match: str) -> None:
     with pytest.raises(DisplayParamError, match=match):
         build_display_message(action, params)
+
+
+# --------------------------------------------------------------------------- #
+# #44 review follow-ups (A-24, A-26, A-28)                                    #
+# --------------------------------------------------------------------------- #
+V1_TFT = {**TFT, "spi": {"pin_sck": "D36", "pin_mosi": "D35", "pin_cs": "D42",
+                         "pin_dc": "D40", "pin_rst": "D41"}}
+V1_EPD = {**{k: v for k, v in EPD.items() if k != "panel"}, "driver": "SSD1680",
+          "spi": {"pin_cs": "D9", "pin_dc": "D10", "pin_sram_cs": "D6", "pin_busy": "D7"}}
+
+
+@pytest.mark.parametrize(
+    ("params", "missing"),
+    [(V1_TFT, k) for k in ("pin_cs", "pin_dc", "pin_mosi", "pin_sck")]
+    + [(V1_EPD, k) for k in ("pin_cs", "pin_dc")],
+)
+def test_v1_spi_add_requires_the_pins_the_firmware_parses(
+    params: dict[str, Any], missing: str
+) -> None:
+    spi = {k: v for k, v in params["spi"].items() if k != missing}
+    with pytest.raises(DisplayParamError, match=rf"params\.{missing}: required"):
+        build_display_message("add", {**params, "spi": spi}, api="v1")
+
+
+@pytest.mark.parametrize("pin", ["GPIO9", "9", "SCK", "d9", "D"])
+def test_v1_spi_pins_must_be_d_numbers(pin: str) -> None:
+    params = {**V1_TFT, "spi": {**V1_TFT["spi"], "pin_cs": pin}}
+    with pytest.raises(DisplayParamError, match=r"params\.spi\.pin_cs: v1 firmware parses"):
+        build_display_message("add", params, api="v1")
+
+
+def test_v1_spi_optional_pins_and_unused_keys() -> None:
+    _, tft, _ = build_display_message("add", {**V1_TFT, "spi": {
+        k: v for k, v in V1_TFT["spi"].items() if k != "pin_rst"}}, api="v1")
+    assert "pinRst" not in tft["displayAdd"]["spiTft"]
+    # an EPD has no SCK/MOSI field in v1: a shared v1/v2 spi block still builds
+    _, epd, _ = build_display_message(
+        "add", {**V1_EPD, "spi": {**V1_EPD["spi"], "pin_sck": "SCK"}}, api="v1")
+    assert epd["displayAdd"]["spiEpd"] == {
+        "bus": 0, "pinCs": "D9", "pinDc": "D10", "pinSramCs": "D6", "pinBusy": "D7",
+    }
+    with pytest.raises(DisplayParamError, match=r"params\.spi\.pin_busy: v1 firmware"):
+        build_display_message(
+            "add", {**V1_EPD, "spi": {**V1_EPD["spi"], "pin_busy": "BUSY"}}, api="v1")
+
+
+@pytest.mark.parametrize("layout", ["alpha.6", "alpha.5"])
+def test_cs_less_spi_display_is_symmetric(layout: str) -> None:
+    """Firmware #1197 sameDisplayDescriptor: two CS-less SPI descriptors are the
+    same display, so a CS-less Add can be written, removed and modified."""
+    spi = {k: v for k, v in TFT["spi"].items() if k != "pin_cs"}
+    _, add, _ = build_display_message("add", {**TFT, "spi": spi}, proto=layout)
+    _, write, _ = build_display_message("write", {"spi": spi, "message": "x"}, proto=layout)
+    _, remove, _ = build_display_message("remove", {"spi": spi}, proto=layout)
+    _, modify, _ = build_display_message("modify", {**TFT, "spi": spi}, proto=layout)
+    key = "descriptor" if layout == "alpha.6" else "interfaceType"
+    desc = add["add"][key]
+    assert "pinCs" not in desc["spi"]["spi"]
+    assert write["write"]["descriptor"] == desc
+    assert remove["remove"]["descriptor"] == desc
+    assert modify["modify"]["remove"]["descriptor"] == desc

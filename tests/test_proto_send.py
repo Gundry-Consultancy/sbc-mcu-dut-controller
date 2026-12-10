@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -318,9 +319,9 @@ async def test_stage_protobuf_ref_guard(injector: AsyncMock, ref: str, ok: bool)
 def test_validate_stages_checks_display_params_up_front() -> None:
     validate_stages([{"type": "inject_protobuf", "kind": "display_write",
                       "params": {"spi": TFT["spi"], "message": "x"}}])
-    with pytest.raises(StageError, match=r"stage 0: .*params\.spi\.pin_cs: required"):
+    with pytest.raises(StageError, match=r"stage 0: .*params\.pin_sck: required"):
         validate_stages([{"type": "inject_protobuf", "kind": "display_write",
-                          "params": {"spi": {"pin_sck": "D36"}, "message": "x"}}])
+                          "params": {"spi": {"pin_cs": "D42"}, "message": "x"}}])
 
 
 def test_message_type_needs_payload_json() -> None:
@@ -459,13 +460,16 @@ async def test_launcher_encode_message_and_decode_frames() -> None:
     out = await _launcher(tp).encode_message("ws.display.B2D", {"add": {}})
     assert out["hex"] == "0a"
     argv = tp.exec.call_args.args[0]
-    assert argv[:4] == ["node", "--input-type=module", "-e", SEND_JSON_JS]
-    assert json.loads(argv[4]) == {"type": "ws.display.B2D", "payload": {"add": {}}}
+    assert argv == ["node", "--input-type=module", "-e", SEND_JSON_JS]
+    # the JSON goes over stdin (argv is capped at 128 KiB per element on Linux)
+    sent = json.loads(tp.exec.call_args.kwargs["stdin"])
+    assert sent == {"type": "ws.display.B2D", "payload": {"add": {}}}
     tp.exec = AsyncMock(return_value=_result(stdout='[{"topic":"t","decoded":false}]'))
     assert await _launcher(tp).decode_frames([{"topic": "t", "hex": "00"}]) == [
         {"topic": "t", "decoded": False}
     ]
     assert tp.exec.call_args.args[0][3] == DECODE_FRAMES_JS
+    assert json.loads(tp.exec.call_args.kwargs["stdin"]) == [{"topic": "t", "hex": "00"}]
     assert await _launcher(tp).decode_frames([]) == []
 
 
@@ -476,7 +480,9 @@ async def test_launcher_protobuf_source_reads_version_once() -> None:
     launcher = _launcher(tp)
     src = await launcher.protobuf_source()
     assert src == {"ref": "api-v2", "sha": "7e536f8dda", "version": "2.0.0-alpha.6"}
-    assert tp.exec.call_args_list[1].args[0] == ["cat", "/tmp/j/Wippersnapper_Protobuf/VERSION"]
+    version_call = tp.exec.call_args_list[1]
+    assert version_call.args[0] == ["git", "show", "HEAD:VERSION"]  # no `cat` (Windows)
+    assert version_call.kwargs["cwd"] == "/tmp/j/Wippersnapper_Protobuf"
     assert await launcher.protobuf_source() == src
     assert tp.exec.await_count == 2
 
@@ -536,9 +542,9 @@ async def test_mcp_proto_send_stage_tool() -> None:
         assert body["stage"]["kind"] == "display_write" and body["stage"]["echo"] is True
         bad = await session.call_tool(
             "proto_send_stage", {"display_action": "write",
-                                 "display": {"spi": {"pin_sck": "D36"}, "message": "hi"}},
+                                 "display": {"spi": {"pin_cs": "D42"}, "message": "hi"}},
         )
-        assert bad.isError and "pin_cs" in bad.content[0].text
+        assert bad.isError and "pin_sck" in bad.content[0].text
 
 
 # --------------------------------------------------------------------------- #
@@ -553,9 +559,10 @@ node = pytest.mark.skipif(
 
 
 def _node(script: str, arg: Any) -> subprocess.CompletedProcess[str]:
+    """Run a sender script the way the launcher does: JSON on stdin."""
     return subprocess.run(
-        ["node", "--input-type=module", "-e", script, json.dumps(arg)],
-        cwd=PROTOMQ_DIR, capture_output=True, text=True, check=False,
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps(arg), cwd=PROTOMQ_DIR, capture_output=True, text=True, check=False,
     )
 
 
@@ -713,3 +720,112 @@ async def test_proto_echo_jsonl_is_masked(
     text = record.read_text(encoding="utf-8")
     assert secret not in text
     json.loads(text.splitlines()[0])  # still valid JSON
+
+
+# --------------------------------------------------------------------------- #
+# #44 review follow-ups (A-25, A-28)                                          #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("kw", [{"proto": "alpha.6"}, {"api": "v1"}])
+def test_generic_send_refuses_display_layout_args(kw: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="proto / api select a display builder layout"):
+        proto_send.build_send_stage(message_type="ws.display.B2D", payload={}, **kw)
+
+
+V1_DISPLAY_TOPIC = "hil/wprsnpr/u/signals/device/display"
+V1_I2C_TOPIC = "hil/wprsnpr/u/signals/device/i2c"
+
+
+@pytest.mark.parametrize(
+    ("topic", "body", "reason"),
+    [
+        (V1_DISPLAY_TOPIC, {"displayAdded": {"name": "t"}}, "displayAdded.didAdd=false"),
+        (V1_DISPLAY_TOPIC, {"displayAdded": {"name": "t", "didAdd": False}},
+         "displayAdded.didAdd=false"),
+        (V1_DISPLAY_TOPIC, {"displayRemoved": {"name": "t"}}, "displayRemoved.didRemove=false"),
+        (V1_I2C_TOPIC,
+         {"respI2cDeviceInit": {"i2cDeviceAddress": 60,
+                                "busResponse": "BUS_RESPONSE_DEVICE_INIT_FAIL"}},
+         "respI2cDeviceInit.busResponse=BUS_RESPONSE_DEVICE_INIT_FAIL"),
+        (V1_I2C_TOPIC,
+         {"respI2cDeviceInit": {"i2cDeviceAddress": 60,
+                                "busResponse": "BUS_RESPONSE_UNSUPPORTED_SENSOR"}},
+         "respI2cDeviceInit.busResponse=BUS_RESPONSE_UNSUPPORTED_SENSOR"),
+        (V1_I2C_TOPIC, {"respI2cDeviceDeinit": {"i2cDeviceAddress": 60}},
+         "respI2cDeviceDeinit.busResponse=BUS_RESPONSE_UNSPECIFIED"),
+        (V1_I2C_TOPIC, {"respI2cScan": {"busResponse": "BUS_RESPONSE_ERROR_PULLUPS"}},
+         "respI2cScan.busResponse=BUS_RESPONSE_ERROR_PULLUPS"),
+        ("hil/ws-d2b/u", {"error": {"component": {}}}, "ws.error"),
+    ],
+)
+def test_summarize_echo_flags_v1_failure_replies(
+    topic: str, body: dict[str, Any], reason: str
+) -> None:
+    frame = {"topic": topic, "hex": "00", "decoded": True, "json": body}
+    s = proto_send.summarize_echo(sent_topic="x", sent_hex="aa", decoded=[frame])
+    assert s["replies"] == [frame]
+    assert [e["error_reason"] for e in s["errors"]] == [reason]
+
+
+@pytest.mark.parametrize(
+    ("topic", "body"),
+    [
+        (V1_DISPLAY_TOPIC, {"displayAdded": {"name": "t", "didAdd": True}}),
+        (V1_DISPLAY_TOPIC, {"displayRemoved": {"name": "t", "didRemove": True}}),
+        (V1_I2C_TOPIC, {"respI2cDeviceInit": {"i2cDeviceAddress": 60,
+                                              "busResponse": "BUS_RESPONSE_SUCCESS"}}),
+        (V1_I2C_TOPIC, {"respI2cDeviceEvent": {"i2cDeviceAddress": 60}}),
+        ("hil/ws-d2b/u", {"checkin": {}}),
+    ],
+)
+def test_summarize_echo_v1_success_replies_are_not_errors(
+    topic: str, body: dict[str, Any]
+) -> None:
+    frame = {"topic": topic, "hex": "00", "decoded": True, "json": body}
+    s = proto_send.summarize_echo(sent_topic="x", sent_hex="aa", decoded=[frame])
+    assert s["replies"] == [frame] and s["errors"] == []
+
+
+def _camel_js() -> str:
+    line = next(ln for ln in SEND_JSON_JS.splitlines() if ln.startswith("const camel = "))
+    return line
+
+
+#: protobufjs util.camelCase: first character kept, then _<a-z> -> upper case.
+CAMEL_CASES = {
+    "pin_sck": "pinSck", "hide_status_bar": "hideStatusBar", "rgb_565": "rgb_565",
+    "pin_d0": "pinD0", "a_b_c": "aBC", "_private": "_private", "already": "already",
+}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_node_camel_matches_protobufjs_rule() -> None:
+    keys = json.dumps(list(CAMEL_CASES))
+    script = _camel_js() + f"\nconsole.log(JSON.stringify({keys}.map(camel)));"
+    run = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == list(CAMEL_CASES.values())
+
+
+@node
+def test_node_camel_matches_installed_protobufjs() -> None:
+    keys = json.dumps(list(CAMEL_CASES))
+    script = (
+        "import pb from 'protobufjs';\n" + _camel_js()
+        + f"\nconst keys = {keys};\n"
+        + "console.log(JSON.stringify(keys.map(k => [camel(k), pb.util.camelCase(k)])));"
+    )
+    run = subprocess.run(["node", "--input-type=module", "-e", script], cwd=PROTOMQ_DIR,
+                         capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    for ours, theirs in json.loads(run.stdout):
+        assert ours == theirs
+
+
+@node
+def test_node_decoder_takes_frames_beyond_the_argv_limit() -> None:
+    """64 frames of 4 KiB are ~512 KiB of JSON: more than Linux allows in one
+    argv element (128 KiB), fine over stdin."""
+    frames = [{"topic": "x/y", "hex": "00" * 4096} for _ in range(64)]
+    run = _node(DECODE_FRAMES_JS, frames)
+    assert run.returncode == 0, run.stderr
+    assert len(json.loads(run.stdout)) == 64

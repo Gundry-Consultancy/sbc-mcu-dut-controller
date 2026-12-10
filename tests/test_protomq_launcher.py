@@ -259,7 +259,7 @@ async def test_json_encoding_uses_this_jobs_imported_schema():
     call = tp.exec.call_args
     assert call.kwargs["cwd"] == "/tmp/hil/job-1/protomq"
     assert call.args[0][:3] == ["node", "--input-type=module", "-e"]
-    assert "T_ALTITUDE" in call.args[0][-1]
+    assert b"T_ALTITUDE" in call.kwargs["stdin"]  # payload over stdin, not argv
 
 
 @pytest.mark.asyncio
