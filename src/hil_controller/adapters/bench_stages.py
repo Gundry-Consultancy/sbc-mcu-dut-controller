@@ -5804,6 +5804,15 @@ RP2_FLASH_STAGES: list[dict[str, Any]] = [
 ]
 
 
+#: Espressif parts whose names contain "pico": the TinyPICO boards and the
+#: ESP32-PICO-D4 / -V3 system-in-package modules.
+_ESPRESSIF_PICO = re.compile(r"tinypico|esp32|esp8266|\bpico-(?:d4|v3)")
+#: Raspberry Pi RP2 hints: the chip names, arduino-pico targets (rpipico,
+#: rpipicow, rpipico2w) and "pico" as a whole word ("Pico W", "Pico 2",
+#: mcu-pico-w-..., and the run-together PicoW / pico2w), never inside another word.
+_RP2_HINT = re.compile(r"rp2040|rp2350|rpipico|(?<![a-z0-9])pico(?:2?w)?(?![a-z])")
+
+
 def _is_rp2(device: dict[str, Any]) -> bool:
     flasher = str(device.get("flasher") or "").strip().lower()
     if flasher == "picotool":
@@ -5811,9 +5820,9 @@ def _is_rp2(device: dict[str, Any]) -> bool:
     if flasher:
         return False  # an explicit non-picotool flasher wins over name hints
     text = " ".join(str(device.get(k) or "") for k in ("build_target", "model", "id")).lower()
-    if "esp32" in text or "esp8266" in text:
-        return False  # ESP32-PICO-D4 / TinyPICO are Espressif, not RP2
-    return any(tag in text for tag in ("rp2040", "rp2350", "pico"))
+    if _ESPRESSIF_PICO.search(text):
+        return False  # TinyPICO / ESP32-PICO-D4 are Espressif, not RP2
+    return bool(_RP2_HINT.search(text))
 
 
 def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
