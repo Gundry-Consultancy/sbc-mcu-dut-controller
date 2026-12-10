@@ -724,6 +724,10 @@ def test_esptool_version_parsing() -> None:
     assert esptool_version("esptool.py v4.8.1") == (4, 8)
     assert esptool_version("esptool.py v4.7.0") == (4, 7)
     assert esptool_version("command not found") is None
+    # review: a warning line ahead of the banner is not the esptool version
+    assert esptool_version("Python 3.11 is deprecated\nesptool.py v4.8.1\n4.8.1") == (4, 8)
+    assert esptool_version("WARNING: Python 3.9.2\n5.1.0") == (5, 1)
+    assert esptool_version("Python 3.11.2") is None
 
 
 @pytest.mark.parametrize(
@@ -750,3 +754,20 @@ async def test_watchdog_reset_unchecked_with_a_fixed_spelling() -> None:
     await f.erase(before="no_reset", after="watchdog_reset")
     assert not [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
 
+
+
+async def test_watchdog_reset_refused_before_any_board_session() -> None:
+    """A-36 review: the refusal happens in run_stages' preflight, before
+    enter_bootloader or the erase touch the board (no esptool session, no
+    1200-baud touch), with one ``esptool version`` call for the whole job."""
+    from hil_controller.adapters.bench_stages import StageError
+
+    pi = BenchPi(ROM_OTG, esptool_version="esptool.py v4.7.0\n4.7.0")
+    ctx = _ctx(pi, METRO, esptool_cli="auto")
+    stages = [s for s in default_stages_for(METRO) if s["type"] != "power_cycle"]
+    assert any(s.get("after") == "watchdog_reset" for s in stages)
+    with pytest.raises(StageError, match=r"preflight: .*watchdog_reset needs esptool >= 4\.8"):
+        await run_stages(stages, ctx)
+    versions = [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
+    assert len(versions) == 1
+    assert [c for c in pi.calls if c not in versions] == []  # nothing else ran

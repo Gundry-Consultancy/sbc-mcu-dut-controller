@@ -94,7 +94,12 @@ def esptool_cli_style(version_output: str) -> str:
     return "v5" if int(m.group(1)) >= 5 else "legacy"
 
 
-_ESPTOOL_VERSION_MM_RE = re.compile(r"\bv?(\d+)\.(\d+)")
+#: The banner (``esptool v5.7.0`` / ``esptool.py v4.8.1``), else a line that is
+#: only a version (``4.8.1``). Anchored so a warning such as ``Python 3.11 ...``
+#: ahead of the banner is never read as esptool 3.11.
+_ESPTOOL_VERSION_MM_RE = re.compile(
+    r"\besptool(?:\.py)?\s+v(\d+)\.(\d+)|^\s*v?(\d+)\.(\d+)(?:\.\d+)*\s*$", re.MULTILINE
+)
 #: ``--after watchdog_reset`` (the native-USB S2/S3 flash cycles end with it)
 #: arrived in esptool 4.8; older versions reject it as an invalid choice.
 WATCHDOG_RESET_MIN_VERSION = (4, 8)
@@ -103,7 +108,10 @@ WATCHDOG_RESET_MIN_VERSION = (4, 8)
 def esptool_version(version_output: str) -> tuple[int, int] | None:
     """``(major, minor)`` from ``esptool version`` output, else None."""
     m = _ESPTOOL_VERSION_MM_RE.search(version_output or "")
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    if not m:
+        return None
+    major, minor = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    return int(major), int(minor)
 
 
 def spell_esptool_argv(argv: list[str], style: str) -> list[str]:
@@ -354,6 +362,14 @@ class EsptoolFlasher(CliFlasher):
                 f"(found {version[0]}.{version[1]}); upgrade esptool there "
                 "(pip install -U esptool)"
             )
+
+    async def require_after_mode(self, after: str | None) -> None:
+        """Preflight for :func:`run_stages`: raise :class:`FlasherError` now if the
+        host's esptool can't do ``--after <after>``, before any stage puts the
+        board in download mode or erases it. Uses the per-job version cache, so
+        it costs no extra ``esptool version`` call."""
+        if after:
+            await self._check_watchdog_reset(["--after", str(after)])
 
     async def _run(self, argv: list[str], **kw: Any) -> Any:
         """``CliFlasher._run`` with esptool argv spelled for the host's esptool."""

@@ -5980,6 +5980,7 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     validate_stages(stages)
     _refuse_protected_usb_paths(stages, ctx)
     stages = await _adapt_for_uart_bridge(stages, ctx)
+    await _preflight_esptool_after(stages, ctx)
     async with learn_power_control(
         ctx.db_path or None,
         str(ctx.device.get("id") or "") or None,
@@ -5988,6 +5989,31 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
         on_observe=ctx.note_power_outcome,
     ):
         await _run_stage_list(stages, ctx)
+
+
+async def _preflight_esptool_after(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
+    """Refuse an ``after: watchdog_reset`` esptool stage on a host esptool older
+    than 4.8 before the first stage runs (A-36 review): the old in-session check
+    fired only after ``enter_bootloader`` and the erase, leaving the board erased
+    in the ROM. One ``esptool version`` call per job, shared with the spelling probe.
+    """
+    afters = {
+        str(s.get("after"))
+        for s in stages
+        if s.get("after") in ("watchdog_reset", "watchdog-reset")
+        and str(s.get("flasher") or "esptool") == "esptool"
+    }
+    if not afters:
+        return
+    flasher = ctx.make_flasher("esptool")
+    check = getattr(flasher, "require_after_mode", None)
+    if check is None:
+        return
+    for after in sorted(afters):
+        try:
+            await check(after)
+        except FlasherError as exc:
+            raise StageError(f"preflight: {exc}") from exc
 
 
 async def _run_stage_list(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
