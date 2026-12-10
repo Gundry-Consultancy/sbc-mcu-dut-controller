@@ -888,7 +888,7 @@ def _bench_adapter(params: dict) -> object:
         job_id="job-1",
         device={"id": "dut-1"},
         params=params,
-        secrets={},
+        secrets={"WIFI_SSID": "bench-wifi", "WIFI_PASSWORD": "changeme"},
     )
 
 

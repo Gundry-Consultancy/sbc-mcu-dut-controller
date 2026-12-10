@@ -75,6 +75,7 @@ _V5_RENAMES: dict[str, str] = {
         "chip_id",
         "read_mac",
         "erase_region",
+        "--flash_size",
     )
 }
 _ESPTOOL_VERSION_RE = re.compile(r"\bv?(\d+)\.\d+(?:\.\d+)?")
@@ -418,6 +419,8 @@ class EsptoolFlasher(CliFlasher):
         except FlasherError:
             return False
         text = (result.stdout or "") + (result.stderr or "")
+        #: The probe's output: flash_id also prints "Detected flash size: 4MB".
+        self.last_probe_text = text
         return result.exit_status == 0 and ("Chip" in text or "MAC:" in text)
 
     async def enter_download_mode(
@@ -602,6 +605,7 @@ class EsptoolFlasher(CliFlasher):
         before: str | None = None,
         after: str | None = None,
         erase_all: bool = False,
+        flash_size: str | None = None,
     ) -> FlashResult:
         """Write ``artifact.path`` to flash at ``artifact.offset`` (default 0x0).
 
@@ -614,7 +618,8 @@ class EsptoolFlasher(CliFlasher):
         """
         offset = artifact.offset if artifact.offset is not None else 0x0
         return await self.write_segments(
-            [(offset, artifact.path)], before=before, after=after, erase_all=erase_all
+            [(offset, artifact.path)], before=before, after=after, erase_all=erase_all,
+            flash_size=flash_size,
         )
 
     async def write_segments(
@@ -624,6 +629,7 @@ class EsptoolFlasher(CliFlasher):
         before: str | None = None,
         after: str | None = None,
         erase_all: bool = False,
+        flash_size: str | None = None,
     ) -> FlashResult:
         """One ``write_flash`` of every ``(offset, path)`` segment.
 
@@ -636,6 +642,10 @@ class EsptoolFlasher(CliFlasher):
         argv = self._base_argv(before=before, after=after) + ["write_flash"]
         if erase_all:
             argv.append("--erase-all")
+        if flash_size:
+            # esptool rewrites the flash size in the bootloader header it writes
+            # at the chip's bootloader offset (``--flash-size keep`` otherwise).
+            argv += ["--flash_size", flash_size]
         for offset, path in segments:
             argv += [f"0x{offset:X}", path]
         t0 = time.monotonic()

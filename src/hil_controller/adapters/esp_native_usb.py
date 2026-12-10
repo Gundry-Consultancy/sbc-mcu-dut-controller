@@ -525,3 +525,123 @@ def check_no_reset_after_erase(stages: list[dict[str, Any]], family: str | None)
             erased = True
         elif st.get("erase_all"):
             erased = True
+
+
+def has_effective_power_control(device: dict[str, Any] | None) -> bool:
+    """True when the record names a power switch that really drops the board.
+
+    From record fields only: ``require_power_drop: false`` (the board stays up
+    when its power is cut) means no; otherwise ``power_control`` um-hub /
+    bridge-port, or a ``solenoid_channel``, means yes.
+    """
+    device = device or {}
+    rpd = device.get("require_power_drop")
+    if rpd is not None and not rpd:
+        return False
+    pc = str(device.get("power_control") or "").strip().lower()
+    if pc in ("um-hub", "bridge-port", "bridge-port:force"):
+        return True
+    return device.get("solenoid_channel") is not None
+
+
+def s2_secrets_first(
+    stages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Reorder an ESP32-S2 pipeline: secrets onto the OLD app's drive, then one flash.
+
+    For a native-USB S2 with no power switch that works: nothing can reboot
+    the new app after a secrets write (touch + ``--before no_reset
+    --after watchdog_reset flash_id`` failed twice, matrix jobs f1350935 /
+    3ecff3b0). What worked (Metro S2 job 896b4733): broker up first (so the
+    old WipperSnapper app stays on USB), ``write_secrets_msc`` to the old app's
+    drive, touch into the ROM, ONE ``write_flash`` with no erase (the drive and
+    its secrets.json survive) ending in a watchdog reset that boots the new app
+    with the new secrets. So:
+
+    * ``launch_protomq`` first;
+    * the first ``write_secrets_msc`` after the first esptool ``flash`` moves
+      before that flash's ``enter_bootloader`` (or the flash);
+    * the flash loses ``erase_all`` (and any esptool ``erase`` before it / a
+      ``verify`` after it), runs ``--before no_reset --after watchdog_reset``;
+    * ``power_cycle`` stages between the flash and the old secrets position,
+      and the one right after it, are dropped (the watchdog reset boots).
+
+    Only call it once the old app is known to be WipperSnapper (its drive keeps
+    the secrets). Returns ``(stages, notes)``; unchanged when the shape does not
+    match. The input is not mutated.
+    """
+    src = [dict(s) for s in stages]
+    fi = next((i for i, s in enumerate(src) if s.get("type") == "flash" and _is_esptool(s)), None)
+    if fi is None:
+        return src, []
+    si = next(
+        (i for i in range(fi + 1, len(src)) if src[i].get("type") == "write_secrets_msc"), None
+    )
+    if si is None:
+        return src, []
+    secrets = src[si]
+    flash = {
+        **src[fi], "before": "no_reset", "after": "watchdog_reset",
+    }
+    flash.pop("erase_all", None)
+    j = fi - 1
+    while j >= 0 and src[j].get("type") == "erase":
+        j -= 1  # an esptool erase before the flash is dropped (no erase at all)
+    ei = j if j >= 0 and src[j].get("type") == "enter_bootloader" else fi
+    head = [s for s in src[:ei] if s.get("type") not in ("erase", "launch_protomq")]
+    entry = [src[ei]] if ei < fi else []
+    middle = [
+        s for s in src[fi + 1 : si]
+        if s.get("type") not in ("power_cycle", "verify", "launch_protomq")
+    ]
+    tail = src[si + 1 :]
+    if tail and tail[0].get("type") == "power_cycle":
+        tail = tail[1:]
+    out = [{"type": "launch_protomq"}, *head, secrets, *entry, flash, *middle, *tail]
+    notes = [
+        "esp32s2 without effective power control: secrets.json goes onto the old "
+        "WipperSnapper app's drive first, then ONE write_flash (no erase, keeps the drive) "
+        "ending in --after watchdog_reset boots the new firmware with it; power_cycle "
+        "stages around the old secrets write dropped"
+    ]
+    return out, notes
+
+
+def prefer_esptool_over_uf2(
+    stages: list[dict[str, Any]], family: str | None, firmware_name: str
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Native-USB ESP32-S2/S3 + ``flasher: uf2-msc`` + a ``.bin`` image: use esptool.
+
+    The UF2 route needs TinyUF2, which CircuitPython's touch did not reach on
+    the Feather S2 TFT (it sat in the ROM, matrix jobs 291ae9e1 / 83fc7a97);
+    the native esptool path flashed it from there (2e95fac9). A ``.uf2`` image
+    cannot go through esptool, so those jobs are left alone (the uf2-msc stage
+    then fails fast when the board is in its ROM). Each uf2-msc ``flash``
+    becomes ``enter_bootloader`` (native_usb) + one esptool ``flash`` (S2:
+    ``erase_all``, one session); uf2-msc ``enter_bootloader`` / ``erase`` are
+    dropped.
+    """
+    if family not in NATIVE_USB_FAMILIES or not str(firmware_name).lower().endswith(".bin"):
+        return [dict(s) for s in stages], []
+    if not any(s.get("flasher") == "uf2-msc" for s in stages):
+        return [dict(s) for s in stages], []
+    out: list[dict[str, Any]] = []
+    for st in stages:
+        if st.get("flasher") != "uf2-msc":
+            out.append(dict(st))
+            continue
+        if st.get("type") == "flash":
+            out.append({"type": "enter_bootloader", "entry": "native_usb"})
+            flash: dict[str, Any] = {
+                "type": "flash", "offset": st.get("offset", "0x0"),
+                "before": "no_reset", "after": "watchdog_reset",
+            }
+            if family == "esp32s2":
+                flash["erase_all"] = True
+            out.append(flash)
+        elif st.get("type") not in ("enter_bootloader", "erase"):
+            out.append({k: v for k, v in st.items() if k != "flasher"})
+    return out, [
+        f"{family}: flasher uf2-msc with a .bin image -> the native esptool path "
+        "(1200-baud touch into the ROM, one write_flash at 0x0); TinyUF2 is not needed"
+    ]

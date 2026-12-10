@@ -730,9 +730,9 @@ async def test_uart_bridge_identity_read_uses_esptool_reset(tmp_path):
     assert "read_mac" in read
     assert read[read.index("--before") + 1] == "default_reset"
     assert read[read.index("--after") + 1] == "no_reset"
-    # The destructive stages keep their own before.
+    # The destructive stages get esptool's reset too on a UART bridge (infra 7).
     erase = host.writes()[0]
-    assert erase[erase.index("--before") + 1] == "no_reset"
+    assert erase[erase.index("--before") + 1] == "default_reset"
 
 
 async def test_native_usb_identity_read_keeps_the_stage_before(tmp_path):

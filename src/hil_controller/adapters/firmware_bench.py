@@ -38,16 +38,21 @@ from hil_controller.adapters.bench_stages import (
     DutLostError,
     HostUsbWedgedError,
     StageError,
+    WrongBoardError,
     default_stages_for,
     run_stages,
     validate_stages,
     walk_stages,
 )
 from hil_controller.adapters.board_identity import resolve_identity_mode
+from hil_controller.adapters.esp_image import chip_flash_bytes_from_names, parse_size
 from hil_controller.adapters.esp_native_usb import (
     check_no_reset_after_erase,
     fold_s2_erase_into_flash,
+    has_effective_power_control,
     native_usb_family,
+    prefer_esptool_over_uf2,
+    s2_secrets_first,
 )
 from hil_controller.adapters.flashers.base import Artifact
 from hil_controller.adapters.flashers.bossac import SAMD51_APP_OFFSET
@@ -183,6 +188,7 @@ class FirmwareBenchAdapter:
 
         fw = self.params.get("firmware") or self.payload.get("firmware") or {}
         self._fw: dict = dict(fw)
+        self._s2_secrets_first = False
         self._fw_local_path: str = fw.get("path", "")
         self._fw_offset: int = _parse_offset(fw.get("offset"), 0)
 
@@ -357,6 +363,7 @@ class FirmwareBenchAdapter:
             )
         self._log_serial_port = log_port
 
+        self._s2_secrets_first = await self._decide_s2_secrets_first(flash_port)
         stages = self._build_stages(log_port=log_port)
         validate_stages(stages)
         # Board identity check before the first esptool write: params.verify_identity
@@ -441,6 +448,11 @@ class FirmwareBenchAdapter:
             usb_on_dut_host=not self.usbip_server_addr,
             protected_usb_paths=list(self._protected_usb_paths),
             verify_identity=identity_mode,
+            assert_no_reset_after_checkin=bool(
+                self.params.get("assert_no_reset_after_checkin", True)
+            ),
+            chip_flash_bytes=self._chip_flash_bytes(),
+            patch_flash_size=bool(self.params.get("patch_flash_size", False)),
             identity_path=str(self._identity_path) if self._identity_path else "",
             littlefs_secrets_path=(
                 str(self._littlefs_secrets_path) if self._littlefs_secrets_path else ""
@@ -998,6 +1010,15 @@ class FirmwareBenchAdapter:
         stages = [
             dict(s) for s in (self.params.get("stages") or default_stages_for(self.device))
         ]
+        family = native_usb_family(self.device, self.params.get("esptool_chip"))
+        fw_name = str(self._fw.get("path") or self._fw.get("url") or "")
+        stages, uf2_notes = prefer_esptool_over_uf2(stages, family, fw_name)
+        for note in uf2_notes:
+            self._sink("bench", note)
+        if getattr(self, "_s2_secrets_first", False):
+            stages, first_notes = s2_secrets_first(stages)
+            for note in first_notes:
+                self._sink("bench", note)
 
         # Auto-mux: the job required an I2C strand and this device is routed to
         # one — connect it up-front so the sensor chain is present before the DUT
@@ -1044,6 +1065,15 @@ class FirmwareBenchAdapter:
         # untouched: it needs a real Adafruit IO account, validated at submit.
         if need_protomq:
             self._maybe_derive_anon_io_creds()
+        if any(_writes_secrets(s) for s in walk_stages(stages)):
+            self._apply_bench_wifi_fallback()
+            # Fail before any hardware moves (d0aee9ea flashed first, then halted).
+            from hil_controller.adapters.bench_stages import _require_wifi
+
+            for s in walk_stages(stages):
+                if _writes_secrets(s):
+                    _require_wifi(s, BenchContext(None, None, "", secrets=self.secrets),
+                                  str(s.get("type")))
         if need_protomq and not any(s.get("type") == "launch_protomq" for s in stages):
             idx = self._first_index(stages, "flash")
             if idx is None:
@@ -1101,6 +1131,141 @@ class FirmwareBenchAdapter:
         self.secrets["IO_USERNAME"] = anon
         self.secrets["IO_KEY"] = anon
         self._sink("bench", f"local broker is anonymous → derived IO creds from job id ({anon})")
+
+    def _s2_secrets_first_wanted(self, stages: list[dict[str, Any]]) -> bool:
+        """Whether this job's S2 pipeline should write secrets before its flash.
+
+        ``params.s2_secrets_first``: ``true`` / ``false``, or ``auto`` (default):
+        a native-USB ESP32-S2 whose record names no power switch that works
+        (:func:`has_effective_power_control`), with a ``write_secrets_msc``
+        after an esptool ``flash``.
+        """
+        mode = str(self.params.get("s2_secrets_first", "auto")).strip().lower()
+        if mode in ("false", "0", "no", "off"):
+            return False
+        if native_usb_family(self.device, self.params.get("esptool_chip")) != "esp32s2":
+            return False
+        flash_i = next(
+            (i for i, s in enumerate(stages)
+             if s.get("type") == "flash" and s.get("flasher", "esptool") == "esptool"),
+            None,
+        )
+        if flash_i is None or not any(
+            s.get("type") == "write_secrets_msc" for s in stages[flash_i + 1 :]
+        ):
+            return False
+        return mode in ("true", "1", "yes", "on") or not has_effective_power_control(
+            self.device
+        )
+
+    def _check_secrets_first_identity(self, boot_out: str) -> None:
+        """Right board before its drive gets the job's secrets (no esptool session).
+
+        Secrets-first writes ``secrets.json`` before any flash, so the board
+        identity check (#56) would come too late: compare the MAC in this
+        drive's ``wipper_boot_out.txt`` with the record now (verify_identity:
+        enforce stops the job, observe logs, off skips).
+        """
+        from hil_controller.adapters.ws_checkin_identity import parse_boot_out, same_mac
+
+        rec_mac = str(self.device.get("mac") or "").strip()
+        try:
+            mode = resolve_identity_mode(self.params.get("verify_identity"), rec_mac)
+        except ValueError as exc:
+            raise StageError(str(exc)) from exc
+        _board, seen = parse_boot_out(boot_out)
+        if mode == "off" or not rec_mac or not seen or same_mac(seen, rec_mac) is not False:
+            return
+        msg = (
+            f"wrong board: wipper_boot_out.txt on {self._dut_id()}'s drive says MAC {seen}, "
+            f"the record says {rec_mac}"
+        )
+        if mode == "enforce":
+            raise WrongBoardError(
+                f"{msg}. Nothing was written (secrets-first stopped before the secrets "
+                "write); fix the cabling, the record or msc_filter (infra error, not a "
+                "test verdict)"
+            )
+        self._sink("bench", f"WARNING: {msg} (verify_identity=observe: continuing)")
+
+    def _chip_flash_bytes(self) -> int | None:
+        """``params.chip_flash_size`` ("4MB"), else an ``N<MB>`` module code in the
+        record's build target / model / id; None when unknown."""
+        try:
+            explicit = parse_size(self.params.get("chip_flash_size"))
+        except ValueError as exc:
+            raise StageError(f"params.chip_flash_size: {exc}") from exc
+        return explicit or chip_flash_bytes_from_names(self.device)
+
+    async def _decide_s2_secrets_first(self, flash_port: str) -> bool:
+        """Secrets-first only when the board runs WipperSnapper now: its drive (and
+        the secrets.json put on it) survives a flash with no erase. A
+        CircuitPython / blank board keeps the normal order (logged)."""
+        requested = self.params.get("stages") or default_stages_for(self.device)
+        if not self._s2_secrets_first_wanted([dict(s) for s in requested]):
+            return False
+        from hil_controller.adapters.msc_secrets import read_msc_files
+
+        msc_filter = (
+            self.params.get("msc_filter")
+            or self.device.get("msc_filter")
+            or _msc_filter_from_serial(flash_port or self.device.get("serial_port", ""))
+        )
+        # WipperSnapper with no broker reboots about every 30 s and is off USB
+        # for part of it (5a5a38ec): look for a while before calling it "not WS".
+        attempts = int(self.params.get("s2_secrets_first_probe_attempts", 4))
+        why = "no wipper_boot_out.txt on its drive"
+        for attempt in range(max(1, attempts)):
+            try:
+                files = await read_msc_files(
+                    self.dut_transport, msc_filter=msc_filter, globs=("wipper_boot_out.txt",)
+                )
+            except Exception as exc:  # noqa: BLE001 — not WS (or not on USB now)
+                files = {}
+                why = str(exc)
+            else:
+                why = "no wipper_boot_out.txt on its drive"
+            if files:
+                self._check_secrets_first_identity(next(iter(files.values())) or "")
+                self._sink(
+                    "bench",
+                    "esp32s2 secrets-first: WipperSnapper is on the board now; writing "
+                    "secrets.json to its drive before the flash",
+                )
+                return True
+            if attempt < attempts - 1:
+                await asyncio.sleep(8.0)
+        self._sink(
+            "bench",
+            f"esp32s2 with no effective power control, but the running app is not "
+            f"WipperSnapper ({why}): keeping the stage order (its secrets need a reboot "
+            "after the flash)",
+        )
+        return False
+
+    def _apply_bench_wifi_fallback(self) -> None:
+        """A job with no Wi-Fi in its secrets gets the bench Wi-Fi (HIL_BENCH_WIFI_*).
+
+        The web UI always filled it in; API callers that left it out wrote a
+        ``secrets.json`` with no ``network_type_wifi`` and the board halted
+        ("Could not find network_type_wifi", matrix 2026-12-09 job d0aee9ea).
+        Mutates ``self.secrets`` in place (shared with the BenchContext). With
+        no bench SSID configured either, the secrets stage itself fails with a
+        clear error (bench_stages ``_require_wifi``).
+        """
+        if (self.secrets.get("WIFI_SSID") or "").strip():
+            return
+        from hil_controller.config import get_settings
+
+        cfg = get_settings()
+        if not cfg.bench_wifi_ssid:
+            return
+        self.secrets["WIFI_SSID"] = cfg.bench_wifi_ssid
+        self.secrets["WIFI_PASSWORD"] = cfg.bench_wifi_password
+        self._sink(
+            "bench",
+            "secrets: the job sent no WIFI_SSID; using the bench Wi-Fi (HIL_BENCH_WIFI_SSID)",
+        )
 
     @staticmethod
     def _first_index(stages: list[dict[str, Any]], stype: str) -> int | None:
@@ -1459,6 +1624,16 @@ class FirmwareBenchAdapter:
             except (TimeoutError, Exception):  # noqa: BLE001
                 pass
             self._observer = None
+        # A bridge DUT is attached to the controller: stop re-attaching and detach
+        # before its port is switched off.
+        await self._detach_usbip()
+        # On-demand power: de-energise this DUT's channel so it's idle-off (only the
+        # DUT under test is ever powered — a bad board can't storm the hub). BEFORE
+        # protoMQ stops: WipperSnapper reboots (and leaves USB for a moment) when
+        # its broker goes away, which a power-OFF check would take for the OFF
+        # working (matrix 2026-12-09 infra 10: "verified off" on solenoids that
+        # had not switched anything).
+        await self._power_off_dut()
         if self._protomq is not None:
             try:
                 await asyncio.wait_for(self._protomq.stop(), timeout=8.0)
@@ -1481,13 +1656,7 @@ class FirmwareBenchAdapter:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._drain_task = None
-        # A bridge DUT is attached to the controller: stop re-attaching and detach
-        # before its port is switched off.
-        await self._detach_usbip()
-        # On-demand power: de-energise this DUT's channel so it's idle-off (only the
-        # DUT under test is ever powered — a bad board can't storm the hub).
-        await self._power_off_dut()
-        await self._flush_logs()  # the drain task is gone: emit the power-off lines
+        await self._flush_logs()  # the drain task is gone: emit anything left
         # Sign out any per-job git/gh auth on the DUT host so the next job's supplied
         # PAT is used cleanly (host-side per-session clones authenticate fresh — no
         # stale login leaks between jobs). Best-effort + bounded; a no-op when gh
