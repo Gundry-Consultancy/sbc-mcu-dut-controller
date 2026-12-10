@@ -33,6 +33,55 @@ def dut_host_id(device: dict[str, Any], host_id: str | None = None) -> str:
     return str(device.get("hub_host_id") or host_id or device.get("host_id") or "")
 
 
+#: ``devices`` columns that are availability bookkeeping of the reconciler, not
+#: job configuration: never copied into a job's device dict (``get_adapter``
+#: gates on ``status`` / ``unavailable_reason`` before the overlay).
+DEVICE_ROW_NOT_FOR_JOBS = frozenset({
+    "unavailable_kind",
+    "unavailable_reason",
+    "unavailable_since",
+    "retry_attempts",
+    "retry_after",
+    "last_checked_at",
+})
+
+#: Columns where a DB NULL wins over a topology value: clearing them with
+#: ``PATCH /v1/devices/{id}`` must take effect without a restart. A stale
+#: topology ``mac`` would otherwise keep enforcing the identity check of a
+#: board that was swapped, and ``require_power_drop`` NULL means "default".
+DEVICE_ROW_NULL_WINS = frozenset({"mac", "chip", "ws_board_id", "require_power_drop"})
+
+#: JSON columns decoded into the topology-shaped key jobs read (``usb`` is what
+#: ``native_usb_family`` checks for a UART-bridge VID).
+_DEVICE_JSON_COLUMNS = {"capabilities_json": "capabilities", "usb_json": "usb"}
+
+
+def overlay_device_row(device: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """The job's device dict: the topology entry with the live ``devices`` row on top.
+
+    The topology entry is only the seed; the DB row is authoritative (operators
+    and surveys edit it at runtime). Every column reaches the job except the
+    availability bookkeeping in :data:`DEVICE_ROW_NOT_FOR_JOBS`. A NULL column
+    keeps the topology value, except :data:`DEVICE_ROW_NULL_WINS`. JSON
+    columns are also decoded into their topology key (``usb_json`` ->
+    ``usb``, ``capabilities_json`` -> ``capabilities``), the raw column kept.
+    """
+    out = dict(device)
+    for key, value in row.items():
+        if key in DEVICE_ROW_NOT_FOR_JOBS:
+            continue
+        if value is None and key not in DEVICE_ROW_NULL_WINS:
+            continue
+        out[key] = value
+        decoded_key = _DEVICE_JSON_COLUMNS.get(key)
+        if decoded_key and value:
+            try:
+                out[decoded_key] = json.loads(value)
+            except (TypeError, ValueError):
+                log.warning("device %s: %s is not JSON; ignored", row.get("id"), key)
+    return out
+
+
 class HostRegistry:
     #: target.requires[].kind values that denote an I2C-strand prerequisite.
     STRAND_REQUIRE_KINDS = frozenset({"i2c_strand", "strand", "component"})
@@ -347,13 +396,9 @@ class RealHostRegistry(HostRegistry):
         # without this, a device whose ports live only in the DB (not the
         # topology file) flashes to an empty port.
         async with get_db(self.db_path) as db:
-            cur = await db.execute(
-                "SELECT status, unavailable_reason, serial_port, hub_host_id, "
-                "hub_port_path, solenoid_channel, bootsel_channel, bootsel_inverted, "
-                "flasher, usb_serial, build_target, "
-                "power_control, power_hub_json, require_power_drop FROM devices WHERE id=?",
-                (device["id"],),
-            )
+            # SELECT *, not a column list: a hand-kept list silently dropped every
+            # column added after it (mac / chip, matrix 2026-12-09 infra 3).
+            cur = await db.execute("SELECT * FROM devices WHERE id=?", (device["id"],))
             drow = await cur.fetchone()
             if drow is not None:
                 d = dict(drow)
@@ -370,10 +415,7 @@ class RealHostRegistry(HostRegistry):
                         "job %s rejected: device %s unavailable (%s)", job_id, device["id"], reason
                     )
                     return _UnmatchedAdapter(f"device {device['id']} unavailable: {reason}")
-                device = {**device, **{k: v for k, v in d.items() if v is not None}}
-                # NULL = the default (true): a PATCH that clears it must win
-                # over a stale topology value.
-                device["require_power_drop"] = d.get("require_power_drop")
+                device = overlay_device_row(device, d)
             # Gate: never start a job on a device that addresses one of its
             # host's protected_usb_paths (e.g. a smart hub's own controller):
             # flashing, opening or resetting it takes the whole hub down.

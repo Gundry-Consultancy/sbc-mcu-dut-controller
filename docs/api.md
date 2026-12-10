@@ -152,12 +152,16 @@ response is the updated detail. Edits live in the DB; a restart reseeds from
 | `usb_serial`, `hub_host_id`, `hub_port_path`, `solenoid_channel`, `bootsel_channel` | | USB wiring; `GET` returns all of them, plus `unavailable_kind` / `unavailable_reason`. |
 | `mac` | string | Factory MAC of the board on this port (`aa:bb:cc:dd:ee:ff`; `-`, `.` or no separators accepted and normalised; an 8-byte EUI-64 with `ff:fe` folds to its 6-byte base). ESP jobs check it before writing: see [Board identity check](#board-identity-check-esp-devices). `null` clears it. |
 | `chip` | string | esptool chip family (`esp32`, `esp32s2`, `esp32s3`, `esp32c6`, ...; `ESP32-S3` accepted). Checked with the MAC. |
+| `ws_board_id` | string | WipperSnapper `Board ID` from the board's `wipper_boot_out.txt` (`metroesp32s2`; not the PIO `build_target`). `verify_checkin` then accepts only that board's check-in, and a boot_out naming another board fails the job. `null` clears it. |
 | `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). Unlike the global `HIL_AVAIL_FORCE_POWER_PROBE`, it also lets the probe switch a solenoid channel shared with other device records. `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
 | `require_power_drop` | bool \| null | Default `true`: a power-OFF that leaves this device enumerated fails as `power_control_ineffective` (infra). `false`: the miss is only logged/noted, on every path (manual, `/v1/devices/{id}/power`, MCP, job stages, job teardown, reconciler probe, post-reboot bring-up); use it for a board powered from elsewhere (barrel jack, VIN, a back-powering log UART). A stage's own `require_power_drop` still wins. `null` resets to the default. Topology key of the same name (seed / export / drift). |
 
-`GET` also returns `mac`, `chip` and `build_target`. `mac` and `chip` round-trip through `topology.yaml`
+`GET` also returns `mac`, `chip`, `ws_board_id` and `build_target`. `mac`, `chip` and `ws_board_id` round-trip through `topology.yaml`
 (seed, export, drift, save); like `usb_serial`, a value set in the DB survives a
-restart even when the YAML leaves it blank. Extra USB ids (bootloader/app
+restart even when the YAML leaves it blank. Jobs see every device column live
+from the DB (a `PATCH` applies to the next job, no restart); a `null` `mac`,
+`chip` or `ws_board_id` clears a value the topology file still has for jobs
+at once (a restart seeds it again from the file unless the topology is saved). Extra USB ids (bootloader/app
 VID:PID pairs) are added with `POST /v1/devices/{id}/usb-ids`, not `PATCH`.
 
 ### `POST /v1/devices/{id}/identify` — what board is on this port?
@@ -172,7 +176,7 @@ as a job's `params.sudo`; esptool always runs at 115200). MCP:
 | What the host's sysfs shows at `hub_port_path` | How it is read |
 |---|---|
 | Espressif USB-Serial/JTAG `303a:1001` (S3 / C3 / C5 / C6 / H2) | its USB iSerial **is** the MAC: no esptool, no reset (`esptool: always` adds an esptool read for the chip, which **resets the running app**) |
-| Espressif ROM over USB-OTG `303a:0002` (S2/S3 already in download mode) | `esptool --before no_reset --after no_reset --no-stub read_mac` (stays in the ROM) |
+| Espressif ROM over USB-OTG `303a:0002` (S2/S3 already in download mode) | **422**: the OTG ROM drops off USB when any esptool session ends, a `--no-stub --after no_reset` read included (job 4d1ffabb, 2026-12-09), and then needs BOOT+RESET by hand |
 | UART bridge (CP210x / CH34x / FTDI) | `esptool read_mac` with its default reset: **the running app restarts**, nothing is written |
 | nothing, unreadable, or no `hub_port_path` on record | **422** (USB mode unknown: it could be a native-USB board that esptool's reset would reboot) |
 | a native-USB TinyUSB app (Adafruit S2/S3 VIDs) or TinyUF2 | **422**: esptool would need a 1200-baud touch. A firmware-bench job's identity check reads these |
@@ -301,12 +305,39 @@ When it reads, it does so before the first stage that erases or writes an ESP
 chip over esptool (`erase`, `flash`, `esptool_rescue` `erase_flash`/`write`,
 `write_secrets_littlefs`), once, on the DUT's own host: `esptool --baud 115200
 --before <that stage's before> --after no_reset --no-stub read_mac`. The ROM
-answers without a stub, so the chip stays in download mode (a stub exit would
-drop a native-USB ESP32-S2 out of it). The read is always at 115200, whatever
+answers without a stub, so a USB-Serial/JTAG or UART-bridge chip stays in
+download mode. A UART-bridge board (CP210x / CH34x / FTDI, by the record's
+`usb.vid` or the host's sysfs) is read with `--before default_reset` whatever
+the stage says: an earlier probe can leave its ROM at 921600, where a 115200
+`no_reset` read gets no answer. The read is always at 115200, whatever
 `esptool_baud` says: above 115200 esptool switches the ROM's baud, and with
 `--no-stub --after no_reset` nothing resets it, so the next `--before
 no_reset` session (the erase) would not reach a UART-bridge chip. The job's
 own sessions keep `esptool_baud`. Then:
+
+**A board in the USB-OTG ROM gets no read of its own** (every native-USB
+ESP32-S2, and an S3 whose touch landed on `303a:0002`): that ROM drops off USB
+when an esptool session ends, even the `--no-stub --after no_reset` read above
+(job 4d1ffabb: the Metro S2 never re-enumerated and the flash found no port).
+Instead:
+
+1. **Before writing**, the MAC the running WipperSnapper app wrote to
+   `wipper_boot_out.txt` is compared with the record: read earlier in the job
+   (`print_boot_log`, `verify_checkin`) or, for an S2, straight from its drive
+   (found by the job's `msc_filter`) just before the 1200-baud touch (read-only, no
+   reset; `read_boot_out: false` on `enter_bootloader` skips it). A mismatch
+   stops the job with nothing written. `identity.json` `method`:
+   `wipper_boot_out.txt MAC Address`.
+2. **Otherwise from the write session itself:** esptool prints the chip and
+   `MAC:` when it connects, and the check runs on that output when the
+   session ends. esptool cannot be stopped between connecting and writing, so
+   a wrong board has been written by then; the job stops right there, before
+   any secrets write or check-in, with `... This flash session already wrote
+   it ...`, and no retry, recovery or power cycle follows. A failed session
+   whose output already shows a wrong board stops the same way.
+
+`BOARD_IDENTITY ... source=wipper_boot_out.txt` / `source=session-connect` say
+which one ran.
 
 - **Record's `mac` (or `chip`) differs:** the job stops with `wrong board at
   <port>: expected <mac>, saw <mac>` before anything is erased or written, with

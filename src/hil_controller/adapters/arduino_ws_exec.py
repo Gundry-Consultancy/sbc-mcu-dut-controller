@@ -287,12 +287,26 @@ class ArduinoWsExecAdapter:
             await flasher.force_download_via_reset(on_line=notes.append)
         elif mode.kind not in (ROM, USB_JTAG):
             notes.append(f"USB mode {mode.label()}: trying esptool's own entry")
-        await self._check_board_identity(flasher, port, notes)
+        # A USB-OTG ROM (303a:0002, every S2) drops off USB when an esptool
+        # session ends, so it gets no separate identity read (job 4d1ffabb): the
+        # write session's own connect output is checked instead, after it.
+        otg_rom = mode.kind == ROM or family == "esp32s2"
+        if otg_rom:
+            notes.append(
+                "board identity: no separate esptool session on the USB-OTG ROM; "
+                "checking the MAC the write session prints when it connects"
+            )
+        else:
+            await self._check_board_identity(flasher, port, notes)
         result = await flasher.write_segments(
             [(int(off, 0), str(remote_dir / name)) for off, name in layout],
             before="no_reset",
             after="watchdog_reset",
         )
+        if otg_rom:
+            await self._check_board_identity(
+                flasher, port, notes, session_text=f"{result.raw_stdout}\n{result.raw_stderr}"
+            )
         self._deploy_stdout += (
             "\n" + "\n".join(notes)
             + f"\n$ esptool ({family}, host-local {port}) write_flash --before no_reset "
@@ -301,7 +315,12 @@ class ArduinoWsExecAdapter:
         self._deploy_stderr += result.raw_stderr
 
     async def _check_board_identity(
-        self, flasher: EsptoolFlasher, port: str, notes: list[str]
+        self,
+        flasher: EsptoolFlasher,
+        port: str,
+        notes: list[str],
+        *,
+        session_text: str | None = None,
     ) -> None:
         """Right board on this port? Read its MAC (ROM-only at 115200, chip stays in
         download mode) and compare with the record before anything is written.
@@ -311,6 +330,10 @@ class ArduinoWsExecAdapter:
         Enforced: a mismatch, or no readable MAC when the record has one, is a
         RuntimeError and nothing is written. No MAC on record: noted, the flash
         goes on.
+
+        ``session_text``: check this finished write session's connect output
+        instead of reading (USB-OTG ROM); a failure then says the board was
+        written.
         """
         raw_expected = self.device.get("mac")
         try:
@@ -325,9 +348,13 @@ class ArduinoWsExecAdapter:
 
         def _fail(msg: str, exc: BaseException | None = None) -> None:
             self._deploy_stdout += "\n" + "\n".join(notes) + "\n"
-            raise RuntimeError(
-                f"{msg}. Nothing was written (infra error, not a test verdict)"
-            ) from exc
+            done = (
+                "The write session already wrote it (esptool cannot stop between "
+                "connecting and writing on a USB-OTG ROM)"
+                if session_text is not None
+                else "Nothing was written"
+            )
+            raise RuntimeError(f"{msg}. {done} (infra error, not a test verdict)") from exc
 
         try:
             expected = normalize_mac(raw_expected)
@@ -338,7 +365,11 @@ class ArduinoWsExecAdapter:
             notes.append(f"WARNING: {msg}; observing without it")
             expected = None
         try:
-            text = await read_identity_text(flasher, before="no_reset")
+            text = (
+                session_text
+                if session_text is not None
+                else await read_identity_text(flasher, before="no_reset")
+            )
         except FlasherError as exc:
             if enforce and expected:
                 _fail(

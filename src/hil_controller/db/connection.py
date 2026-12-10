@@ -273,6 +273,8 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         # Board identity checked by esptool before writing (adapters/board_identity.py).
         ("mac", "TEXT"),
         ("chip", "TEXT"),
+        # WipperSnapper board id the check-in watcher expects (bench_stages).
+        ("ws_board_id", "TEXT"),
     ]:
         try:
             await db.execute(f"ALTER TABLE devices ADD COLUMN {col} {defn}")

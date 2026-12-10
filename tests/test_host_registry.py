@@ -245,3 +245,110 @@ async def test_get_adapter_rejects_legacy_maintenance_status(tmp_path):
     adapter = await reg.get_adapter("j-maint")
     assert isinstance(adapter, _UnmatchedAdapter)
     assert "maintenance" in adapter.reason
+
+
+@pytest.mark.asyncio
+async def test_every_device_column_reaches_the_job_device(tmp_path):
+    """Every ``devices`` column (bar the availability bookkeeping) reaches the job's
+    device dict. Regression for the 2026-12-09 matrix (infra 3): get_adapter's
+    hand-kept SELECT dropped ``mac`` / ``chip``, so jobs ran ``verify_identity:
+    auto`` as off. A column added later fails this test until it reaches jobs
+    too (or is listed in DEVICE_ROW_NOT_FOR_JOBS on purpose)."""
+    from hil_controller.db.connection import get_db, init_db, insert_job
+    from hil_controller.hosts.registry import DEVICE_ROW_NOT_FOR_JOBS
+
+    db_file = str(tmp_path / "cols.db")
+    await init_db(db_file)
+    json_values = {
+        "capabilities_json": '["cap-sentinel"]',
+        "usb_json": '{"vid": "1a86", "pid": "55d4"}',
+        "power_hub_json": '{"url": "http://192.0.2.1", "port": 2}',
+    }
+    async with get_db(db_file) as db:
+        async with db.execute("PRAGMA table_info(devices)") as cur:
+            cols = [(r["name"], (r["type"] or "").upper()) for r in await cur.fetchall()]
+        values: dict[str, object] = {}
+        for i, (name, ctype) in enumerate(cols):
+            if name in json_values:
+                values[name] = json_values[name]
+            elif "INT" in ctype:
+                values[name] = 100 + i
+            elif "REAL" in ctype:
+                values[name] = 0.5 + i
+            else:
+                values[name] = f"sentinel-{name}"
+        values.update(id="mcu-all", host_id="h", status="available")
+        await db.execute(
+            f"INSERT INTO devices ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+            tuple(values.values()),
+        )
+        await db.commit()
+        await insert_job(
+            db,
+            job_id="j-cols",
+            request_json={"script": "firmware-bench", "target": {"device": {"id": "mcu-all"}}},
+            secrets_profile="bench-protomq",
+            exclusive_host=False,
+        )
+    reg = RealHostRegistry(topology_file="", db_path=db_file)
+    reg._hosts = [{"id": "h", "addr": "10.0.0.1"}]
+    # The topology entry carries only what matching needs (as in production).
+    reg._devices = [{"id": "mcu-all", "host_id": "h", "pool": "public", "kind": "k"}]
+    seen: dict[str, object] = {}
+
+    def capture(host, device, request, job_id):  # noqa: ANN001
+        seen.update(device)
+        return object()
+
+    reg.make_adapter = capture  # type: ignore[method-assign]
+    await reg.get_adapter("j-cols")
+    assert seen, "get_adapter did not reach make_adapter"
+    missing = sorted(
+        name for name, _t in cols
+        if name not in DEVICE_ROW_NOT_FOR_JOBS and seen.get(name) != values[name]
+    )
+    assert missing == []
+    for name in DEVICE_ROW_NOT_FOR_JOBS:
+        assert name not in seen
+    # Decoded JSON columns under their topology keys.
+    assert seen["usb"] == {"vid": "1a86", "pid": "55d4"}
+    assert seen["capabilities"] == ["cap-sentinel"]
+    # The new identity columns specifically (#52 / #54).
+    assert seen["mac"] == "sentinel-mac" and seen["chip"] == "sentinel-chip"
+    assert seen["ws_board_id"] == "sentinel-ws_board_id"
+
+
+@pytest.mark.asyncio
+async def test_db_null_identity_clears_a_stale_topology_value(tmp_path):
+    """PATCH {"mac": null} must stop a stale topology MAC from enforcing."""
+    from hil_controller.db.connection import get_db, init_db, insert_job
+
+    db_file = str(tmp_path / "null.db")
+    await init_db(db_file)
+    async with get_db(db_file) as db:
+        await db.execute(
+            "INSERT INTO devices (id, host_id, kind, status, serial_port) "
+            "VALUES ('m','h','k','available','/dev/ttyACM0')"
+        )
+        await db.commit()
+        await insert_job(
+            db,
+            job_id="j-null",
+            request_json={"script": "firmware-bench", "target": {"device": {"id": "m"}}},
+            secrets_profile="bench-protomq",
+            exclusive_host=False,
+        )
+    reg = RealHostRegistry(topology_file="", db_path=db_file)
+    reg._hosts = [{"id": "h", "addr": "10.0.0.1"}]
+    reg._devices = [{
+        "id": "m", "host_id": "h", "pool": "public", "kind": "k",
+        "mac": "aa:bb:cc:dd:ee:ff", "chip": "esp32", "ws_board_id": "old",
+        "serial_port": "/dev/topology-port", "flasher": "esptool",
+    }]
+    seen: dict[str, object] = {}
+    reg.make_adapter = lambda h, d, r, j: seen.update(d) or object()  # type: ignore[method-assign]
+    await reg.get_adapter("j-null")
+    assert seen["mac"] is None and seen["chip"] is None and seen["ws_board_id"] is None
+    # Other NULL columns still fall back to the topology value.
+    assert seen["flasher"] == "esptool"
+    assert seen["serial_port"] == "/dev/ttyACM0"

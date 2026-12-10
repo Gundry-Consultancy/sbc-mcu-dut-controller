@@ -36,10 +36,12 @@ import httpx
 
 from hil_controller.adapters.analog_mux import AnalogMuxAdapter, AnalogMuxError
 from hil_controller.adapters.board_identity import (
+    MATCH,
     MISMATCH,
     UNREADABLE,
     UNRECORDED,
     compare_identity,
+    compare_observed,
     normalize_mac,
     parse_base_mac,
     resolve_identity_mode,
@@ -432,6 +434,17 @@ class BenchContext:
     verify_identity: str | bool = "auto"
     identity_checked: bool = False
     identity_path: str = ""
+    #: True once the native-USB entry saw the board in the USB-OTG ROM
+    #: (``303a:0002``). No separate identity session may run there: the ROM
+    #: drops off USB when an esptool session ends (job 4d1ffabb, 2026-12-09).
+    rom_usb_otg: bool = False
+    #: The identity mode (``enforce`` / ``observe``) a check is deferred with to
+    #: the next destructive esptool session's own connect output ("" = none).
+    identity_deferred_mode: str = ""
+    #: True when the deferred board was already matched from its
+    #: wipper_boot_out.txt: the session output is then a second check, and an
+    #: unreadable one is only a warning (and hub recovery stays allowed).
+    identity_prematched: bool = False
     #: Controller-local JSON describing the LittleFS secrets image a job wrote
     #: (partition + secrets.json with credential values masked).
     littlefs_secrets_path: str = ""
@@ -798,6 +811,7 @@ async def _enter_bootloader_native_usb(stage: dict[str, Any], ctx: BenchContext)
         flasher.port = port
         await flasher.bootloader_touch_1200(settle_s=0)
 
+    await _boot_identity_before_touch(stage, ctx, str(busid) if busid else None)
     try:
         mode, port = await enter_rom_download(
             ctx.dut_transport,
@@ -833,8 +847,58 @@ async def _enter_bootloader_native_usb(stage: dict[str, Any], ctx: BenchContext)
     if mode.kind == USB_JTAG:
         ctx.log_line("native-USB entry: USB-Serial/JTAG; esptool's probe confirms download mode")
         return False
+    # USB-OTG ROM (303a:0002): one esptool session per download-mode entry.
+    ctx.rom_usb_otg = True
     ctx.log_line("device is in ROM download mode (native USB, no esptool probe)")
     return True
+
+
+async def _boot_identity_before_touch(
+    stage: dict[str, Any], ctx: BenchContext, busid: str | None
+) -> None:
+    """Read the running app's ``wipper_boot_out.txt`` MAC before the 1200-baud touch.
+
+    Only for a native-USB ESP32-S2 whose identity check is on: its ROM allows no
+    separate identity session (see :func:`_identity_without_session`), so this
+    read-only look at the app's own drive is the one chance to compare the MAC
+    with the record *before* anything is written. Skipped when the MAC is
+    already known, the device has no ``msc_filter``, sysfs does not show an app
+    with a mass-storage interface, or the stage sets ``read_boot_out: false``.
+    Never fatal: without it the check falls back to the write session's own
+    connect output.
+    """
+    from hil_controller.adapters.esp_native_usb import APP, usb_mode
+
+    if ctx.dut_mac or ctx.native_usb_family != "esp32s2" or stage.get("read_boot_out") is False:
+        return
+    if not ctx.msc_filter or not busid:
+        return
+    try:
+        if resolve_identity_mode(ctx.verify_identity, (ctx.device or {}).get("mac")) == "off":
+            return
+    except ValueError:
+        return  # _ensure_board_identity reports the bad value
+    try:
+        mode = await usb_mode(ctx.dut_transport, busid)
+    except Exception:  # noqa: BLE001 — best-effort
+        return
+    if mode.kind != APP or "08" not in mode.classes:
+        return
+    try:
+        files = await read_msc_files(
+            ctx.dut_transport, msc_filter=ctx.msc_filter, globs=("wipper_boot_out.txt",)
+        )
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        ctx.log_line(f"board identity: could not read wipper_boot_out.txt before the touch ({exc})")
+        return
+    for path, content in (files or {}).items():
+        if path.rsplit("/", 1)[-1] == "wipper_boot_out.txt" and isinstance(content, str):
+            _remember_boot_identity(ctx, content)
+    if ctx.dut_mac:
+        ctx.log_line(
+            f"board identity: wipper_boot_out.txt of the running app says MAC {ctx.dut_mac} "
+            "(read before the touch, no esptool session)"
+        )
 
 
 def _bridge_power(ctx: BenchContext) -> BridgePortPower | None:
@@ -1565,6 +1629,13 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
     * ``observe``: the same read, logged and written to ``identity.json``,
       never fatal (a mismatch is a WARNING line).
 
+    A board in the USB-OTG ROM (every native-USB ESP32-S2, and an S3 whose
+    touch landed on ``303a:0002``) gets no separate esptool session: the ROM
+    drops off USB when the session ends and the write that follows finds no
+    port (job 4d1ffabb: ``read_mac --no-stub --before no_reset --after
+    no_reset`` succeeded, then the device never re-enumerated). See
+    :func:`_identity_without_session`.
+
     Not wrapped in a retry or hub-power recovery: a failed read must never turn
     into a power cycle of a board that may not be ours.
     """
@@ -1597,16 +1668,25 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
         ctx.log_line(f"WARNING: {msg}; observing without it")
         expected_mac = None
     expected_chip = device.get("chip")
+    if _identity_session_unsafe(ctx):
+        _identity_without_session(stage, ctx, mode, expected_mac, expected_chip)
+        return
     flasher = ctx.make_flasher("esptool")
     ctx.log_line(
         f"board identity ({mode}): reading chip + MAC at {port} (record: "
         f"mac={expected_mac or 'none'}, chip={expected_chip or 'none'})"
     )
+    # ``before`` is the destructive stage's own: no_reset when an earlier stage
+    # already holds the chip in the ROM, else esptool's reset. The read itself
+    # always ends without a reset and runs at 115200. A UART-bridge board always
+    # gets esptool's DTR/RTS reset: an earlier probe may have left its ROM at
+    # 921600, where a 115200 no_reset read gets "No serial data received"
+    # (job 62045d4b), and the reset lands it back in the ROM at 115200.
+    before = stage.get("before")
+    if before != "default_reset" and await _uart_bridge_dut(ctx):
+        before = "default_reset"
     try:
-        # ``before`` is the destructive stage's own: no_reset when an earlier
-        # stage already holds the chip in the ROM, else esptool's reset. The read
-        # itself always ends without a reset and runs at 115200.
-        text = await read_identity_text(flasher, before=stage.get("before"))
+        text = await read_identity_text(flasher, before=before)
     except FlasherError as exc:
         text = f"{getattr(exc, 'stdout', '') or ''}\n{getattr(exc, 'stderr', '') or ''}"
         if not parse_base_mac(text):
@@ -1662,6 +1742,232 @@ async def _ensure_board_identity(stage: dict[str, Any], ctx: BenchContext) -> No
         )
         return
     ctx.log_line(check.detail)
+
+
+async def _uart_bridge_dut(ctx: BenchContext) -> bool:
+    """True when the DUT's USB is a UART bridge (CP210x / CH34x / FTDI).
+
+    From the record's ``usb.vid``, else from the DUT host's sysfs at
+    ``hub_port_path`` (read-only; False when neither is known).
+    """
+    from hil_controller.adapters.device_identify import read_usb
+    from hil_controller.adapters.esp_native_usb import UART_BRIDGE_VIDS
+
+    usb = (ctx.device or {}).get("usb")
+    if isinstance(usb, dict) and usb.get("vid"):
+        return str(usb["vid"]).lower() in UART_BRIDGE_VIDS
+    busid = (ctx.device or {}).get("hub_port_path")
+    if not busid or not ctx.usb_on_dut_host:
+        return False
+    try:
+        seen = await read_usb(ctx.dut_transport, str(busid))
+    except Exception:  # noqa: BLE001 — unknown is "not a bridge"
+        return False
+    return bool(seen) and str((seen or {}).get("vid", "")) in UART_BRIDGE_VIDS
+
+
+def _identity_session_unsafe(ctx: BenchContext) -> bool:
+    """True when a separate esptool identity session would knock the board off USB.
+
+    The USB-OTG ROM (``303a:0002``) loses download mode, and on the Metro S2
+    the whole USB device, when an esptool session ends, even with
+    ``--no-stub --after no_reset``. Every native-USB ESP32-S2 downloads over
+    USB-OTG; an S3 does only when its touch landed there (most land on
+    USB-Serial/JTAG, where the separate read is proven safe, job 73024d3c).
+    """
+    return ctx.rom_usb_otg or _native_s2(ctx)
+
+
+def _identity_without_session(
+    stage: dict[str, Any],
+    ctx: BenchContext,
+    mode: str,
+    expected_mac: str | None,
+    expected_chip: Any,
+) -> None:
+    """Board identity on a USB-OTG ROM, with no esptool session of its own.
+
+    1. **Before writing**, from the MAC the board's running WipperSnapper app
+       wrote to ``wipper_boot_out.txt`` (read this job by ``print_boot_log``,
+       ``verify_checkin``, or the native-USB entry just before its touch). WS's
+       MAC is the chip's base MAC. A mismatch stops the job with nothing
+       written.
+    2. Otherwise **deferred** to the destructive session itself: esptool prints
+       the chip and ``MAC:`` when it connects, and
+       :func:`_settle_deferred_identity` compares them once that session ends.
+       esptool cannot be stopped between connecting and writing, so a wrong
+       board has been written by then; the job fails right there, before any
+       secrets write or check-in.
+    """
+    device = ctx.device or {}
+    device_id = str(device.get("id") or "")
+    port = ctx.flash_serial_port
+    enforce = mode == "enforce"
+    if not ctx.dut_mac:
+        ctx.identity_deferred_mode = mode
+        ctx.log_line(
+            f"board identity ({mode}): no separate esptool session on this USB-OTG ROM "
+            "(it drops off USB when a session ends) and no MAC from wipper_boot_out.txt; "
+            f"checking the MAC this {stage.get('type') or 'esptool'} session prints when it "
+            f"connects (record: mac={expected_mac or 'none'}, chip={expected_chip or 'none'})"
+        )
+        return
+    try:
+        seen = normalize_mac(ctx.dut_mac)
+    except ValueError:
+        seen = None
+    if seen and expected_mac and same_mac(seen, expected_mac) is True:
+        seen = expected_mac  # WiFiNINA-style reversed order is the same board
+    check = compare_observed(
+        port=port, observed_mac=seen, observed_chip=None,
+        expected_mac=expected_mac, expected_chip=None,
+    )
+    doc = check.as_dict(device_id)
+    doc.update(stage=stage.get("type"), mode=mode, method="wipper_boot_out.txt MAC Address")
+    _write_json_asset(ctx.identity_path, doc)
+    ctx.log_line(
+        f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} chip=? "
+        f"port={port} mode={mode} source=wipper_boot_out.txt"
+    )
+    if check.verdict == MISMATCH:
+        detail = (
+            f"{check.detail} (MAC from wipper_boot_out.txt via msc_filter="
+            f"{ctx.msc_filter or '(unset)'})"
+        )
+        if enforce:
+            raise WrongBoardError(
+                f"{detail}. Nothing was erased or written and power was not touched: fix "
+                "the cabling, the device record or msc_filter (infra error, not a test "
+                "verdict)"
+            )
+        ctx.log_line(f"WARNING: {detail} (verify_identity=observe: continuing)")
+        return
+    if check.verdict == UNRECORDED:
+        ctx.log_line(
+            f"{check.detail}: continuing. Record it with PATCH /v1/devices/{device_id} "
+            f"{json.dumps(doc.get('record_with', {}).get('json', {}))}"
+        )
+        return
+    if check.verdict == MATCH:
+        ctx.log_line(f"{check.detail} (from wipper_boot_out.txt, no esptool session)")
+        # Free second check: the write session's own connect output.
+        ctx.identity_deferred_mode = mode
+        ctx.identity_prematched = True
+
+
+def _deferred_identity_text(result: Any) -> str:
+    """The text of a finished esptool session (a FlashResult, str or FlasherError)."""
+    if isinstance(result, str):
+        return result
+    out = getattr(result, "raw_stdout", None)
+    if out is None:
+        out = getattr(result, "stdout", "")
+    err = getattr(result, "raw_stderr", None)
+    if err is None:
+        err = getattr(result, "stderr", "")
+    return f"{out or ''}\n{err or ''}"
+
+
+def _settle_deferred_identity(stage: dict[str, Any], ctx: BenchContext, text: str) -> None:
+    """Check a deferred identity against a destructive session's own output.
+
+    Called after the session that :func:`_identity_without_session` deferred to
+    ends. A mismatch raises :class:`WrongBoardError` (enforce): the board WAS
+    written, the job stops before secrets / check-in, and no retry, recovery or
+    power action follows (it is a :class:`StageError`, not a FlasherError).
+    """
+    mode = ctx.identity_deferred_mode
+    if not mode:
+        return
+    ctx.identity_deferred_mode = ""
+    device = ctx.device or {}
+    device_id = str(device.get("id") or "")
+    port = ctx.flash_serial_port
+    enforce = mode == "enforce"
+    try:
+        expected_mac = normalize_mac(device.get("mac"))
+    except ValueError:
+        expected_mac = None  # already refused / warned by _ensure_board_identity
+    check = compare_identity(
+        port=port, text=text, expected_mac=expected_mac, expected_chip=device.get("chip")
+    )
+    doc = check.as_dict(device_id)
+    method = "connect output of the write session (checked after it)"
+    if ctx.identity_prematched:
+        method = f"wipper_boot_out.txt MAC Address, then the {method}"
+    doc.update(stage=stage.get("type"), mode=mode, method=method)
+    _write_json_asset(ctx.identity_path, doc)
+    ctx.log_line(
+        f"BOARD_IDENTITY verdict={check.verdict} mac={check.observed_mac} "
+        f"chip={check.observed_chip} port={port} mode={mode} source=session-connect"
+    )
+    if check.verdict == MISMATCH:
+        if enforce:
+            raise WrongBoardError(
+                f"{check.detail}. This {stage.get('type') or 'esptool'} session already "
+                "wrote it (esptool cannot stop between connecting and writing on a USB-OTG "
+                "ROM); the job stops here, before any secrets write or check-in. Fix the "
+                "cabling or the device record (infra error, not a test verdict)"
+            )
+        ctx.log_line(f"WARNING: {check.detail} (verify_identity=observe: continuing)")
+        return
+    if check.verdict == UNREADABLE:
+        if enforce and expected_mac and not ctx.identity_prematched:
+            raise BoardIdentityError(
+                f"{check.detail} in the {stage.get('type') or 'esptool'} session's connect "
+                f"output; the record expects {expected_mac}. The job stops before any secrets "
+                "write or check-in (infra error, not a test verdict)"
+            )
+        ctx.log_line(f"WARNING: {check.detail}; continuing without an identity check")
+        return
+    if check.observed_mac and not ctx.dut_mac:
+        ctx.dut_mac = check.observed_mac
+    if check.verdict == UNRECORDED:
+        ctx.log_line(
+            f"{check.detail}: continuing. Record it with PATCH /v1/devices/{device_id} "
+            f"{json.dumps(doc.get('record_with', {}).get('json', {}))}"
+        )
+        return
+    ctx.log_line(f"{check.detail} (from the session's connect output)")
+
+
+def _identity_unconfirmed(ctx: BenchContext) -> bool:
+    """True while an enforced deferred identity has not been confirmed yet: no
+    hub-power recovery may run then (it could power-cycle a board that is not
+    ours, the same rule as a failed identity read)."""
+    if ctx.identity_deferred_mode != "enforce" or ctx.identity_prematched:
+        return False
+    try:
+        return normalize_mac((ctx.device or {}).get("mac")) is not None
+    except ValueError:
+        return False
+
+
+def _deferred_identity_on_failure(ctx: BenchContext, exc: BaseException) -> None:
+    """A deferred-identity session failed: if its output already shows a wrong
+    board (enforce), stop now instead of letting retries / hub recovery power-
+    cycle a board that is not ours. A matching MAC in it settles the check (the
+    board is ours: recovery may follow). Leaves the deferral pending otherwise."""
+    if ctx.identity_deferred_mode != "enforce":
+        return
+    try:
+        expected_mac = normalize_mac((ctx.device or {}).get("mac"))
+    except ValueError:
+        return
+    text = _deferred_identity_text(exc)
+    check = compare_identity(
+        port=ctx.flash_serial_port, text=text,
+        expected_mac=expected_mac, expected_chip=(ctx.device or {}).get("chip"),
+    )
+    if check.verdict == MISMATCH:
+        ctx.identity_deferred_mode = ""
+        raise WrongBoardError(
+            f"{check.detail} (seen in a failed esptool session's connect output; it may "
+            "have written part of the image). No retry or power recovery follows (infra "
+            "error, not a test verdict)"
+        ) from exc
+    if check.verdict == MATCH:
+        _settle_deferred_identity({"type": "esptool"}, ctx, text)
 
 
 def _is_esptool(stage: dict[str, Any]) -> bool:
@@ -1854,7 +2160,13 @@ async def _stage_write_secrets_littlefs(stage: dict[str, Any], ctx: BenchContext
     before, after = stage.get("before"), stage.get("after")
 
     async def _do() -> Any:
-        return await ctx.make_flasher("esptool").flash(artifact, before=before, after=after)
+        try:
+            result = await ctx.make_flasher("esptool").flash(artifact, before=before, after=after)
+        except FlasherError as exc:
+            _deferred_identity_on_failure(ctx, exc)
+            raise
+        _settle_deferred_identity(stage, ctx, _deferred_identity_text(result))
+        return result
 
     # Usually after a power_cycle, with the serial capture holding the DUT's
     # port: release it for the esptool sessions (identity read + write), then
@@ -1882,7 +2194,12 @@ async def _stage_erase(stage: dict[str, Any], ctx: BenchContext) -> None:
     async def _do() -> None:
         flasher = ctx.make_flasher(which)
         if isinstance(flasher, EsptoolFlasher):
-            await flasher.erase(before=before, after=after)
+            try:
+                text = await flasher.erase_with_output(before=before, after=after)
+            except FlasherError as exc:
+                _deferred_identity_on_failure(ctx, exc)
+                raise
+            _settle_deferred_identity(stage, ctx, text)
         else:
             await flasher.erase()
 
@@ -1913,11 +2230,22 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     async def _do() -> Any:
         flasher = ctx.make_flasher(which)
         if isinstance(flasher, EsptoolFlasher):
-            if segments is not None:
-                return await flasher.write_segments(
-                    segments, before=before, after=after, erase_all=erase_all
-                )
-            return await flasher.flash(artifact, before=before, after=after, erase_all=erase_all)
+            try:
+                if segments is not None:
+                    result = await flasher.write_segments(
+                        segments, before=before, after=after, erase_all=erase_all
+                    )
+                else:
+                    result = await flasher.flash(
+                        artifact, before=before, after=after, erase_all=erase_all
+                    )
+            except FlasherError as exc:
+                _deferred_identity_on_failure(ctx, exc)
+                raise
+            # A deferred identity check (USB-OTG ROM) reads this session's own
+            # connect banner; a wrong board stops the job before secrets/check-in.
+            _settle_deferred_identity(stage, ctx, _deferred_identity_text(result))
+            return result
         return await flasher.flash(artifact)
 
     try:
@@ -1964,6 +2292,15 @@ async def _flash_with_recovery(
                 and _has_hub_power(ctx)
                 and stage.get("recover", True)
             )
+            if recoverable and _identity_unconfirmed(ctx):
+                # The deferred identity check has not seen this board's MAC yet:
+                # never power-cycle a board that may not be ours (fail closed).
+                ctx.identity_deferred_mode = ""
+                raise BoardIdentityError(
+                    f"flash failed before esptool printed the board's MAC ({exc}); with "
+                    "verify_identity=enforce and the board not yet confirmed, no hub-power "
+                    "recovery is attempted (infra error, not a test verdict)"
+                ) from exc
             if not recoverable:
                 raise
             ctx.log_line(
@@ -2958,10 +3295,16 @@ async def _stage_esptool_rescue(stage: dict[str, Any], ctx: BenchContext) -> Non
             )
         elif action == "erase_flash":
             ctx.dut_disturbed = "erase"
-            await _retry_step(
-                ctx, stage, label="erase_flash",
-                do=lambda: flasher.erase(before=before, after=after),
-            )
+
+            async def _erase() -> None:
+                try:
+                    text = await flasher.erase_with_output(before=before, after=after)
+                except FlasherError as exc:
+                    _deferred_identity_on_failure(ctx, exc)
+                    raise
+                _settle_deferred_identity(stage, ctx, text)
+
+            await _retry_step(ctx, stage, label="erase_flash", do=_erase)
             ctx.log_line("ESPTOOL_RESCUE_VERDICT action=erase_flash ok=true")
         else:  # write
             sub = {**stage, "type": "flash", "flasher": "esptool"}

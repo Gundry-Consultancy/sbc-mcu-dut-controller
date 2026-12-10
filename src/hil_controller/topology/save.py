@@ -56,6 +56,7 @@ EXTRA_FIELDS: dict[str, dict[str, Any]] = {
         "build_target": None,
         "mac": None,
         "chip": None,
+        "ws_board_id": None,
         "peripheral_ids": None,
     },
     "auxes": {"status": "available"},

@@ -132,6 +132,10 @@ CREATE TABLE IF NOT EXISTS devices (
     -- off by default); a mismatch aborts the job before writing.
     mac                 TEXT,
     chip                TEXT,
+    -- WipperSnapper ``Board ID`` the DUT reports in wipper_boot_out.txt and its
+    -- check-in ("metroesp32s2"); verify_checkin only accepts that board's uid.
+    -- NULL = learned from the job's own boot_out read.
+    ws_board_id         TEXT,
     -- 0 = a power-OFF that leaves this device enumerated is only logged (a board
     -- powered from elsewhere); NULL/1 = it fails as power_control_ineffective.
     -- A stage's require_power_drop overrides it. See adapters/power_verify.py.
