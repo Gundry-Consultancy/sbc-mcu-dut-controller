@@ -434,15 +434,19 @@ async def device_camera_snapshot(
     frame_bytes = await _fetch_frame(url)
 
     if has_roi:
-        # For a warm crop the fetched frame IS the reference frame (scale 1.0).
+        # Always scale from the frame the ROI was drawn on: a warm crop is only
+        # 1:1 when the ROI was calibrated on the warm frame at its current
+        # size. An ROI saved against the full-res frame (or a warm stream whose
+        # size changed since) must be scaled too. scale_box gives 1.0 when the
+        # stored size matches the fetched frame or is missing (legacy rows).
         crop = roi_snapshot.crop_to_jpeg(
             frame_bytes,
             x=int(row["x"]),
             y=int(row["y"]),
             w=int(row["w"]),
             h=int(row["h"]),
-            ref_w=ref_w if res == "full" else None,
-            ref_h=ref_h if res == "full" else None,
+            ref_w=ref_w,
+            ref_h=ref_h,
             pad=pad,
         )
         if crop is not None:

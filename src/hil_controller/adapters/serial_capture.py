@@ -120,14 +120,31 @@ def socat_argv(serial_path: str, baud: int) -> list[str]:
 #: ends, and :meth:`SerialCaptureAdapter._reader` reopens the port. Runs on the
 #: DUT host inside the one existing stream, so it costs no extra SSH sessions.
 #: Arguments: ``<node> <poll_s> <reader argv...>``.
+#:
+#: The wrapper never orphans the reader (A-16): an EXIT trap kills it, and
+#: TERM/HUP/INT exit through that trap (killing the wrapper used to leave socat
+#: holding the tty until its next write). The sleep runs in the background and
+#: the loop ``wait``s on it, so a signal is handled at once instead of after the
+#: sleep. Each poll also checks the wrapper's original parent (``$PPID`` is
+#: fixed at start): when the SSH session or the local controller process is
+#: gone (``/proc/$parent`` vanished; ``kill -0`` would also fail with EPERM for
+#: a parent owned by another user), the loop ends and the port is released
+#: within one poll. The script is
+#: passed as one single-quoted ``bash -c`` argument, so it must contain no
+#: single quotes; the trap bodies are double-quoted and expand ``$pid`` when set.
 _NODE_WATCH_SCRIPT = "\n".join(
     [
         'node="$1"; poll="$2"; shift 2',
         'ino=$(stat -L -c %i "$node" 2>/dev/null) || exit 1',
+        'parent="$PPID"',
         '"$@" &',
         "pid=$!",
+        'trap "kill $pid 2>/dev/null" EXIT',
+        'trap "exit 143" TERM HUP INT',
         'while kill -0 "$pid" 2>/dev/null; do',
-        '  sleep "$poll"',
+        '  sleep "$poll" >/dev/null 2>&1 &',
+        "  wait $!",
+        '  [ -d "/proc/$parent" ] || break',
         '  cur=$(stat -L -c %i "$node" 2>/dev/null) || break',
         '  [ "$cur" = "$ino" ] || break',
         "done",
