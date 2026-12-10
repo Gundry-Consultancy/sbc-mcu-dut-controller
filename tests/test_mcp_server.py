@@ -454,3 +454,44 @@ async def test_no_device_lookup_without_firmware_or_with_stages() -> None:
             await session.call_tool("prepare_job", {"job": job.model_dump(mode="json")})
     assert received == []
 
+
+
+async def test_prepare_job_through_the_real_device_endpoint(tmp_path) -> None:
+    """A-1 acceptance through the real GET /v1/devices/{id} (not a hand-made dict)."""
+    from hil_controller.main import create_app
+
+    topo = tmp_path / "t.yaml"
+    topo.write_text(
+        "hosts:\n"
+        "  - id: rpi-hil006\n    addr: 127.0.0.10\n    transport: fake\n"
+        "devices:\n"
+        "  - id: mcu-pyportal\n    host_id: rpi-hil006\n    kind: microcontroller\n"
+        "    model: \"PyPortal M4 Titano\"\n    flasher: uf2-msc\n"
+        "    build_target: adafruit_pyportal_m4_titano\n"
+        "  - id: mcu-pico-w-hil006\n    host_id: rpi-hil006\n    kind: microcontroller\n"
+        "    model: \"Raspberry Pi Pico W\"\n    usb: { vid: \"2e8a\", pid: \"f00a\" }\n"
+        "  - id: mcu-huzzah32\n    host_id: rpi-hil006\n    kind: microcontroller\n"
+        "    model: \"HUZZAH32 ESP32 Feather\"\n    flasher: esptool\n"
+    )
+    db_file = str(tmp_path / "a1.db")
+    os.environ["HIL_DB_PATH"] = db_file
+    app = create_app(db_path=db_file, topology_file=str(topo))
+    async with app.router.lifespan_context(app):
+        server = create_server(ControllerClient(
+            "http://test", "test-token-for-ci", transport=httpx.ASGITransport(app=app)
+        ))
+        async with create_connected_server_and_client_session(server) as session:
+            got = {}
+            for dev in ("mcu-pyportal", "mcu-pico-w-hil006", "mcu-huzzah32"):
+                job = spec(firmware=FW, device_id=dev).model_dump(mode="json")
+                res = await session.call_tool("prepare_job", {"job": job})
+                assert not res.isError, res.content
+                body = json.loads(res.content[0].text)
+                assert "device_note" not in body
+                got[dev] = _types(body["request"])
+    assert got["mcu-pyportal"] == ["enter_bootloader", "erase", "flash", "power_cycle",
+                                   *SECRETS_TAIL]
+    assert got["mcu-pico-w-hil006"] == ["enter_bootsel", "picotool_rescue", "power_cycle",
+                                        *SECRETS_TAIL]
+    assert got["mcu-huzzah32"] == ["enter_bootloader", "erase", "flash", "verify",
+                                   "power_cycle", *SECRETS_TAIL]
