@@ -118,3 +118,46 @@ def test_crop_to_jpeg_scales_and_crops():
     dec = cv2.imdecode(np.frombuffer(out, np.uint8), cv2.IMREAD_COLOR)
     h, w = dec.shape[:2]
     assert (w, h) == (40, 30)  # 20x15 scaled by 2.0
+
+
+def test_capture_display_logs_applied_exposure_headers():
+    import httpx
+
+    from hil_controller.adapters.bench_stages import _camera_exposure_log_line
+
+    hdrs = httpx.Headers(
+        {"X-Exposure-Us": "31995", "X-Analogue-Gain": "3.000", "X-Manual-Exposure-Verified": "true"}
+    )
+    line = _camera_exposure_log_line(hdrs, 32000, 3.0)
+    assert "WARNING" not in line
+    assert "exposure_us=31995" in line and "verified=true" in line
+
+
+def test_capture_display_warns_when_camera_headers_missing():
+    import httpx
+
+    from hil_controller.adapters.bench_stages import _camera_exposure_log_line
+
+    line = _camera_exposure_log_line(httpx.Headers({}), 32000, 3.0)
+    assert "WARNING" in line and "redeploy" in line
+    assert "backend cannot take manual full-res stills" in line  # names both causes
+    partial = httpx.Headers({"X-Exposure-Us": "250000"})  # no verified header
+    assert "WARNING" in _camera_exposure_log_line(partial, 32000, 3.0)
+
+
+def test_capture_display_warns_when_exposure_not_verified():
+    import httpx
+
+    from hil_controller.adapters.bench_stages import _camera_exposure_log_line
+
+    hdrs = httpx.Headers(
+        {
+            "X-Exposure-Us": "31995",
+            "X-Analogue-Gain": "3.000",
+            "X-Manual-Exposure-Verified": "false",
+        }
+    )
+    line = _camera_exposure_log_line(hdrs, 32000, 3.0)
+    assert "WARNING" in line and "X-Manual-Exposure-Verified=false" in line
+    hdrs = httpx.Headers({"X-Exposure-Us": "31995", "X-Manual-Exposure-Verified": "TRUE"})
+    assert "WARNING" not in _camera_exposure_log_line(hdrs, 32000, 3.0)
