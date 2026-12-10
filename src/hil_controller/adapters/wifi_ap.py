@@ -35,6 +35,23 @@ PID_PATH = f"{RUN_DIR}/hostapd.pid"
 #: The systemd unit that runs the default AP.
 DEFAULT_SERVICE = "hostapd"
 
+#: Every root command the adapter runs, as exact argv (absolute paths, so the
+#: sudoers entries in docs/wifi-test-ap.md match them literally). No shell.
+#: The directory is created 0700 and the config installed 0600 from stdin, so
+#: the passphrase is never readable by another user, not even briefly.
+CMD_MKDIR = ["sudo", "-n", "/usr/bin/install", "-d", "-m", "700", RUN_DIR]
+CMD_WRITE_CONF = ["sudo", "-n", "/usr/bin/install", "-m", "600", "/dev/stdin", CONF_PATH]
+CMD_STOP_DEFAULT = ["sudo", "-n", "/usr/bin/systemctl", "stop", DEFAULT_SERVICE]
+CMD_START_TEST = ["sudo", "-n", "/usr/sbin/hostapd", "-B", "-P", PID_PATH, CONF_PATH]
+CMD_KILL_TEST = ["sudo", "-n", "/usr/bin/pkill", "-F", PID_PATH]
+CMD_CLEAN = ["sudo", "-n", "/usr/bin/rm", "-f", PID_PATH, CONF_PATH]
+CMD_START_DEFAULT = ["sudo", "-n", "/usr/bin/systemctl", "start", DEFAULT_SERVICE]
+#: For the setup doc / tests: the sudoers command list, in run order.
+SUDO_COMMANDS = [
+    CMD_MKDIR, CMD_WRITE_CONF, CMD_STOP_DEFAULT, CMD_START_TEST,
+    CMD_KILL_TEST, CMD_CLEAN, CMD_START_DEFAULT,
+]
+
 _COUNTRY = re.compile(r"[A-Z]{2}")
 _IFACE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 #: 2.4 GHz channels; 12-13 need a country that allows them, 14 is JP 802.11b only.
@@ -149,24 +166,21 @@ def describe(cfg: ApConfig) -> str:
 async def _run(transport: Any, argv: list[str], *, stdin: bytes | None = None) -> Any:
     res = await transport.exec(argv, stdin=stdin)
     if getattr(res, "exit_status", 1) != 0:
-        err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        # stderr only: stdout of a command fed the config could carry it back.
+        err = (getattr(res, "stderr", "") or "").strip() or "no stderr"
         raise WifiApError(f"wifi_ap: {' '.join(argv[:4])} failed: {err[:300]}")
     return res
 
 
 async def start_test_ap(transport: Any, cfg: ApConfig) -> None:
     """Replace the default AP with *cfg* on the AP host (needs passwordless sudo)."""
-    await _run(transport, ["sudo", "-n", "mkdir", "-p", RUN_DIR])
-    await _run(
-        transport,
-        ["sudo", "-n", "tee", CONF_PATH],
-        stdin=hostapd_conf(cfg).encode("utf-8"),
-    )
-    await _run(transport, ["sudo", "-n", "chmod", "600", CONF_PATH])
-    await _run(transport, ["sudo", "-n", "systemctl", "stop", DEFAULT_SERVICE])
+    await _run(transport, CMD_MKDIR)
     try:
-        await _run(transport, ["sudo", "-n", "hostapd", "-B", "-P", PID_PATH, CONF_PATH])
+        await _run(transport, CMD_WRITE_CONF, stdin=hostapd_conf(cfg).encode("utf-8"))
+        await _run(transport, CMD_STOP_DEFAULT)
+        await _run(transport, CMD_START_TEST)
     except WifiApError:
+        # Never leave the config (passphrase) behind or the default AP down.
         await restore_default_ap(transport)
         raise
     log.info("wifi_ap: test AP up: %s", describe(cfg))
@@ -174,10 +188,7 @@ async def start_test_ap(transport: Any, cfg: ApConfig) -> None:
 
 async def restore_default_ap(transport: Any) -> None:
     """Stop the transient AP and start the default one again (idempotent)."""
-    await transport.exec(
-        ["sudo", "-n", "sh", "-c",
-         f"[ -f {PID_PATH} ] && kill \"$(cat {PID_PATH})\" 2>/dev/null; "
-         f"rm -f {PID_PATH} {CONF_PATH}; true"]
-    )
-    await _run(transport, ["sudo", "-n", "systemctl", "start", DEFAULT_SERVICE])
+    await transport.exec(CMD_KILL_TEST)  # fails harmlessly when nothing runs
+    await transport.exec(CMD_CLEAN)
+    await _run(transport, CMD_START_DEFAULT)
     log.info("wifi_ap: default AP restored")

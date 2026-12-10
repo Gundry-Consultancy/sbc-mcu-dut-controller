@@ -82,11 +82,11 @@ async def test_start_writes_config_over_stdin_and_swaps_the_service() -> None:
     await wifi_ap.start_test_ap(host, cfg)
     cmds = [c for c, _ in host.calls]
     assert cmds == [
-        "sudo -n mkdir -p /run/hil-wifi-ap",
-        "sudo -n tee /run/hil-wifi-ap/hostapd.conf",
-        "sudo -n chmod 600 /run/hil-wifi-ap/hostapd.conf",
-        "sudo -n systemctl stop hostapd",
-        "sudo -n hostapd -B -P /run/hil-wifi-ap/hostapd.pid /run/hil-wifi-ap/hostapd.conf",
+        "sudo -n /usr/bin/install -d -m 700 /run/hil-wifi-ap",
+        "sudo -n /usr/bin/install -m 600 /dev/stdin /run/hil-wifi-ap/hostapd.conf",
+        "sudo -n /usr/bin/systemctl stop hostapd",
+        "sudo -n /usr/sbin/hostapd -B -P /run/hil-wifi-ap/hostapd.pid "
+        "/run/hil-wifi-ap/hostapd.conf",
     ]
     assert b"wpa_passphrase=changeme-please" in (host.calls[1][1] or b"")
     assert not any("changeme-please" in c for c in cmds)  # never on a command line
@@ -96,11 +96,50 @@ async def test_failed_start_restores_the_default_ap() -> None:
     host = _Host(fail="hostapd -B")
     with pytest.raises(WifiApError, match="hostapd -B"):
         await wifi_ap.start_test_ap(host, ApConfig(ssid="x"))
-    assert host.calls[-1][0] == "sudo -n systemctl start hostapd"
+    assert host.calls[-1][0] == "sudo -n /usr/bin/systemctl start hostapd"
+    assert any("rm -f" in c and "hostapd.conf" in c for c, _ in host.calls)
 
 
 async def test_restore_kills_the_transient_ap_and_starts_the_default() -> None:
     host = _Host()
     await wifi_ap.restore_default_ap(host)
-    assert "kill" in host.calls[0][0] and "hostapd.pid" in host.calls[0][0]
-    assert host.calls[-1][0] == "sudo -n systemctl start hostapd"
+    assert host.calls[0][0] == "sudo -n /usr/bin/pkill -F /run/hil-wifi-ap/hostapd.pid"
+    assert host.calls[-1][0] == "sudo -n /usr/bin/systemctl start hostapd"
+
+
+async def test_every_root_command_is_exact_and_shell_free() -> None:
+    """Review F76-1: only fixed argv with absolute paths, no ``sh -c``, and each
+    one is listed verbatim in the sudoers block of docs/wifi-test-ap.md."""
+    from pathlib import Path
+
+    host = _Host(fail="hostapd -B")
+    with pytest.raises(WifiApError):
+        await wifi_ap.start_test_ap(host, wifi_ap.config_from_stage({}, SECRETS))
+    await wifi_ap.restore_default_ap(host)
+    allowed = {" ".join(c) for c in wifi_ap.SUDO_COMMANDS}
+    for cmd, _stdin in host.calls:
+        assert cmd in allowed, cmd
+        assert " sh " not in f" {cmd} " and "-c" not in cmd.split()
+        assert cmd.split()[2].startswith("/")
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "wifi-test-ap.md").read_text("utf-8")
+    for argv in wifi_ap.SUDO_COMMANDS:
+        assert " ".join(argv[2:]) in doc
+    assert "sh -c" not in doc
+
+
+async def test_passphrase_never_reaches_an_error() -> None:
+    """A failing write whose stdout echoes the config (as tee did) must not put
+    the passphrase in the error text."""
+
+    class _Echo(_Host):
+        async def exec(self, argv, *, stdin=None, **_):
+            self.calls.append((" ".join(argv), stdin))
+            if "/dev/stdin" in argv:
+                return SimpleNamespace(exit_status=1, stdout=(stdin or b"").decode(), stderr="")
+            return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    host = _Echo()
+    with pytest.raises(WifiApError) as err:
+        await wifi_ap.start_test_ap(host, wifi_ap.config_from_stage({}, SECRETS))
+    assert "changeme-please" not in str(err.value)
+    assert host.calls[-1][0] == "sudo -n /usr/bin/systemctl start hostapd"

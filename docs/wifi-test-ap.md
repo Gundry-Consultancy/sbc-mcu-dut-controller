@@ -23,12 +23,24 @@ On a spare bench Pi with a Wi-Fi interface it doesn't otherwise use (`wlan0`):
    out DHCP on it (`interface=wlan0`, `dhcp-range=192.168.50.10,192.168.50.100,12h`).
    Route or NAT to the bench LAN so the DUT reaches the controller's per-job
    protoMQ (`HIL_CONTROLLER_IP`).
-4. Passwordless sudo for the controller's SSH user, limited to what the
-   adapter runs (`/etc/sudoers.d/hil-wifi-ap`):
+4. Passwordless sudo for the controller's SSH user, limited to exactly the
+   commands the adapter runs (`wifi_ap.SUDO_COMMANDS`; no shell, no wildcards).
+   Edit with `sudo visudo -f /etc/sudoers.d/hil-wifi-ap`:
 
    ```
-   pi ALL=(root) NOPASSWD: /usr/bin/mkdir -p /run/hil-wifi-ap, /usr/bin/tee /run/hil-wifi-ap/hostapd.conf, /usr/bin/chmod 600 /run/hil-wifi-ap/hostapd.conf, /usr/bin/systemctl stop hostapd, /usr/bin/systemctl start hostapd, /usr/sbin/hostapd -B -P /run/hil-wifi-ap/hostapd.pid /run/hil-wifi-ap/hostapd.conf, /bin/sh -c *
+   Cmnd_Alias HIL_WIFI_AP = \
+     /usr/bin/install -d -m 700 /run/hil-wifi-ap, \
+     /usr/bin/install -m 600 /dev/stdin /run/hil-wifi-ap/hostapd.conf, \
+     /usr/bin/systemctl stop hostapd, \
+     /usr/sbin/hostapd -B -P /run/hil-wifi-ap/hostapd.pid /run/hil-wifi-ap/hostapd.conf, \
+     /usr/bin/pkill -F /run/hil-wifi-ap/hostapd.pid, \
+     /usr/bin/rm -f /run/hil-wifi-ap/hostapd.pid /run/hil-wifi-ap/hostapd.conf, \
+     /usr/bin/systemctl start hostapd
+   pi ALL=(root) NOPASSWD: HIL_WIFI_AP
    ```
+
+   Check the paths with `command -v install systemctl hostapd pkill rm` on the
+   AP Pi (Debian / Raspberry Pi OS have merged `/usr`).
 
 5. Add the Pi to the topology as a host (it needs no device records).
 
@@ -36,8 +48,10 @@ On a spare bench Pi with a Wi-Fi interface it doesn't otherwise use (`wlan0`):
 
 The SSID and passphrase are the job's `secrets` (`WIFI_SSID` /
 `WIFI_PASSWORD`), so the DUT's `secrets.json` and the AP always match and the
-passphrase never appears on a command line (the config is written over stdin,
-mode 600, under `/run/hil-wifi-ap/`).
+passphrase never appears on a command line (the config is installed from stdin,
+mode 600, in a mode-700 `/run/hil-wifi-ap/`, so it is never world-readable). A
+`passphrase` set on the stage itself (to test a mismatch) is NOT a secret: it
+is stored with the job request, unredacted. Use a throwaway value there.
 
 1. `start_test_ap`: write the job's hostapd config, stop the `hostapd` service,
    start a transient `hostapd -B` with `ignore_broadcast_ssid=1` (hidden),
