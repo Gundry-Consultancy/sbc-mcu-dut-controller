@@ -51,6 +51,7 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
         "power_hub": None,
         # Boolean; the export emits it only when true, so false == unset.
         "force_power_probe": None,
+        "allow_shared_channel_probe": None,
         # Boolean defaulting to TRUE; the export emits it only when false.
         "require_power_drop": None,
     },
@@ -92,7 +93,9 @@ SEEDED_FIELDS: dict[str, dict[str, Any]] = {
 
 
 #: Boolean flags whose ``false`` means the same as leaving them out.
-FLAG_FIELDS: dict[str, set[str]] = {"devices": {"force_power_probe"}}
+FLAG_FIELDS: dict[str, set[str]] = {
+    "devices": {"force_power_probe", "allow_shared_channel_probe"},
+}
 
 #: Boolean flags that default to TRUE: ``true`` means the same as leaving them out.
 TRUE_FLAG_FIELDS: dict[str, set[str]] = {"devices": {"require_power_drop"}}

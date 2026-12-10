@@ -839,9 +839,11 @@ async def probe_device_presence(
     ``force_power_probe`` (``HIL_AVAIL_FORCE_POWER_PROBE``) or the device's own
     ``force_power_probe`` field skips step 1 and always runs the active probe,
     for a device whose presence check can lie (a hub that enumerates while the
-    DUT behind it is dead). Only the per-device field lifts step 3: a global
-    switch must not cut power to a channel that feeds other boards. Neither
-    override does anything when ``active_power`` is off.
+    DUT behind it is dead). Step 3 is lifted only by the device's own
+    ``allow_shared_channel_probe`` field (A-20: the two used to be one flag); a
+    global switch never cuts power to a channel that feeds other boards. Each
+    field works alone; set both for "always power-probe this device, shared
+    channel or not". Neither does anything when ``active_power`` is off.
     """
     from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, bridge_power_force
     from hil_controller.adapters.um_smart_hub import uses_um_hub_power
@@ -921,8 +923,8 @@ async def probe_device_presence(
         )
     if channel is not None and active_power:
         shared = list(shared_channel_with)
-        per_device_force = bool(device.get("force_power_probe"))
-        if not forced or (shared and not per_device_force):
+        guard_shared = bool(shared) and not device.get("allow_shared_channel_probe")
+        if not forced or guard_shared:
             state, detail = await _node_state(transport, node)
             if state is None:
                 log.warning(
@@ -982,17 +984,17 @@ async def probe_device_presence(
                         "(bootloader, crashed firmware or no CDC; "
                         f"{PRESENT_BEFORE_POWER}; solenoid channel {channel} not switched)"
                     )
-            if shared and not per_device_force:
+            if guard_shared:
                 log.warning(
                     "presence probe: %s absent, but solenoid channel %s on %s is shared "
-                    "with %s; not switching it (set force_power_probe on the device to "
-                    "allow)",
+                    "with %s; not switching it (set allow_shared_channel_probe on the "
+                    "device to allow)",
                     dev_id, channel, host_id, ", ".join(shared),
                 )
                 return False, (
                     f"{node} not present on {host_id} (solenoid channel {channel} is "
                     f"shared with {', '.join(shared)}; power not switched, set "
-                    "force_power_probe to override)"
+                    "allow_shared_channel_probe to override)"
                 )
         notes: list[str] = []
         from hil_controller.adapters.power_verify import resolve_require_power_drop

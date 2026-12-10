@@ -118,10 +118,13 @@ CREATE TABLE IF NOT EXISTS devices (
     -- 'um-hub' = an Unexpected Maker Smart USB Hub port (power_hub_json).
     power_control       TEXT,
     -- 1 = the availability reconciler skips its passive presence pre-check and
-    -- always runs the active power probe (a presence check that can lie), and
-    -- may switch a solenoid channel shared with other devices. See
+    -- always runs the active power probe (a presence check that can lie). See
     -- docs/device-availability.md "Presence probe".
     force_power_probe   INTEGER NOT NULL DEFAULT 0,
+    -- 1 = the reconciler's power probe may switch this device's solenoid
+    -- channel even when other device records share it (it power-cycles them
+    -- too). Independent of force_power_probe.
+    allow_shared_channel_probe INTEGER NOT NULL DEFAULT 0,
     -- power_control 'um-hub': {"url": "http://<hub>", "port": n} where n is the
     -- Unexpected Maker Smart USB Hub API port 1..6 (= USB port n+1). See
     -- adapters/um_smart_hub.py.
