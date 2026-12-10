@@ -152,18 +152,19 @@ class PowerOffObservations:
     #: that left the bus because it rebooted by itself is not taken for a
     #: working switch). Ineffective observations are always kept.
     accept_effective: Callable[[], bool] | None = None
-    #: Extra hook per kept observation (job stages: mark the reset effective).
+    #: Extra hook per observation, gated or not (job stages: when the DUT's
+    #: reset took effect, for check-in freshness).
     on_observe: Callable[[bool, str], None] | None = None
     seen: list[tuple[bool, str]] = field(default_factory=list)
     ignored: int = 0
 
     def note(self, effective: bool, detail: str) -> None:
+        if self.on_observe is not None:
+            self.on_observe(effective, detail)
         if effective and self.accept_effective is not None and not self.accept_effective():
             self.ignored += 1
             return
         self.seen.append((effective, detail))
-        if self.on_observe is not None:
-            self.on_observe(effective, detail)
 
     @property
     def last(self) -> tuple[bool, str] | None:

@@ -73,10 +73,12 @@ def test_checkin_from_topic_matches_the_live_watchers():
 
 
 def test_recorder_keeps_times_and_ignores_retained():
+    from tests.test_checkin_freshness import CHECKIN
+
     rec = CheckinRecorder("h", 1884)
-    rec.record("u1/ws-d2b/old", retained=True, at=1.0)
-    rec.record("u1/ws-d2b/board-a", at=5.0)
-    rec.record("u1/ws-d2b/board-b", at=12.0)
+    rec.record("u1/ws-d2b/old", retained=True, at=1.0, payload=CHECKIN)
+    rec.record("u1/ws-d2b/board-a", at=5.0, payload=CHECKIN)
+    rec.record("u1/ws-d2b/board-b", at=12.0, payload=CHECKIN)
     assert [c.uid for c in rec.checkins_since(0.0, "u1")] == ["board-a", "board-b"]
     assert [c.uid for c in rec.checkins_since(10.0, "u1")] == ["board-b"]
 
@@ -84,14 +86,18 @@ def test_recorder_keeps_times_and_ignores_retained():
 def test_recorded_checkin_after_the_reset_counts_before_the_watcher(tmp_path):
     """V2 76888327: checked in 22:47:41, watcher from 22:48:06. The recorder's
     check-in after the reset is accepted; one from before the reset is not."""
+    from tests.test_checkin_freshness import CHECKIN
+
     rec = CheckinRecorder("h", 1884)
-    rec.record("mxd6c1209/ws-d2b/feather-esp32-v211620524", at=90.0)  # pre-reset session
+    rec.record(  # pre-reset session
+        "mxd6c1209/ws-d2b/feather-esp32-v211620524", at=90.0, payload=CHECKIN
+    )
     ctx = _ctx(tmp_path, checkin_recorder=rec, last_reset_at=100.0)
     exp = CheckinExpectation(mac="10:06:1C:18:CD:74")
     rejected: dict[str, str] = {}
     assert _recorded_checkin(ctx, "mxd6c1209", exp, "v2", True, rejected) is None
-    rec.record("mxd6c1209/ws-d2b/feather-esp32-v211620524", at=115.0)
-    rec.record("mxd6c1209/ws-d2b/some-other-board999999", at=120.0)
+    rec.record("mxd6c1209/ws-d2b/feather-esp32-v211620524", at=115.0, payload=CHECKIN)
+    rec.record("mxd6c1209/ws-d2b/some-other-board999999", at=120.0, payload=CHECKIN)
     got = _recorded_checkin(ctx, "mxd6c1209", exp, "v2", True, rejected)
     assert got == ("feather-esp32-v211620524", "v2")
     assert "some-other-board999999" in rejected

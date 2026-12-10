@@ -37,6 +37,7 @@ from hil_controller.adapters.ws_checkin_identity import (
 )
 from hil_controller.adapters.ws_i2c_inject import WsI2cProbeInjector
 from hil_controller.adapters.ws_signal_inject import WsSignalInjector
+from tests.test_checkin_freshness import CHECKIN, I2C_EVENT
 
 # The two boards from the S2 rerun (MACs and board ids from their wipper_boot_out.txt).
 REVTFT_BOARD, REVTFT_MAC = "feather-esp32s3-reverse-tft", "70:04:1D:CE:0B:20"
@@ -445,7 +446,8 @@ async def test_v2_fresh_only_takes_new_traffic_and_skips_retained(broker) -> Non
 
     broker([
         _clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}")),
-        _Msg(f"hils2r/ws-d2b/{METRO_UID}"),  # the rebooted DUT's own check-in
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}", payload=I2C_EVENT),  # other D2B: not one
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}", payload=CHECKIN),  # the rebooted DUT's check-in
     ])
     inj = WsI2cProbeInjector(broker_host="b", io_username="hils2r", expect=METRO, fresh_only=True)
     assert await inj.wait_for_checkin(timeout=2, settle_s=0) == METRO_UID
@@ -510,7 +512,7 @@ async def test_verify_checkin_after_a_reset_needs_a_fresh_checkin(
     # The rebooted DUT checks in again while the watcher listens: that counts.
     broker([
         _clients((METRO_UID, f"hils2r/ws-b2d/{METRO_UID}")),
-        _Msg(f"hils2r/ws-d2b/{METRO_UID}"),
+        _Msg(f"hils2r/ws-d2b/{METRO_UID}", payload=CHECKIN),
     ])
     lines.clear()
     await run_stages([{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 2}], ctx)

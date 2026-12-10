@@ -225,6 +225,32 @@ class DutLostError(StageError):
     device is marked unavailable."""
 
 
+#: esptool's own reset lines ("Hard resetting via RTS pin...", "Hard resetting
+#: with a watchdog...", "Soft resetting..."): printed as the reset happens, at
+#: the very end of the session. "Staying in bootloader" / "Leaving..." are not
+#: resets of the app.
+_ESPTOOL_RESET_LINE = re.compile(r"^\s*(?:Hard|Soft) resetting\b", re.MULTILINE)
+
+
+def _reset_seen_in(argv: list[str], out: str, err: str, rc: Any) -> str:
+    """Why this finished command reset the DUT just now, else ``""``.
+
+    esptool: its reset line. ``picotool load -x`` / ``picotool reboot`` and
+    ``bossac --reset`` / ``-R``: a successful exit (the reboot is their last act).
+    """
+    if _ESPTOOL_RESET_LINE.search(out or "") or _ESPTOOL_RESET_LINE.search(err or ""):
+        return "esptool reset"
+    if rc not in (0, None):
+        return ""
+    words = [str(a) for a in argv]
+    joined = " ".join(words)
+    if "picotool" in joined and ("reboot" in words or ("load" in words and "-x" in words)):
+        return "picotool reboot"
+    if "bossac" in joined and ("--reset" in words or "-R" in words):
+        return "bossac reset"
+    return ""
+
+
 class _RecordingTransport:
     """Transport proxy that records every ``exec`` into a sink, then delegates.
 
@@ -338,6 +364,14 @@ class BenchContext:
     #: ``launch_protomq`` clears the flag: a new broker has no old sessions.
     last_reset_at: float = 0.0
     reset_since_broker: bool = False
+    #: Reset-stage bookkeeping (:func:`_note_reset` / :func:`_finish_reset`):
+    #: ``last_reset_at`` is moved to when the reset took effect (a verified
+    #: power drop, an esptool / picotool / bossac reset line), else to the end
+    #: of the stage; a stage whose OFF was seen to do nothing leaves the
+    #: previous mark (the board did not reset). Review F2 of PR #57.
+    reset_marked: bool = False
+    reset_ineffective: bool = False
+    reset_before_stage: tuple[float, bool] | None = None
     #: Records every check-in on the job's broker from ``launch_protomq`` on
     #: (adapters/checkin_recorder.py), so ``verify_checkin`` also accepts a
     #: check-in that landed before its own watcher subscribed (infra 4).
@@ -494,6 +528,20 @@ class BenchContext:
             if v and any(h in k.upper() for h in _SECRET_KEY_HINTS)
         ]
 
+    def mark_reset_effective(self, why: str = "") -> None:
+        """The DUT's reset took effect now (check-ins before this are stale)."""
+        self.last_reset_at = time.monotonic()
+        self.reset_marked = True
+        if why:
+            log.debug("reset took effect: %s", why)
+
+    def note_power_outcome(self, effective: bool, _detail: str = "") -> None:
+        """A power-OFF outcome seen during a stage (power_verify observer)."""
+        if effective:
+            self.mark_reset_effective("power drop verified")
+        else:
+            self.reset_ineffective = True
+
     def log_line(self, msg: str) -> None:
         # Keep the message (and any command/arg it carries) intact, but mask any
         # credential value down to its last 4 chars before it reaches the log,
@@ -586,6 +634,9 @@ class BenchContext:
         self.transcript.append(
             {"at": _now_iso(), "cmd": cmd, "exit": rc, "stdout": out, "stderr": err}
         )
+        why = _reset_seen_in(argv, out, err, rc)
+        if why:
+            self.mark_reset_effective(why)
 
         head = f"{_now_iso()}  $ {cmd}  → exit {rc}"
         if self.stream_log_level == "filtered":
@@ -1598,17 +1649,54 @@ def _stage_resets_dut(stage: dict[str, Any]) -> bool:
 
 
 def _note_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
-    """Record when a DUT-resetting stage starts (before it runs, so a check-in
-    the DUT makes during the stage's own settle is still after the mark)."""
+    """A DUT-resetting stage starts: open its reset window.
+
+    ``last_reset_at`` is provisionally the stage start; :func:`_finish_reset`
+    settles it when the stage ends. During the stage it moves to the moment
+    the reset is seen to take effect (:meth:`BenchContext.mark_reset_effective`:
+    a verified power drop, an esptool / picotool / bossac reset), so a check-in
+    the DUT makes during the stage's own settle is still after the mark, while
+    a message from the old session that lands after the stage started but
+    before the reset (a board still finishing its first check-in, a retry, a
+    presence wait) is not.
+    """
     if _stage_resets_dut(stage) or stage.get("type") in _EXPECTED_RESET_STAGES or (
         stage.get("expect_reset")
     ):
         # A deliberate reset after the check-in is not the DUT rebooting by itself.
         ctx.checkin_serial_offset = None
     if _stage_resets_dut(stage):
+        ctx.reset_before_stage = (ctx.last_reset_at, ctx.reset_since_broker)
+        ctx.reset_marked = False
+        ctx.reset_ineffective = False
         ctx.last_reset_at = time.monotonic()
         if ctx.protomq_port:
             ctx.reset_since_broker = True
+
+
+def _finish_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Settle ``last_reset_at`` for a resetting stage that just ended (or failed).
+
+    * a reset seen during the stage: its moment stays;
+    * else, an OFF seen to do nothing (a tolerated ``power_control_ineffective``):
+      the board never reset, so the previous mark and ``reset_since_broker``
+      come back;
+    * else (nothing observable: an unverified OFF, a touch, a uf2 copy): the
+      end of the stage, the latest moment the reset can have landed.
+    """
+    if not _stage_resets_dut(stage) or ctx.reset_before_stage is None:
+        return
+    before, ctx.reset_before_stage = ctx.reset_before_stage, None
+    if ctx.reset_marked:
+        how = "the observed reset"
+    elif ctx.reset_ineffective:
+        ctx.last_reset_at, ctx.reset_since_broker = before
+        how = "the previous reset (this stage's OFF did not drop the DUT)"
+    else:
+        ctx.last_reset_at = time.monotonic()
+        how = "the stage end (no reset observed)"
+    if ctx.checkin_recorder is not None:
+        ctx.log_line(f"{stage.get('type')}: check-ins count as fresh from {how}")
 
 
 def _require_fresh_checkin(ctx: BenchContext, stage: dict[str, Any]) -> bool:
@@ -5369,7 +5457,10 @@ async def _stage_io_ws_expect(stage: dict[str, Any], ctx: BenchContext) -> None:
                 ctx.log_line(f"{stype}: running guarded step {step['type']}")
                 try:
                     _note_reset(step, ctx)
-                    await STAGE_HANDLERS[step["type"]](step, ctx)
+                    try:
+                        await STAGE_HANDLERS[step["type"]](step, ctx)
+                    finally:
+                        _finish_reset(step, ctx)
                 except Exception as exc:  # noqa: BLE001 — re-raised unchanged below
                     raise _IoStepFailed(exc) from exc
             messages = aiter(client.messages)
@@ -5846,6 +5937,7 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
         str(ctx.device.get("id") or "") or None,
         source="job stage",
         accept_effective=lambda: bool(ctx.protomq_port),
+        on_observe=ctx.note_power_outcome,
     ):
         await _run_stage_list(stages, ctx)
 
@@ -5857,11 +5949,14 @@ async def _run_stage_list(stages: list[dict[str, Any]], ctx: BenchContext) -> No
             stype = stage["type"]
             ctx.log_line(f"── stage {i}/{total}: {stype} ──")
             _note_reset(stage, ctx)
-            if _needs_serial_released(stage):
-                async with _serial_released(ctx):
+            try:
+                if _needs_serial_released(stage):
+                    async with _serial_released(ctx):
+                        await STAGE_HANDLERS[stype](stage, ctx)
+                else:
                     await STAGE_HANDLERS[stype](stage, ctx)
-            else:
-                await STAGE_HANDLERS[stype](stage, ctx)
+            finally:
+                _finish_reset(stage, ctx)
         await _check_no_reset_after_checkin(ctx)
     finally:
         # Secrets-bearing images (LittleFS / firmware+secrets) never outlive the run.
