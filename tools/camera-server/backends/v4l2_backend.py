@@ -24,6 +24,7 @@ def _v4l2_has_control(device: str, name: str) -> bool:
         out = subprocess.run(
             ["v4l2-ctl", "-d", device, "--list-ctrls"],
             capture_output=True,
+            check=False,
             timeout=2,
             text=True,
         )

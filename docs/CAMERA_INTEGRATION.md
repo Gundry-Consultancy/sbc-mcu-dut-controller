@@ -469,9 +469,16 @@ washing out or crushing the very region we crop.
 - **Pi camera-server** (`tools/camera-server`) — **DONE**, but as a per-request
   **query param** rather than the `POST /controls` profile originally sketched:
   `GET /?full=1&exposure=<us>&gain=<x>` pins `{AeEnable:False, ExposureTime,
-  AnalogueGain}` for that one still (`capture_full_jpeg(controls_override=…)`,
-  with a ~0.6 s settle so the fixed AE/gain takes effect), then the video
-  pipeline + lens controls are restored as before. No persisted profile/table —
+  AnalogueGain}` for that one still (`capture_full(controls_override=…)`), then
+  the video pipeline + lens controls are restored with auto-exposure switched
+  back on. **Fixed 2026-12-10 (matrix infra #11):** the override used to be set
+  after `start()` with a 0.6 s settle, so the grabbed still was auto-exposed
+  (the imx519 backlit 16x2 LCD came out white at every exposure) and the manual
+  values leaked into the warm pipeline. Now the override rides in the still
+  configuration (`ExposureTimeMode`/`AnalogueGainMode` on libcamera >= 0.5), the
+  frame is verified against its metadata (503 if never applied), and
+  `X-Exposure-Us` / `X-Analogue-Gain` headers report what the sensor used. See
+  `tools/camera-server/README.md`. No persisted profile/table —
   the **caller** owns the values (the controller's `capture_display` stage and
   the LilyGo CI driver pass them per job), which is simpler and avoids per-device
   state. Tuned for a dim bench (imx708, lights off): a 170×320 i8080 ST7789 reads
@@ -483,8 +490,9 @@ washing out or crushing the very region we crop.
   does a **white-patch** balance off the brightest pixels (the lit text). A
   per-request WB passthrough remains a possible follow-up if camera-side control
   is ever wanted.
-- **Full-res ROI pitfall:** `?full=1` returns the sensor-native frame (**4608×2592**
-  on imx708) while ROIs are calibrated against the warm `/` frame (**2304×1296**).
+- **Full-res ROI pitfall:** `?full=1` returns the sensor-native frame (2× the warm
+  frame: **4608×2592** vs **2304×1296** on imx708, **4656×3496** vs **2328×1748**
+  on imx519) while ROIs are calibrated against whichever frame they were drawn on.
   Consumers must scale the ROI by `target_dims / roi_frame_dims` (the
   frame-relative `roi_frame_*` design in §6) — `capture_display` does this; a raw
   crop with warm-frame coordinates lands on empty bench.

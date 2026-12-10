@@ -17,6 +17,15 @@ class BackendUnavailable(RuntimeError):
     """Raised when a backend's dependencies or hardware are missing."""
 
 
+class ManualExposureNotApplied(RuntimeError):
+    """The sensor never delivered a frame at the requested manual exposure/gain.
+
+    Raised instead of returning an auto-exposed frame: a silently auto-exposed
+    still of a backlit panel comes out white (or a TFT black) and looks like a
+    firmware fault rather than a camera fault.
+    """
+
+
 @dataclass
 class FrameConfig:
     width: int = 1280
@@ -108,6 +117,17 @@ class Backend(ABC):
         resolution should override.
         """
         raise NotImplementedError(f"{self.name} does not support full-res capture")
+
+    def capture_full(self, controls_override: dict | None = None) -> tuple[bytes, dict]:
+        """``capture_full_jpeg`` plus what the sensor actually applied.
+
+        Returns ``(jpeg, info)``. ``info`` may carry ``exposure_us``,
+        ``analogue_gain`` and ``verified`` (the manual override was confirmed
+        from frame metadata); backends that can't report return ``{}``.
+        """
+        if controls_override:
+            return self.capture_full_jpeg(controls_override=controls_override), {}
+        return self.capture_full_jpeg(), {}
 
     def read_jpeg(self, max_age: float = 2.0) -> bytes:
         """Return the latest JPEG. Blocks briefly for the first frame."""

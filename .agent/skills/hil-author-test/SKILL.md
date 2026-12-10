@@ -380,9 +380,16 @@ camera-server ignores `awb`/`colour_gains`, so WB is post-only):
 
 Emits `DISPLAY_CAPTURE_VERDICT saved=… exposure_us=… focus=… wb=yes`. Defaults:
 exposure 32000 µs, gain 3.0, `autofocus`+`focus_lock` on, `white_balance` on.
-Gotcha: `?full=1` returns the sensor-native 4608×2592 frame while ROIs are
-calibrated against the warm 2304×1296 frame — the stage scales by
-`roi_frame_*`, so always include the frame size in the ROI.
+Gotcha: `?full=1` returns the sensor-native frame, 2× the warm one
+(4608×2592 vs 2304×1296 on imx708, 4656×3496 vs 2328×1748 on imx519). The
+stage scales by `roi_frame_*`, so always include the frame size in the ROI.
+A **backlit** character LCD is the opposite case: a full-res AE still blows it
+out to white (250 ms / gain 6). Its readable AE warm frame ran at ~33 ms /
+gain 6, and 1.5 ms / gain 1 is near-black, so start from the `32000`/`3.0`
+default. If crops look identical
+across exposures, the camera host predates the 2026-12-10 verified-exposure fix
+(no `X-Exposure-Us` header on `?full=1`); see
+[hil-camera-proof](../hil-camera-proof/SKILL.md).
 
 ## Wiring a test into the CI test array
 
