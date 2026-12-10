@@ -1290,3 +1290,54 @@ async def test_launch_protomq_without_an_mqtt_port_fails_the_stage() -> None:
     with pytest.raises(StageError, match="no MQTT port"):
         await _stage_launch_protomq({"type": "launch_protomq"}, ctx)
     assert not ctx.protomq_port
+
+
+@pytest.mark.asyncio
+async def test_serial_node_gone_needs_two_absent_reads(monkeypatch) -> None:
+    """A-6 review: one absent read straight after a touch (node flapping) does
+    not skip the reset rungs; two consecutive absent reads do."""
+    from hil_controller.adapters import bench_stages as bs
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _instant)
+
+    def ctx_with(reads: list[bool]):
+        seq = iter(reads)
+
+        async def dut_exec(argv, **kw):
+            return _result(0 if next(seq) else 1)
+
+        dut = _transport()
+        dut.exec = AsyncMock(side_effect=dut_exec)
+        return _ctx(dut, hub=_transport(), device={"hub_port_path": "1-1.2"}), dut
+
+    ctx, dut = ctx_with([False, True])  # flap: absent, then back
+    assert await bs._serial_node_gone(ctx, "/dev/serial/by-path/x") is False
+    ctx, dut = ctx_with([False, False])
+    assert await bs._serial_node_gone(ctx, "/dev/serial/by-path/x") is True
+    ctx, dut = ctx_with([True])
+    assert await bs._serial_node_gone(ctx, "/dev/serial/by-path/x") is False
+    assert dut.exec.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_node_wait_polls_fast(monkeypatch) -> None:
+    """A-6 review: the wait between the recovery power-on and the reset polls at
+    ~50 ms (the ROM window is ~1-2 s), not 0.5 s; the default stays 0.5 s."""
+    from hil_controller.adapters import bench_stages as bs
+
+    sleeps: list[float] = []
+
+    async def _record(s: float) -> None:
+        sleeps.append(s)
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _record)
+    ctx, _flasher = _absent_ctx(present_after=4)
+    assert await bs._await_serial_node(ctx, "/dev/x", present=True, timeout_s=10, poll_s=0.05)
+    assert sleeps == [0.05, 0.05, 0.05]
+    sleeps.clear()
+    ctx, _flasher = _absent_ctx(present_after=2)
+    assert await bs._await_serial_node(ctx, "/dev/x", present=True, timeout_s=10)
+    assert sleeps == [0.5]
