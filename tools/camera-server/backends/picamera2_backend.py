@@ -169,8 +169,11 @@ class Picamera2Backend(Backend):
         self.manual_settle_timeout_s = 4.0
         # /health must not stall behind a full-res still (seconds of lock
         # hold): get_lens waits this long, then reports the last-known
-        # LensPosition with busy=True.
-        self.lens_probe_lock_timeout_s = 0.25
+        # LensPosition with busy=True. Long enough to outlast a warm grab
+        # (the grabber re-takes the lock every frame and RLock isn't fair; a
+        # full-size JPEG encode on a Pi Zero 2W can take a few hundred ms),
+        # short of the controller's 3 s probe timeout.
+        self.lens_probe_lock_timeout_s = 1.0
         self._last_lens_position: float | None = None
 
     def supports_autofocus(self) -> bool:
@@ -426,6 +429,8 @@ class Picamera2Backend(Backend):
                 if "AfMode" in camera_controls:
                     cam.set_controls(self._lens_control_block())
                 cam.start()
+        if md.get("LensPosition") is not None:
+            self._last_lens_position = md.get("LensPosition")
         info = {
             "exposure_us": md.get("ExposureTime"),
             "analogue_gain": md.get("AnalogueGain"),
