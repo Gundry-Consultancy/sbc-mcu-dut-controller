@@ -346,3 +346,111 @@ def test_secrets_storage_defaults_to_auto_and_leaves_the_choice_to_the_bench():
     assert "write_secrets_msc" in [s["type"] for s in job["params"]["stages"]]
     pinned = build_job(spec(firmware=fw, secrets_storage="msc"))
     assert pinned["params"]["secrets_storage"] == "msc"
+
+
+# --------------------------------------------------------------------------- #
+# A-1: device-aware default flash stages in build_job / prepare_job / submit_job
+# --------------------------------------------------------------------------- #
+FW = {"url": "https://example.org/fw.uf2"}
+PICO_W = {"id": "mcu-pico-w-hil006", "model": "Raspberry Pi Pico W", "flasher": None,
+          "build_target": None, "usb": {"vid": "2e8a", "pid": "f00a"}}
+PYPORTAL = {"id": "mcu-pyportal", "model": "PyPortal M4 Titano", "flasher": "uf2-msc",
+            "build_target": "adafruit_pyportal_m4_titano"}
+HUZZAH32 = {"id": "mcu-huzzah32", "model": "HUZZAH32 ESP32 Feather", "flasher": "esptool",
+            "usb": {"vid": "10c4", "pid": "ea60"}}
+SECRETS_TAIL = ["write_secrets_msc", "power_cycle", "verify_checkin"]
+
+
+def _types(request: dict) -> list[str]:
+    return [s["type"] for s in request["params"]["stages"]]
+
+
+@pytest.mark.parametrize(
+    ("device", "flash"),
+    [
+        (PICO_W, ["enter_bootsel", "picotool_rescue", "power_cycle"]),
+        (PYPORTAL, ["enter_bootloader", "erase", "flash", "power_cycle"]),
+        (HUZZAH32, ["enter_bootloader", "erase", "flash", "verify", "power_cycle"]),
+        (None, ["enter_bootloader", "erase", "flash", "verify", "power_cycle"]),
+    ],
+)
+def test_build_job_picks_the_flash_cycle_for_the_device(device, flash) -> None:
+    request = build_job(spec(firmware=FW, device_id=(device or {}).get("id", "dut")), device)
+    assert _types(request) == flash + SECRETS_TAIL
+    if device is PICO_W:
+        load = request["params"]["stages"][1]
+        assert (load["action"], load["require_port"]) == ("load", False)
+    if device is PYPORTAL:
+        assert request["params"]["stages"][2]["flasher"] == "uf2-msc"
+
+
+def test_build_job_explicit_stages_win_over_the_device() -> None:
+    stages = [{"type": "power_cycle"}]
+    request = build_job(spec(firmware=FW, params={"stages": stages}), PICO_W)
+    assert request["params"]["stages"] == stages
+
+
+def _device_backend(received: list, records: dict):
+    def backend(request):
+        received.append(request)
+        if request.method == "GET" and request.url.path.startswith("/v1/devices/"):
+            dev_id = request.url.path.rsplit("/", 1)[1]
+            if dev_id in records:
+                return httpx.Response(200, json=records[dev_id])
+            return httpx.Response(404, json={"detail": "no such device"})
+        return httpx.Response(202, json={"id": "job-1"})
+    return backend
+
+
+async def test_prepare_and_submit_use_the_device_record() -> None:
+    received: list = []
+    server = create_server(ControllerClient(
+        "http://bench", "token",
+        transport=httpx.MockTransport(_device_backend(received, {PICO_W["id"]: PICO_W})),
+    ))
+    job = spec(firmware=FW, device_id=PICO_W["id"]).model_dump(mode="json")
+    async with create_connected_server_and_client_session(server) as session:
+        preview = await session.call_tool("prepare_job", {"job": job})
+        assert not preview.isError
+        body = json.loads(preview.content[0].text)
+        assert _types(body["request"])[:3] == ["enter_bootsel", "picotool_rescue", "power_cycle"]
+        assert "device_note" not in body
+        assert [r.method for r in received] == ["GET"]  # read-only: no job posted
+        submitted = await session.call_tool("submit_job", {"job": job})
+        assert not submitted.isError
+    assert [(r.method, r.url.path) for r in received] == [
+        ("GET", "/v1/devices/mcu-pico-w-hil006"),
+        ("GET", "/v1/devices/mcu-pico-w-hil006"),
+        ("POST", "/v1/jobs"),
+    ]
+    posted = json.loads(received[-1].content)
+    assert _types(posted) == ["enter_bootsel", "picotool_rescue", "power_cycle", *SECRETS_TAIL]
+
+
+async def test_prepare_job_falls_back_with_a_note_when_the_record_is_missing() -> None:
+    received: list = []
+    server = create_server(ControllerClient(
+        "http://bench", "token", transport=httpx.MockTransport(_device_backend(received, {})),
+    ))
+    job = spec(firmware=FW, device_id="mcu-unknown").model_dump(mode="json")
+    async with create_connected_server_and_client_session(server) as session:
+        preview = await session.call_tool("prepare_job", {"job": job})
+    body = json.loads(preview.content[0].text)
+    assert _types(body["request"])[0] == "enter_bootloader"
+    assert "mcu-unknown record unavailable" in body["device_note"]
+
+
+async def test_no_device_lookup_without_firmware_or_with_stages() -> None:
+    received: list = []
+    server = create_server(ControllerClient(
+        "http://bench", "token",
+        transport=httpx.MockTransport(_device_backend(received, {PICO_W["id"]: PICO_W})),
+    ))
+    async with create_connected_server_and_client_session(server) as session:
+        for job in (
+            spec(device_id=PICO_W["id"]),
+            spec(firmware=FW, device_id=PICO_W["id"], params={"stages": [{"type": "power_cycle"}]}),
+        ):
+            await session.call_tool("prepare_job", {"job": job.model_dump(mode="json")})
+    assert received == []
+

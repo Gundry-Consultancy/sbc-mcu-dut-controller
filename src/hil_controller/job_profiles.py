@@ -130,10 +130,18 @@ def job_guide() -> dict[str, Any]:
     }
 
 
-def build_job(spec: AgentJob) -> dict[str, Any]:
-    """Build the controller request, with routing isolated from secret defaults."""
+def build_job(spec: AgentJob, device: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the controller request, with routing isolated from secret defaults.
+
+    *device* is the target's device record (``GET /v1/devices/{id}`` or the DB
+    row). When the job has firmware and no ``params.stages``, the flash cycle is
+    picked for it exactly as firmware-bench does at run time
+    (:func:`~hil_controller.adapters.bench_stages.default_stages_for`: esptool,
+    native-USB S2/S3, UF2-MSC, bossac or picotool/RP2). ``None`` (record
+    unavailable) gives the ESP32 esptool cycle.
+    """
     from hil_controller.adapters.bench_stages import (
-        DEFAULT_FLASH_STAGES,
+        default_stages_for,
         validate_stages,
         walk_stages,
     )
@@ -227,7 +235,7 @@ def build_job(spec: AgentJob) -> dict[str, Any]:
             params["firmware"] = deepcopy(spec.firmware)
         stages = params.get("stages")
         if stages is None:
-            stages = deepcopy(DEFAULT_FLASH_STAGES) if spec.firmware else []
+            stages = default_stages_for(device) if spec.firmware else []
             if spec.runtime == "wippersnapper-arduino":
                 if spec.secrets_storage == "littlefs":
                     # No USB drive: secrets.json rides in a LittleFS image, merged
