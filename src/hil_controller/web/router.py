@@ -974,8 +974,10 @@ async def device_snapshot_proxy(
             y=int(row["y"]),
             w=int(row["w"]),
             h=int(row["h"]),
-            ref_w=ref_w if full else None,
-            ref_h=ref_h if full else None,
+            # Scale from the stored ROI frame size for warm AND full frames,
+            # matching GET /v1/devices/{id}/camera/snapshot (PR #59).
+            ref_w=ref_w,
+            ref_h=ref_h,
         )
         if crop is not None:
             return Response(content=crop, media_type="image/jpeg")

@@ -139,6 +139,25 @@ def test_capture_display_warns_when_camera_headers_missing():
     from hil_controller.adapters.bench_stages import _camera_exposure_log_line
 
     line = _camera_exposure_log_line(httpx.Headers({}), 32000, 3.0)
-    assert "WARNING" in line and "Redeploy" in line
+    assert "WARNING" in line and "redeploy" in line
+    assert "backend cannot take manual full-res stills" in line  # names both causes
     partial = httpx.Headers({"X-Exposure-Us": "250000"})  # no verified header
     assert "WARNING" in _camera_exposure_log_line(partial, 32000, 3.0)
+
+
+def test_capture_display_warns_when_exposure_not_verified():
+    import httpx
+
+    from hil_controller.adapters.bench_stages import _camera_exposure_log_line
+
+    hdrs = httpx.Headers(
+        {
+            "X-Exposure-Us": "31995",
+            "X-Analogue-Gain": "3.000",
+            "X-Manual-Exposure-Verified": "false",
+        }
+    )
+    line = _camera_exposure_log_line(hdrs, 32000, 3.0)
+    assert "WARNING" in line and "X-Manual-Exposure-Verified=false" in line
+    hdrs = httpx.Headers({"X-Exposure-Us": "31995", "X-Manual-Exposure-Verified": "TRUE"})
+    assert "WARNING" not in _camera_exposure_log_line(hdrs, 32000, 3.0)

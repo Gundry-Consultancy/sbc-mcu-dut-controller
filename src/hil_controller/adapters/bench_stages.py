@@ -4372,7 +4372,10 @@ def _camera_exposure_log_line(headers: Any, exposure_us: int, gain: float) -> st
     ``X-Analogue-Gain`` and ``X-Manual-Exposure-Verified`` on a manual
     ``?full=1&exposure=..`` still, and returns 503 instead of an auto-exposed
     frame. A host still running the older server sends none of them and may
-    hand back an auto-exposed frame silently, so flag that as a WARNING.
+    hand back an auto-exposed frame silently, so flag that as a WARNING; a
+    current server on a backend without manual stills (v4l2) falls back to the
+    warm frame with no headers too. Any verified value other than ``true`` is
+    also a WARNING.
     """
     applied = headers.get("X-Exposure-Us")
     applied_gain = headers.get("X-Analogue-Gain")
@@ -4381,9 +4384,18 @@ def _camera_exposure_log_line(headers: Any, exposure_us: int, gain: float) -> st
         return (
             f"capture_display: WARNING camera did not report the applied exposure "
             f"(requested exposure_us={exposure_us} gain={gain}; missing "
-            f"X-Exposure-Us/X-Manual-Exposure-Verified): the camera-server on this host "
-            f"predates manual-exposure verification and may return an auto-exposed "
-            f"frame. Redeploy it (scripts/deploy-camera-server.sh)."
+            f"X-Exposure-Us/X-Manual-Exposure-Verified) and may have returned an "
+            f"auto-exposed frame. Either the camera-server on this host predates "
+            f"manual-exposure verification (redeploy it: scripts/deploy-camera-server.sh), "
+            f"or its camera backend cannot take manual full-res stills (e.g. v4l2) and "
+            f"served the warm frame instead."
+        )
+    if str(verified).strip().lower() != "true":
+        return (
+            f"capture_display: WARNING camera reported X-Manual-Exposure-Verified={verified}: "
+            f"the requested manual exposure was not confirmed applied "
+            f"(applied exposure_us={applied} gain={applied_gain}; requested "
+            f"exposure_us={exposure_us} gain={gain}); the frame may be auto-exposed."
         )
     return (
         f"capture_display: camera applied exposure_us={applied} gain={applied_gain} "
