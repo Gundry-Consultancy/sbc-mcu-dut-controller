@@ -2636,6 +2636,14 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
         ctx.log_line(f"protomq already up on {ctx.protomq_host}:{ctx.protomq_port}; skipping")
         return
     host, port = await ctx.launch_protomq()
+    if not port:
+        # A broker that never announced (bound) its MQTT port must fail HERE, not
+        # later in write_secrets_msc with a port-0 secrets file (#21: two
+        # brokers on the fixed protoMQ ports collide).
+        raise StageError(
+            "launch_protomq: the broker reported no MQTT port (bind failed? another "
+            "protoMQ on the same ports?); see protomq.log"
+        )
     ctx.protomq_host, ctx.protomq_port = host, int(port)
     ctx.reset_since_broker = False
     if stage.get("record_checkins", True) and ctx.checkin_recorder is None:
