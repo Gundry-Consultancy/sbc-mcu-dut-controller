@@ -5130,12 +5130,37 @@ async def _port_power_action(
     )
 
 
+async def _protected_device_panel(db_path: str | None, device: dict[str, Any]) -> Any:
+    """An error panel when *device* sits on one of its host's
+    ``protected_usb_paths``, else None. Device-keyed bench actions check this
+    on every call: a row written before the path was protected is not
+    refused at write time."""
+    from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+    host_id = device.get("hub_host_id") or device.get("host_id")
+    hit = device_protected_hit(device, await host_protected_usb_paths(db_path, host_id))
+    if not hit:
+        return None
+    return _bench_result_panel(
+        ok=False,
+        title="Protected USB path",
+        body_html=html.escape(
+            f"{device.get('id')} is on a protected USB path ({hit}); the controller never "
+            "switches or flashes it."
+        ),
+    )
+
+
 async def _solenoid_action(request, device_id, hil_token, verb):
     """Shared handler for the on/off/cycle solenoid UI buttons."""
     principal = await _check_web_token(request, hil_token)
     if not principal:
         return _login_redirect()
     device = await _device_row(request.app.state.db_path, device_id)
+    if device is not None and (
+        refused := await _protected_device_panel(request.app.state.db_path, device)
+    ):
+        return refused
     if device is not None and device.get("power_control"):
         # Smart USB Hub / bridge port: the shared manual-power path (read-back,
         # controller-port guard, audit, pool/capability check), same as
@@ -5512,6 +5537,8 @@ async def install_tinyuf2_ui(
         return _bench_result_panel(
             ok=False, title="Device not found", body_html=html.escape(device_id)
         )
+    if refused := await _protected_device_panel(db_path, device):
+        return refused
     busid = device.get("hub_port_path")
     if not busid:
         return _bench_result_panel(

@@ -505,6 +505,10 @@ async def test_maker_hub_ports_dark_under_present_hub_is_not_a_wedge(no_sleep) -
         await _recover_download_via_hub({}, ctx, reason="flash write wedged")
     assert not isinstance(info.value, HostUsbWedgedError)
     assert "0/6 always-on peer(s) missing" in str(info.value)
+    # A-35: the advice names the hub's ports, not a blank native-USB board
+    assert "the hub's downstream ports are off" in str(info.value)
+    assert "power-up" in str(info.value)
+    assert "BOOT+RESET" not in str(info.value)
 
 
 async def test_peer_with_unknown_parent_is_never_wedge_evidence(no_sleep) -> None:
