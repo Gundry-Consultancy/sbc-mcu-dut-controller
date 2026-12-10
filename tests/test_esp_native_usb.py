@@ -422,7 +422,7 @@ async def test_auto_spelling_probes_the_version_once_per_job() -> None:
         f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="auto", cli_cache=cache)
         await f.erase(before="no_reset", after="no_reset")
     versions = [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
-    assert len(versions) == 1 and cache == {"style": "v5"}
+    assert len(versions) == 1 and cache == {"style": "v5", "version": (5, 7)}
     assert all("erase-flash" in c for c in pi.esptool())
 
 
@@ -712,3 +712,41 @@ def test_arduino_exec_s2_falls_back_without_busid_or_shell() -> None:
     bridge = MagicMock()
     bridge.bridge = MagicMock(spec=EspUsbipBridgeClient)
     assert _arduino(c, bridge, METRO).effective_flash_mode() == "usbip"
+
+
+# --------------------------------------------------------------------------- #
+# A-36 (#47 review low 9): --after watchdog_reset needs esptool >= 4.8
+# --------------------------------------------------------------------------- #
+def test_esptool_version_parsing() -> None:
+    from hil_controller.adapters.flashers.esptool import esptool_version
+
+    assert esptool_version("esptool v5.7.0\n5.7.0") == (5, 7)
+    assert esptool_version("esptool.py v4.8.1") == (4, 8)
+    assert esptool_version("esptool.py v4.7.0") == (4, 7)
+    assert esptool_version("command not found") is None
+
+
+@pytest.mark.parametrize(
+    ("version", "refused"),
+    [("esptool.py v4.7.0", True), ("esptool.py v4.8.1", False), ("esptool v5.1.0", False)],
+)
+async def test_watchdog_reset_needs_esptool_4_8(version: str, refused: bool) -> None:
+    from hil_controller.adapters.flashers.base import FlasherError
+
+    pi = BenchPi(ROM_OTG, esptool_version=version)
+    f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="auto", cli_cache={})
+    if refused:
+        with pytest.raises(FlasherError, match=r"watchdog_reset needs esptool >= 4\.8 .*4\.7"):
+            await f.erase(before="no_reset", after="watchdog_reset")
+        assert pi.esptool() == []  # refused before any esptool session
+    else:
+        await f.erase(before="no_reset", after="watchdog_reset")
+        assert len(pi.esptool()) == 1
+
+
+async def test_watchdog_reset_unchecked_with_a_fixed_spelling() -> None:
+    pi = BenchPi(ROM_OTG, esptool_version="esptool.py v4.7.0")
+    f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="legacy", cli_cache={})
+    await f.erase(before="no_reset", after="watchdog_reset")
+    assert not [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
+
