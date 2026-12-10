@@ -926,6 +926,16 @@ def test_without_bare_launch_protomq_still_inserted() -> None:
         ({"model": "Pico 2 W", "build_target": "rpipico2w"}, "enter_bootsel", None),
         # ESP32-PICO modules are Espressif, not RP2
         ({"model": "TinyPICO ESP32-PICO-D4"}, "enter_bootloader", None),
+        # A-15: a bare TinyPICO name (no "esp32" anywhere) is still Espressif
+        ({"model": "TinyPICO"}, "enter_bootloader", None),
+        ({"id": "mcu-tinypico"}, "enter_bootloader", None),
+        ({"model": "TinyPICO Nano", "id": "mcu-tinypico-nano"}, "enter_bootloader", None),
+        ({"model": "M5 Atom PICO-D4"}, "enter_bootloader", None),
+        # "pico" inside another word is not a Pico
+        ({"model": "Picolo board", "id": "mcu-picolo"}, "enter_bootloader", None),
+        # arduino-pico targets / whole-word Pico still are
+        ({"build_target": "rpipicow"}, "enter_bootsel", None),
+        ({"model": "Raspberry Pi Pico 2"}, "enter_bootsel", None),
         # an explicit non-picotool flasher wins over a "pico" name hint
         ({"flasher": "esptool", "id": "mcu-pico-lookalike"}, "enter_bootloader", None),
     ],
