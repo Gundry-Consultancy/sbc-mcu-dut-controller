@@ -49,9 +49,12 @@ class Settings(BaseSettings):
     # controller (per-phase execution-location). Override via HIL_CONTROLLER_IP.
     controller_ip: str = "192.168.1.169"
 
-    # firmware-bench protomq: the broker branch + its V2 protobuf source repo/ref
-    # (cloned as the sibling ../Wippersnapper_Protobuf). V1 protos are bundled in
-    # the protomq branch. Override via HIL_FIRMWARE_BENCH_PROTOMQ_REF etc.
+    # protomq: the broker branch + its V2 protobuf source repo/ref (cloned as the
+    # sibling ../Wippersnapper_Protobuf). V1 protos are bundled in the protomq
+    # branch. This one setting is the default for every protoMQ the controller
+    # starts: firmware-bench, controller-launched pytest-suite brokers and the
+    # Arduino WS Test form. Switch it with HIL_FIRMWARE_BENCH_PROTOMQ_REF (e.g.
+    # =main) in run/controller.env; a job's params.protomq_ref still wins.
     firmware_bench_protomq_ref: str = "displays-v2-testing"
     protobuf_repo: str = "https://github.com/adafruit/Wippersnapper_Protobuf.git"
     protobuf_ref: str = "api-v2"

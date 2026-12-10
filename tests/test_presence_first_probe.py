@@ -544,6 +544,22 @@ async def test_bridge_pre_check_error_switches_nothing(no_sleep) -> None:
     assert _port_posts(fake) == []
 
 
+async def test_bridge_pre_check_error_with_readable_hub_switches_nothing(no_sleep) -> None:
+    """A-23: only the per-device lookup fails; the hub listing still works and
+    reads the port OFF. A failed pre-check must still switch nothing."""
+    fake = _off_bridge()
+    fake.fail_paths[("GET", "/api/usb/devices/1-1.1")] = 500
+    present, reason = await host_recovery.probe_device_presence(
+        _bridge_device(), _registry(RecordingTransport(powered=False), fake)
+    )
+    assert present is False
+    assert reason is not None and "pre-check failed" in reason
+    assert _port_posts(fake) == []
+    # the hub listing itself is healthy in this case
+    hubs = await fake.client().hubs()
+    assert any(p["path"] == "1-1.1" and p["power"] == "off" for h in hubs for p in h["ports"])
+
+
 # --------------------------------------------------------------------------- #
 # present-first dmesg check is scoped to the device's busid
 # --------------------------------------------------------------------------- #
@@ -669,3 +685,81 @@ async def test_allow_shared_channel_probe_patch_is_independent(tmp_path) -> None
             r = await c.patch("/v1/devices/shared-a", json={"allow_shared_channel_probe": None})
             assert r.json()["allow_shared_channel_probe"] is False
 
+
+#: dwc_otg controller storm line: names no USB device, so it is host-wide (A-21).
+FSM_STORM = (
+    "[  812.345678] WARN::dwc_otg_hcd_handle_hc_fsm:2000: "
+    "Timed out waiting for FSM NP transfer to complete on 4\n"
+)
+
+
+def test_dmesg_host_wide_lines_count_for_every_busid() -> None:
+    counts = host_recovery._dmesg_line_counts_for
+    assert counts(FSM_STORM.strip(), "1-1.2")
+    assert counts("xhci_hcd 0000:01:00.0: HC died; cleaning up", "1-1.2")
+    assert counts("usb 1-1.2: device descriptor read/64, error -71", "1-1.2")
+    assert not counts("usb 1-1.3: device descriptor read/64, error -71", "1-1.2")
+    assert not counts("usb usb1-port3: Cannot enable. Maybe the USB cable is bad?", "1-1.2")
+    assert not counts("hub 1-1.4:1.0: hub_ext_port_status failed, error -71", "1-1.2")
+    assert not counts("cdc_acm 1-1.3:1.0: urb 1 failed submission, error -71", "1-1.2")
+
+
+async def test_present_device_on_storming_host_is_unhealthy(no_sleep) -> None:
+    """A-21: a host-wide controller error (no busid) marks a present device
+    unhealthy, while another board's per-device error (above) does not."""
+    ssh = OtherBoardDmesgTransport(powered=True, dmesg=FSM_STORM)
+    present, reason = await host_recovery.probe_device_presence(
+        _solenoid_with_busid(), _registry(ssh, FakeBridge())
+    )
+    assert present is False
+    assert reason is not None and "USB errors" in reason
+    assert ssh.power_calls() == []
+
+
+async def test_dmesg_count_with_busid_mixes_own_and_host_wide_lines() -> None:
+    ssh = OtherBoardDmesgTransport(
+        powered=True,
+        dmesg=FSM_STORM
+        + "usb 1-1.3: device descriptor read/64, error -71\n"
+        + "usb 1-1.2: device descriptor read/64, error -32\n",
+    )
+    assert await host_recovery.dmesg_usb_error_count(ssh, busid="1-1.2") == 2
+    assert await host_recovery.dmesg_usb_error_count(ssh) == 3
+
+
+class _DmesgOnly:
+    """Returns a fixed stdout for the dmesg command (uptime line included)."""
+
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+        self.cmds: list[Any] = []
+
+    async def exec(self, argv: list[str], **_kw: Any) -> Any:
+        from types import SimpleNamespace
+
+        self.cmds.append(argv)
+        return SimpleNamespace(exit_status=0, stdout=self.stdout, stderr="")
+
+
+async def test_dmesg_count_ignores_errors_older_than_the_window() -> None:
+    """Review follow-up (#62): an old host-wide FSM line no longer counts once
+    it is outside the time window; a recent one still does."""
+    old = "[  100.000000] dwc_otg 3f980000.usb: Timed out waiting for FSM\n"
+    new = "[ 4990.000000] usb 1-1.2: device descriptor read/64, error -71\n"
+    ssh = _DmesgOnly("uptime=5000.00\n" + old + new)
+    assert await host_recovery.dmesg_usb_error_count(ssh, busid="1-1.2") == 1
+    assert await host_recovery.dmesg_usb_error_count(ssh) == 1
+    # window_s=None keeps the old untimed tail
+    assert await host_recovery.dmesg_usb_error_count(ssh, window_s=None) == 2
+    assert "/proc/uptime" in ssh.cmds[0][-1]
+
+
+async def test_dmesg_count_without_uptime_or_timestamps_is_untimed() -> None:
+    """No readable uptime, or lines without a timestamp: nothing is filtered."""
+    lines = (
+        "[  100.000000] dwc_otg 3f980000.usb: Timed out waiting for FSM\n"
+        "usb 1-1.2: device descriptor read/64, error -71\n"
+    )
+    assert await host_recovery.dmesg_usb_error_count(_DmesgOnly("uptime=\n" + lines)) == 2
+    no_ts = "uptime=5000.0\nusb 1-1.2: device descriptor read/64, error -71\n"
+    assert await host_recovery.dmesg_usb_error_count(_DmesgOnly(no_ts)) == 1
