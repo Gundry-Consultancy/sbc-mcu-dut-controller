@@ -1130,7 +1130,9 @@ class FirmwareBenchAdapter:
             dict(s) for s in (self.params.get("stages") or default_stages_for(self.device))
         ]
         family = native_usb_family(self.device, self.params.get("esptool_chip"))
-        fw_name = str(self._fw.get("path") or self._fw.get("url") or "")
+        fw_name = str(
+            self._fw.get("path") or self._fw.get("url") or self._fw.get("member") or ""
+        )
         stages, uf2_notes = prefer_esptool_over_uf2(stages, family, fw_name)
         for note in uf2_notes:
             self._sink("bench", note)
@@ -1438,9 +1440,10 @@ class FirmwareBenchAdapter:
     async def _stage_firmware(self, work_root: PurePosixPath) -> PurePosixPath:
         # Resolve the firmware to a controller-local path: an explicit
         # params.firmware.path, OR download params.firmware.url (public release
-        # assets), OR a prior POST /v1/firmware upload (which set .path). The
-        # controller then copies that file to the bench.
-        if not self._fw_local_path and self._fw.get("url"):
+        # assets) or a GitHub Actions params.firmware.artifact, OR a prior
+        # POST /v1/firmware upload (which set .path). The controller then copies
+        # that file to the bench.
+        if not self._fw_local_path and (self._fw.get("url") or self._fw.get("artifact")):
             import os as _os
 
             from hil_controller.adapters.firmware_fetch import (
@@ -1452,7 +1455,7 @@ class FirmwareBenchAdapter:
             tok = _os.environ.get("HIL_FIRMWARE_FETCH_TOKEN")
             self._sink(
                 "bench",
-                f"resolving firmware url={self._fw.get('url')} "
+                f"resolving firmware url={self._fw.get('url') or '(artifact)'} "
                 f"member={self._fw.get('member') or '(default *combined.bin)'} "
                 f"offset={self._fw.get('offset') or '0x0'} "
                 f"sha256={self._fw.get('sha256') or '(none)'} "

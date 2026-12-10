@@ -839,9 +839,11 @@ async def probe_device_presence(
     ``force_power_probe`` (``HIL_AVAIL_FORCE_POWER_PROBE``) or the device's own
     ``force_power_probe`` field skips step 1 and always runs the active probe,
     for a device whose presence check can lie (a hub that enumerates while the
-    DUT behind it is dead). Only the per-device field lifts step 3: a global
-    switch must not cut power to a channel that feeds other boards. Neither
-    override does anything when ``active_power`` is off.
+    DUT behind it is dead). Step 3 is lifted only by the device's own
+    ``allow_shared_channel_probe`` field (A-20: the two used to be one flag); a
+    global switch never cuts power to a channel that feeds other boards. Each
+    field works alone; set both for "always power-probe this device, shared
+    channel or not". Neither does anything when ``active_power`` is off.
     """
     from hil_controller.adapters.esp_usbip_bridge import EspBridgeError, bridge_power_force
     from hil_controller.adapters.um_smart_hub import uses_um_hub_power
@@ -921,8 +923,8 @@ async def probe_device_presence(
         )
     if channel is not None and active_power:
         shared = list(shared_channel_with)
-        per_device_force = bool(device.get("force_power_probe"))
-        if not forced or (shared and not per_device_force):
+        guard_shared = bool(shared) and not device.get("allow_shared_channel_probe")
+        if not forced or guard_shared:
             state, detail = await _node_state(transport, node)
             if state is None:
                 log.warning(
@@ -982,17 +984,17 @@ async def probe_device_presence(
                         "(bootloader, crashed firmware or no CDC; "
                         f"{PRESENT_BEFORE_POWER}; solenoid channel {channel} not switched)"
                     )
-            if shared and not per_device_force:
+            if guard_shared:
                 log.warning(
                     "presence probe: %s absent, but solenoid channel %s on %s is shared "
-                    "with %s; not switching it (set force_power_probe on the device to "
-                    "allow)",
+                    "with %s; not switching it (set allow_shared_channel_probe on the "
+                    "device to allow)",
                     dev_id, channel, host_id, ", ".join(shared),
                 )
                 return False, (
                     f"{node} not present on {host_id} (solenoid channel {channel} is "
                     f"shared with {', '.join(shared)}; power not switched, set "
-                    "force_power_probe to override)"
+                    "allow_shared_channel_probe to override)"
                 )
         notes: list[str] = []
         from hil_controller.adapters.power_verify import resolve_require_power_drop
@@ -1084,26 +1086,61 @@ def _dmesg_line_is_for(line: str, busid: str) -> bool:
     return bool(sep) and port.isdigit() and f"usb {parent}-port{port}:" in line
 
 
+#: A kernel line about one USB device, interface or hub port: ``usb 1-1.2:``,
+#: ``usb 1-1-port2:``, ``usb usb1-port3:``, ``hub 1-1:1.0:``,
+#: ``cdc_acm 1-1.3:1.0:``. Lines without one (``dwc_otg ... Timed out waiting
+#: for FSM``, ``xhci_hcd 0000:01:00.0: HC died``) are host-wide.
+_USB_DEVICE_PREFIX_RE = re.compile(
+    r"(?<![\w.])(?:usb\d+-port\d+|\d+-\d+(?:\.\d+)*(?:-port\d+)?(?::\d+\.\d+)?):"
+)
+
+
+def _dmesg_line_counts_for(line: str, busid: str) -> bool:
+    """Busid-scoped filter for :func:`dmesg_usb_error_count`: lines for *busid*
+    or its hub port, plus host-wide lines that name no USB device at all (a
+    controller storm affects every device on the host, A-21)."""
+    return _dmesg_line_is_for(line, busid) or not _USB_DEVICE_PREFIX_RE.search(line)
+
+
 async def dmesg_usb_error_count(
-    transport: Any, *, tail: int = 60, busid: str | None = None
+    transport: Any, *, tail: int = 60, busid: str | None = None, window_s: float | None = 600.0
 ) -> int:
     """Count recent real USB-enumeration errors in the host's dmesg tail.
 
     Benign "new … device … using dwc_otg" lines are NOT counted (see
     :data:`USB_DMESG_ERROR_RE`). 0 = a clean bus; >0 = a dwc_otg/USB error storm.
-    With *busid*, only lines for that device or its hub port count, so an old
-    error from another board on a quiet host does not mark this one unhealthy.
+    With *busid*, a line about another device (``usb 1-1.3: error -71``) does
+    not count, so an old error from another board on a quiet host does not mark
+    this one unhealthy. Host-wide controller lines that name no device
+    (``dwc_otg ... Timed out waiting for FSM``) still count: a present device on
+    a storming host is not healthy.
+
+    Only the last *window_s* seconds count (line timestamps vs ``/proc/uptime``,
+    as in :func:`dmesg_host_controller_errors`), so one old ``Timed out waiting
+    for FSM`` line in the tail does not keep every device on a quiet host from
+    healing until it scrolls out. Lines with no timestamp, a host whose uptime
+    can't be read, or ``window_s=None`` keep the old untimed tail.
     """
+    cmd = f"echo uptime=$(cut -d' ' -f1 /proc/uptime); dmesg | tail -n {int(tail)}"
     try:
-        res = await asyncio.wait_for(
-            transport.exec(["bash", "-lc", f"dmesg | tail -n {int(tail)}"]), timeout=10
-        )
+        res = await asyncio.wait_for(transport.exec(["bash", "-lc", cmd]), timeout=10)
     except Exception:  # noqa: BLE001 — can't read dmesg = treat as unknown/clean
         return 0
     out = getattr(res, "stdout", "") or ""
+    m = _UPTIME_RE.search(out)
+    uptime = float(m.group(1)) if m else None
+    lines = [ln for ln in out.splitlines() if not ln.startswith("uptime=")]
+    if uptime is not None and window_s is not None:
+        now, window = uptime, window_s
+
+        def _recent(ln: str) -> bool:
+            ts = _DMESG_TS_RE.match(ln.strip())
+            return not ts or now - float(ts.group(1)) <= window
+
+        lines = [ln for ln in lines if _recent(ln)]
     if busid:
-        out = "\n".join(ln for ln in out.splitlines() if _dmesg_line_is_for(ln, busid))
-    return len(USB_DMESG_ERROR_RE.findall(out))
+        lines = [ln for ln in lines if _dmesg_line_counts_for(ln, busid)]
+    return len(USB_DMESG_ERROR_RE.findall("\n".join(lines)))
 
 
 #: Prefix of the ``unavailable_reason`` written for a wedge — also the LIKE used
@@ -1225,17 +1262,24 @@ async def mark_device_power_ineffective(
     return reason
 
 
+#: ``power_control`` values that mean "no power backend of its own besides the
+#: solenoid channel" (the column is empty for solenoid devices on the bench).
+_SOLENOID_POWER_CONTROL = ("", "solenoid")
+
+
 async def always_on_peers(
     db_path: str, host_id: str, *, exclude_id: str = "", hub_feeds: frozenset[int] = frozenset()
 ) -> list[tuple[str, str | None]]:
     """``(serial_port, parent_hub_busid)`` of *host_id*'s other available devices
     that should be enumerated right now: no switchable channel of their own (no
-    ``solenoid_channel``, or one that is a hub feed) and no bridge port power.
+    ``solenoid_channel``, or one that is a hub feed) and no other power backend
+    (any ``power_control``: bridge port, Smart USB Hub port, or a future one).
     Wedge evidence for :func:`gather_wedge_evidence`. On-demand DUTs are idle-off
     by design and are never included, and neither is anything at one of the
-    host's ``protected_usb_paths``. The parent hub comes from the record's
-    ``hub_port_path`` (``None`` when it has none: such a peer never counts as
-    wedge evidence).
+    host's ``protected_usb_paths``, nor a device under an active lease (a job or
+    learn run may hold it in a bootloader with no tty, or powered off). The
+    parent hub comes from the record's ``hub_port_path`` (``None`` when it has
+    none: such a peer never counts as wedge evidence).
     """
     from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
 
@@ -1244,7 +1288,9 @@ async def always_on_peers(
         cur = await db.execute(
             "SELECT id, host_id, hub_host_id, solenoid_channel, serial_port, hub_port_path, "
             "power_control FROM devices WHERE (host_id=? OR hub_host_id=?) AND id != ? "
-            "AND status='available' AND serial_port IS NOT NULL AND serial_port != ''",
+            "AND status='available' AND serial_port IS NOT NULL AND serial_port != '' "
+            "AND id NOT IN (SELECT device_id FROM device_leases "
+            "WHERE released_at IS NULL AND device_id IS NOT NULL)",
             (host_id, host_id, exclude_id),
         )
         rows = [dict(r) for r in await cur.fetchall()]
@@ -1253,8 +1299,8 @@ async def always_on_peers(
         ch = r["solenoid_channel"]
         if ch is not None and int(ch) not in hub_feeds:
             continue
-        if (r["power_control"] or "").startswith("bridge-port"):
-            continue
+        if str(r["power_control"] or "").strip() not in _SOLENOID_POWER_CONTROL:
+            continue  # bridge port, um-hub, ...: switched on demand, idle-off is no evidence
         if device_protected_hit(r, protected):
             continue
         out[str(r["serial_port"])] = parent_hub_busid(_own_hub_port_path(r, host_id))
@@ -1327,8 +1373,13 @@ async def _flag_host_devices(db_path: str, host_id: str, reason: str, reboot_eta
             "WHERE (host_id=? OR hub_host_id=?) "
             # A human's permanent flag (dead board, needs BOOT+RESET, ...) is never
             # downgraded to a temporary host outage: recovery would then clear it.
-            "AND COALESCE(unavailable_kind, '') != 'permanent'",
-            (reason, now, retry_after, now, host_id, host_id),
+            "AND COALESCE(unavailable_kind, '') != 'permanent' "
+            # Nor is a flag about this one board (DUT lost, power switch had no
+            # effect): clear_host_recovered would turn it into 'available'.
+            "AND COALESCE(unavailable_reason, '') NOT LIKE ? "
+            "AND COALESCE(unavailable_reason, '') NOT LIKE ?",
+            (reason, now, retry_after, now, host_id, host_id,
+             DUT_LOST_REASON_PREFIX + "%", POWER_INEFFECTIVE_REASON_PREFIX + "%"),
         )
         await db.commit()
     return retry_after
@@ -1573,13 +1624,20 @@ async def cascade_power_up(
     that have enumerated, waits ``settle_s`` and snapshots the USB tree. A
     ``uhubctl`` port that is one of ``protected_usb_paths`` is never switched.
     It runs at least ``min_passes`` passes and keeps going until a pass leaves
-    the tree unchanged, up to ``max_passes``. Only ON actions: nothing is
-    switched off. Returns the snapshots.
+    the tree unchanged, up to ``max_passes``. A ``uhubctl`` hub's ports are
+    switched in the pass after the hub first shows up, so a hub that first
+    enumerates in the last allowed pass gets ONE extra pass for its step. Only
+    ON actions: nothing is switched off. Returns the snapshots.
     """
     from hil_controller.usb_protection import protected_hit
 
     snapshots: list[frozenset[str]] = []
-    for n in range(1, max(1, int(max_passes)) + 1):
+    limit = max(1, int(max_passes))
+    uhub_ids = [str(h.get("hub") or "") for h in uhubctl if h.get("hub")]
+    stepped: set[str] = set()  # uhubctl hubs whose ports have been switched on
+    n = 0
+    while True:
+        n += 1
         for ch in channels:
             try:
                 await transport.exec(["bash", "-lc", f"{turn_on_cmd} {int(ch)}"])
@@ -1596,6 +1654,7 @@ async def cascade_power_up(
             if not hub_id or hub_id not in tree:
                 log.info("power-up pass %d: hub %s not enumerated yet; next pass", n, hub_id)
                 continue
+            stepped.add(hub_id)
             for port in hub.get("ports") or []:
                 target = f"{hub_id}.{int(port)}"
                 if protected_hit(target, protected_usb_paths):
@@ -1620,7 +1679,16 @@ async def cascade_power_up(
                     "" if changed else " (unchanged)")
         # A failed after_channels step (e.g. the smart hub still booting) gets
         # another pass even when the tree is stable, up to max_passes.
-        if n >= min_passes and not changed and hooks_ok:
+        pending = [h for h in uhub_ids if h in snap and h not in stepped]
+        if n >= min_passes and not changed and hooks_ok and not pending:
+            break
+        if n >= limit:
+            if pending and n == limit:
+                log.warning(
+                    "power-up: uhubctl hub(s) %s enumerated in the last pass; one more pass "
+                    "for their ports", ", ".join(pending),
+                )
+                continue
             break
     return snapshots
 

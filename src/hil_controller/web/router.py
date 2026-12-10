@@ -974,8 +974,10 @@ async def device_snapshot_proxy(
             y=int(row["y"]),
             w=int(row["w"]),
             h=int(row["h"]),
-            ref_w=ref_w if full else None,
-            ref_h=ref_h if full else None,
+            # Scale from the stored ROI frame size for warm AND full frames,
+            # matching GET /v1/devices/{id}/camera/snapshot (PR #59).
+            ref_w=ref_w,
+            ref_h=ref_h,
         )
         if crop is not None:
             return Response(content=crop, media_type="image/jpeg")
@@ -2848,7 +2850,7 @@ async def new_arduino_ws_job_page(
                 "serial_default_port": cfg.serial_default_port,
                 "mqtt_default_host": cfg.mqtt_default_host,
             },
-            "defaults": _ARDUINO_WS_DEFAULTS,
+            "defaults": _arduino_ws_defaults(),
             "default_build_steps": _default_build_steps(
                 cfg.pio_default_env, cfg.serial_default_port
             ),
@@ -2894,7 +2896,7 @@ async def arduino_ws_scripts_refresh(
             '<option value="">(only github.com repos supported for refresh)</option>'
         )
     owner, repo = parsed
-    ref = protomq_ref.strip() or _ARDUINO_WS_DEFAULTS["protomq_ref"]
+    ref = protomq_ref.strip() or _arduino_ws_defaults()["protomq_ref"]
     api = f"https://api.github.com/repos/{owner}/{repo}/contents/scripts"
 
     headers = {"Accept": "application/vnd.github+json"}
@@ -2967,7 +2969,7 @@ async def submit_arduino_ws_job(
     if not protomq_repo:
         protomq_repo = cfg.protomq_repo
     if not protomq_ref:
-        protomq_ref = _ARDUINO_WS_DEFAULTS["protomq_ref"]
+        protomq_ref = _arduino_ws_defaults()["protomq_ref"]
     if not wippersnapper_ref:
         wippersnapper_ref = _ARDUINO_WS_DEFAULTS["wippersnapper_ref"]
     if not pio_env:
@@ -3028,7 +3030,7 @@ async def submit_arduino_ws_job(
                 "serial_default_port": cfg.serial_default_port,
                 "mqtt_default_host": cfg.mqtt_default_host,
             },
-            "defaults": _ARDUINO_WS_DEFAULTS,
+            "defaults": _arduino_ws_defaults(),
             "default_build_steps": _default_build_steps(pio_env, serial_port),
             "disk": _disk_info(_jobs_dir()),
             "form": form_vals,
@@ -3668,7 +3670,6 @@ async def purge_eligible(request: Request, hil_token: str = Cookie(default="")) 
 
 _ARDUINO_WS_DEFAULTS = {
     "wippersnapper_ref": "displays-v2",
-    "protomq_ref": "displays-v2-testing",
     "setup": (
         "pip install -e . && pip install -e protomq/ && "
         "cd protomq && npm ci && cp .env.example.json .env.json && "
@@ -3676,6 +3677,16 @@ _ARDUINO_WS_DEFAULTS = {
     ),
     "test_cmd": ". .venv/bin/activate && python -m pytest tests/ -v --tb=short",
 }
+
+
+def _arduino_ws_defaults() -> dict[str, str]:
+    """:data:`_ARDUINO_WS_DEFAULTS` plus the protoMQ ref, which comes from the
+    one controller setting every protoMQ path uses
+    (``HIL_FIRMWARE_BENCH_PROTOMQ_REF``), so switching the default broker
+    branch is a config change, not a code change."""
+    from hil_controller.config import get_settings
+
+    return {**_ARDUINO_WS_DEFAULTS, "protomq_ref": get_settings().firmware_bench_protomq_ref}
 
 
 def _default_build_steps(pio_env: str, serial_port: str = "") -> str:
@@ -5119,12 +5130,37 @@ async def _port_power_action(
     )
 
 
+async def _protected_device_panel(db_path: str | None, device: dict[str, Any]) -> Any:
+    """An error panel when *device* sits on one of its host's
+    ``protected_usb_paths``, else None. Device-keyed bench actions check this
+    on every call: a row written before the path was protected is not
+    refused at write time."""
+    from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+    host_id = device.get("hub_host_id") or device.get("host_id")
+    hit = device_protected_hit(device, await host_protected_usb_paths(db_path, host_id))
+    if not hit:
+        return None
+    return _bench_result_panel(
+        ok=False,
+        title="Protected USB path",
+        body_html=html.escape(
+            f"{device.get('id')} is on a protected USB path ({hit}); the controller never "
+            "switches or flashes it."
+        ),
+    )
+
+
 async def _solenoid_action(request, device_id, hil_token, verb):
     """Shared handler for the on/off/cycle solenoid UI buttons."""
     principal = await _check_web_token(request, hil_token)
     if not principal:
         return _login_redirect()
     device = await _device_row(request.app.state.db_path, device_id)
+    if device is not None and (
+        refused := await _protected_device_panel(request.app.state.db_path, device)
+    ):
+        return refused
     if device is not None and device.get("power_control"):
         # Smart USB Hub / bridge port: the shared manual-power path (read-back,
         # controller-port guard, audit, pool/capability check), same as
@@ -5501,6 +5537,8 @@ async def install_tinyuf2_ui(
         return _bench_result_panel(
             ok=False, title="Device not found", body_html=html.escape(device_id)
         )
+    if refused := await _protected_device_panel(db_path, device):
+        return refused
     busid = device.get("hub_port_path")
     if not busid:
         return _bench_result_panel(

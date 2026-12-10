@@ -128,8 +128,8 @@ the thin async wrapper that calls it on a timer.
      switching it would power-cycle the other boards too. The probe then checks
      passively only, logs a warning and records
      `... solenoid channel N is shared with <ids>; power not switched ...`.
-     Only the per-device `force_power_probe` lifts this guard; the global
-     setting does not. The guard can only see device records. The probe only
+     Only the per-device `allow_shared_channel_probe: true` lifts this guard;
+     `force_power_probe` (device or global) does not. The guard can only see device records. The probe only
      ever switches a device's own `solenoid_channel`, so a channel no device
      record carries (today: rpi-hil003 ch0, which feeds a whole hub) is never
      switched. If one board on such a channel is given `solenoid_channel`,
@@ -144,8 +144,11 @@ the thin async wrapper that calls it on a timer.
      enumerates while the DUT behind it is dead): `HIL_AVAIL_FORCE_POWER_PROBE=true`
      (every device) or `force_power_probe: true` on the device (topology YAML,
      `PATCH /v1/devices/{id}`, round-trips through `POST /v1/topology/save`)
-     skips the presence-first check and always runs the active probe. Neither
-     override switches anything when `HIL_AVAIL_ACTIVE_PROBE=false`. Not to be
+     skips the presence-first check and always runs the active probe. It does
+     not lift the shared-channel guard: that is the separate per-device
+     `allow_shared_channel_probe: true` (set both for a device that must always
+     be power-probed on a shared channel). No override switches anything when
+     `HIL_AVAIL_ACTIVE_PROBE=false`. Not to be
      confused with `power_control: bridge-port:force`, which only makes the
      bridge accept a port POST on a hub that doesn't report per-port switching.
 
@@ -316,7 +319,7 @@ skipped.
 | `HIL_AVAIL_RETRY_WINDOW_S` | `180` | window the tries are spread across |
 | `HIL_AVAIL_RECONCILE_S` | `30` | reconciler tick interval |
 | `HIL_AVAIL_ACTIVE_PROBE` | `true` | let the presence probe switch solenoid channels / bridge ports (see "Presence probe"); `false` = observe and record only |
-| `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `force_power_probe`) |
+| `HIL_AVAIL_FORCE_POWER_PROBE` | `false` | skip the presence-first check on every device and always run the active power probe (shared solenoid channels still need the per-device `allow_shared_channel_probe`) |
 | `HIL_SOLENOID_*` (on the bench host, read by `turn_off.sh`) | see `turn_off.sh` | `OFF_HOLD_S` 3.0, `NORMALISE_PRESSES` 2, `NORMALISE_GAP_S` 3.0, `PRE_OFF_WAIT_S` 3.0, `ON_PRESS_S` 0.2; the controller sets them from the host's `solenoid_timing` |
 | `HIL_AUTO_HOST_REBOOT` | `false` | let wedged-host recovery reboot the host (reboot → sequential/cascade power-up with hub verification; hub-feed channels never pressed; no pre-reboot OFF unless `power_up.pre_off`) |
 

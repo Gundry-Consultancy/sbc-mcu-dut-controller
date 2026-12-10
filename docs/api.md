@@ -68,6 +68,34 @@ Returns `{ id, filename, path, size_bytes, sha256 }`. Pass the returned `path`
 as `params.firmware.path` in the job. (Alternatively a job may set
 `params.firmware.url` + optional `sha256` and the controller downloads it.)
 
+A job can also name a **GitHub Actions artifact**, which the controller fetches
+with its own token (`HIL_FIRMWARE_FETCH_TOKEN`, `actions:read` on the repo), so
+the bench flashes exactly the bytes CI built:
+
+```json
+"firmware": {
+  "artifact": {"repo": "adafruit/Adafruit_Wippersnapper_Arduino", "run_id": 123456789,
+               "name": "build-esp32s3"},
+  "member": "*combined.bin",
+  "sha256": "<optional: sha256 of the extracted member>"
+}
+```
+
+The controller lists the run's artifacts, takes the unexpired one with that
+exact name, downloads its zip and extracts `member` (default `*combined.bin`),
+logging each step and the member's sha256. A malformed `artifact`, a repo not on
+the controller's allowlist, or `artifact` together with `url` is a 422 at submit.
+
+Token scope: `HIL_FIRMWARE_FETCH_TOKEN` is only used for repos matching
+`HIL_FIRMWARE_FETCH_REPOS` (comma-separated `owner/name` globs, any case; default
+`Gundry-Consultancy/*,adafruit/Adafruit_Wippersnapper_Arduino,adafruit/Adafruit_Wippersnapper_Python`),
+and is only ever sent over https to `api.github.com/repos/<owner>/<name>/…` or
+`raw.githubusercontent.com/<owner>/<name>/…` for such a repo. A `firmware.url` on any
+other host (or for another repo) is downloaded without it. Use a fine-grained token
+limited to those repos (`actions:read`, `contents:read`). Downloads are capped at
+512 MiB and the extracted member at 64 MiB. MCP agents with images over 2 MiB use `upload_firmware_chunk` (or
+`upload_firmware_file` on a stdio `hil-mcp`), see `docs/mcp.md`.
+
 ### `POST /v1/jobs` — submit a job
 
 ```jsonc
@@ -98,9 +126,32 @@ names its USB/IP receiver: an SSH host (e.g. `rpi-hil006`) attaches the busid
 and runs flash/serial there; `localhost` (or the bridge itself) attaches on the
 controller. Move one with `PATCH /v1/devices/{id}` `{"host_id": "rpi-hil006"}`.
 
+### `GET /v1/jobs?state=&device=&host=&limit=` — list jobs
+
+Recent jobs, newest first, as `{ "jobs": [ <snapshot>, … ] }` (the snapshot
+shape below). `state` filters by state: repeat it or comma-separate values;
+`state=active` is every non-terminal state (`queued | assigned | preparing |
+flashing | running`). `device` / `host` filter on the assigned device / host;
+`limit` is 1–500 (default 50). Use it before submitting to see what already
+holds the bench: today every firmware-bench protoMQ listens on the same fixed
+ports (protoMQ `main` has no port settings yet), so two jobs that both launch
+one on the same host collide (issue #21).
+
+### `GET /v1/leases?active_only=true` — exclusivity leases
+
+`[{ id, device_id, hub_host_id, job_id, kind, acquired_at, expires_at,
+released_at }]`. `kind` is `exclusive_device` (a job or learn run holds one
+DUT) or `exclusive_hub` (learn-usb holds a whole hub host). `active_only=false`
+includes released leases. `POST /v1/leases` / `DELETE /v1/leases/{id}` take
+and release one by hand (operator use).
+
 ### `GET /v1/jobs/{id}` — snapshot
 
-`{ id, state, result, … }`. `state` ∈ `queued | assigned | preparing |
+`{ id, state, result, summary, … }`. `summary` (set when the job ends) holds
+every `*_VERDICT` line the job's stages logged on the controller's own `bench` stream (DUT serial,
+broker and script output are ignored), parsed, last line per verdict:
+`{"CHECKIN_VERDICT": {"ok": "true", "uid": "…"}, "PROTO_SEND_VERDICT": {…}}`
+(values are strings, as logged). `null` when no stage logged a verdict. `state` ∈ `queued | assigned | preparing |
 flashing | running | finished | failed | cancelled | error | timeout`.
 (`firmware-bench` runs its whole stage pipeline inside the **`flashing`** phase,
 then holds in **`running`** until the window/lease expires.)
@@ -153,7 +204,8 @@ response is the updated detail. Edits live in the DB; a restart reseeds from
 | `mac` | string | Factory MAC of the board on this port (`aa:bb:cc:dd:ee:ff`; `-`, `.` or no separators accepted and normalised; an 8-byte EUI-64 with `ff:fe` folds to its 6-byte base). ESP jobs check it before writing: see [Board identity check](#board-identity-check-esp-devices). `null` clears it. |
 | `chip` | string | esptool chip family (`esp32`, `esp32s2`, `esp32s3`, `esp32c6`, ...; `ESP32-S3` accepted). Checked with the MAC. |
 | `ws_board_id` | string | WipperSnapper `Board ID` from the board's `wipper_boot_out.txt` (`metroesp32s2`; not the PIO `build_target`). `verify_checkin` then accepts only that board's check-in, and a boot_out naming another board fails the job. `null` clears it. |
-| `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). Unlike the global `HIL_AVAIL_FORCE_POWER_PROBE`, it also lets the probe switch a solenoid channel shared with other device records. `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
+| `force_power_probe` | bool | `true`: the availability reconciler skips its presence-first pre-check for this device and always runs the active power probe (solenoid on, check, off; or the bridge-port equivalent). It does not lift the shared-channel guard (that is `allow_shared_channel_probe`). `false` or `null` clears it. `GET` always returns it (`false` when unset). Use it only for a device whose presence check can lie (a hub that enumerates while the DUT behind it is dead). See [`device-availability.md`](device-availability.md). |
+| `allow_shared_channel_probe` | bool | `true`: the availability reconciler's power probe may switch this device's solenoid channel even when other device records share it (they are power-cycled too). Without it a shared channel is never switched and the device is checked passively. Independent of `force_power_probe` (which only skips the presence-first check); set both to get the old combined behaviour. `false` or `null` clears it. `GET` always returns it. |
 | `require_power_drop` | bool \| null | Default `true`: a power-OFF that leaves this device enumerated fails as `power_control_ineffective` (infra). `false`: the miss is only logged/noted, on every path (manual, `/v1/devices/{id}/power`, MCP, job stages, job teardown, reconciler probe, post-reboot bring-up); use it for a board powered from elsewhere (barrel jack, VIN, a back-powering log UART). A stage's own `require_power_drop` still wins. `null` resets to the default. Topology key of the same name (seed / export / drift). |
 | `power_control_effective` | bool \| null | **Learned, not configured** (`hil_controller/power_learning.py`): did this device's last presence-checked power-OFF drop it? Written by job stages (a verified drop only while the job broker is up), job teardown, the reconciler probe and manual power; shown with `power_control_checked_at` / `power_control_reason` in `GET /v1/devices[/{id}]` and `GET /v1/targets`. `false` makes `s2_secrets_first: auto` engage, softens a `power_cycle` right after a booting esptool flash/verify to a logged miss, and at job teardown: the OFF is skipped (event `power_off_skipped`; `params.teardown_power_off: force`, or an observation older than 7 days, re-tests it) and an ineffective teardown OFF is not flagged unavailable again (only the first one is). `null` clears it after fixing the switch; `true`/`false` records an operator observation. Never seeded from or exported to the topology. Does not change `require_power_drop`. |
 
@@ -645,6 +697,10 @@ broker's protos).
 The `protomq_ref` default is still `displays-v2-testing`, which
 `adafruit/protomq` `main` already contains. It flips to `main` after a bench
 check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
+The default is one controller setting, `HIL_FIRMWARE_BENCH_PROTOMQ_REF`
+(`run/controller.env`), used by firmware-bench, controller-launched pytest-suite
+brokers and the web Arduino WS Test form alike, so an operator can switch the
+whole controller to `main` (or back) with a restart and no code change.
 
 ---
 

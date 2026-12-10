@@ -53,6 +53,8 @@ class FakeBridge:
         self.parked: dict[str, dict[str, Any]] = {}  # devices behind a powered-off port
         self.power: dict[str, bool] = {"1-1.1": True, "1-1.2": True}
         self.fail_status: int | None = None  # force every request to this status
+        # force one (method, path) to a status; the rest of the API keeps working
+        self.fail_paths: dict[tuple[str, str], int] = {}
         self.claims: dict[str, Any] | None = None  # /api/usb/claims; None = old firmware (404)
 
     # ------------------------------------------------------------------ #
@@ -110,6 +112,9 @@ class FakeBridge:
         self.calls.append((request.method, path, body))
         if self.fail_status is not None:
             return self._json(self.fail_status, {"ok": False, "error": "forced failure"})
+        forced = self.fail_paths.get((request.method, path))
+        if forced is not None:
+            return self._json(forced, {"ok": False, "error": "forced failure"})
         if request.method != "GET" and self.token:
             if request.headers.get("Authorization") != f"Bearer {self.token}":
                 return self._json(401, {"error": "unauthorized"})

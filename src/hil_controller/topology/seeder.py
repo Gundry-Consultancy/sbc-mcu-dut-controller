@@ -220,9 +220,9 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
                      force_power_probe, power_hub_json, mac, chip, require_power_drop,
-                     ws_board_id)
+                     ws_board_id, allow_shared_channel_probe)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?)
+                        ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -246,7 +246,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     mac=excluded.mac,
                     chip=excluded.chip,
                     require_power_drop=excluded.require_power_drop,
-                    ws_board_id=excluded.ws_board_id
+                    ws_board_id=excluded.ws_board_id,
+                    allow_shared_channel_probe=excluded.allow_shared_channel_probe
                 """,
                 (
                     d["id"],
@@ -275,6 +276,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     runtime_values["chip"],
                     require_power_drop_value(d),
                     runtime_values["ws_board_id"],
+                    1 if d.get("allow_shared_channel_probe") else 0,
                 ),
             )
             if existing:

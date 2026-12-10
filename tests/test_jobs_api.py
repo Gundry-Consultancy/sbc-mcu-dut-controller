@@ -105,3 +105,45 @@ async def test_cancel_job(authed_client):
 async def test_missing_required_fields_rejected(authed_client):
     r = await authed_client.post("/v1/jobs", json={"script": "git-clone-and-run"})
     assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_list_jobs_filters_by_state_device_and_host(app, authed_client):
+    """A-4 / #21: GET /v1/jobs?state= lists what holds the bench."""
+    from hil_controller.db.connection import get_db
+
+    # Rows written directly (not submitted): the app's worker would move
+    # submitted jobs on while the test reads them.
+    ids = ["list-run", "list-done", "list-queued"]
+    rows = [(ids[0], "running", "dut-a", "rpi-a", "2026-12-10T00:00:01Z"),
+            (ids[1], "finished", "dut-b", None, "2026-12-10T00:00:02Z"),
+            (ids[2], "queued", None, None, "2026-12-10T00:00:03Z")]
+    async with get_db(app.state.db_path) as db:
+        for job_id, state, device, host, created in rows:
+            await db.execute(
+                "INSERT INTO jobs (id, submitted_by, repo, request_json, secrets_profile, "
+                "exclusive_host, state, assigned_device, assigned_host, created_at) "
+                "VALUES (?, 'test', '', '{}', 'bench-protomq', 0, ?, ?, ?, ?)",
+                (job_id, state, device, host, created),
+            )
+        await db.commit()
+
+    def got(r):
+        assert r.status_code == 200, r.text
+        return {j["id"] for j in r.json()["jobs"]}
+
+    assert set(ids) <= got(await authed_client.get("/v1/jobs"))
+    assert got(await authed_client.get("/v1/jobs?state=active")) == {ids[0], ids[2]}
+    assert got(await authed_client.get("/v1/jobs?state=finished")) == {ids[1]}
+    assert got(await authed_client.get("/v1/jobs?state=running,finished")) == {ids[0], ids[1]}
+    assert got(await authed_client.get("/v1/jobs?state=running&state=queued")) == {ids[0], ids[2]}
+    assert got(await authed_client.get("/v1/jobs?device=dut-a")) == {ids[0]}
+    assert got(await authed_client.get("/v1/jobs?host=rpi-a&state=active")) == {ids[0]}
+    newest = (await authed_client.get("/v1/jobs?limit=1")).json()["jobs"]
+    assert [j["id"] for j in newest] == [ids[2]]
+    assert (await authed_client.get("/v1/jobs?state=bogus")).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_list_jobs_requires_auth(client):
+    assert (await client.get("/v1/jobs")).status_code == 401

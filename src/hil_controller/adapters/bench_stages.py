@@ -772,6 +772,22 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
     attempts = int(stage.get("attempts", 8))
     settle_s = float(stage.get("settle_s", 3.0))
 
+    # Fail fast on an absent DUT (#23): with no serial node every esptool / stty
+    # rung below fails after its own timeouts (minutes, dozens of invocations).
+    # Give the node a few seconds to appear, then go straight to the one hub
+    # recovery, which raises DutLostError / HostUsbWedgedError if it stays gone.
+    port = ctx.flash_serial_port or ctx.log_serial_port
+    if port and not await _await_serial_node(
+        ctx, port, present=True, timeout_s=float(stage.get("node_wait_s", 5.0))
+    ):
+        ctx.log_line(f"{port} is not present on the DUT host: skipping the touch / reset ladder")
+        if not stage.get("power_cycle", True):
+            raise StageError(
+                f"DUT serial node {port} absent (unpowered or unplugged?); recovery disabled"
+            )
+        await _recover_download_via_hub(stage, ctx, reason=f"serial node {port} absent")
+        return
+
     if await flasher.is_in_download_mode():
         _remember_flash_size(ctx, getattr(flasher, "last_probe_text", ""))
         ctx.log_line("already in ROM download mode — no touch needed")
@@ -787,6 +803,16 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         return
     except FlasherError as exc:
         ctx.log_line(f"touch loop did not reach download mode ({exc})")
+
+    if port and await _serial_node_gone(ctx, port):
+        # The board left USB during the touch loop: the reset rungs can't reach it.
+        # Two reads (_serial_node_gone): right after a 1200-baud touch, or on a
+        # boot-looping blank board, the node flaps and one read can miss it.
+        ctx.log_line(f"{port} vanished during the touch loop: skipping the reset rungs")
+        if not stage.get("power_cycle", True):
+            raise StageError(f"DUT serial node {port} vanished; recovery disabled")
+        await _recover_download_via_hub(stage, ctx, reason=f"serial node {port} vanished")
+        return
 
     # Detect why the touch failed, then rectify the blank/boot-loop state via the
     # USB-Serial/JTAG reset (the touch is useless on a board with no app).
@@ -1367,6 +1393,24 @@ async def _recover_download_via_hub(
         bridge_off_s=bridge_off,
     )
     flasher = ctx.make_flasher("esptool")
+    port = ctx.flash_serial_port or ctx.log_serial_port
+    if (
+        port
+        and ctx.native_usb_family != "esp32s2"  # the S2 path reads sysfs itself
+        and not await _await_serial_node(
+            ctx, port, present=True, timeout_s=float(stage.get("recover_node_wait_s", 10.0)),
+            # Inside the ~1-2 s ROM window before a native-USB app boots: poll
+            # fast so the reset below follows the node's appearance at once.
+            poll_s=0.05,
+        )
+    ):
+        # Still no serial node after a cold boot: no esptool rung can reach the
+        # board, so classify now (DUT lost vs host wedge) instead of running
+        # ~40 reset attempts against a missing tty (#23).
+        await _raise_dut_absent(
+            ctx, reason=reason, port=port,
+            exc=FlasherError(f"{port} absent after the recovery power cycle"),
+        )
     if ctx.native_usb_family == "esp32s2":
         # No default_reset on a USB-OTG ROM: a blank S2 drops off USB on it. Use
         # the touch + sysfs mode entry (it fails clearly when nothing enumerates).
@@ -2636,6 +2680,14 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
         ctx.log_line(f"protomq already up on {ctx.protomq_host}:{ctx.protomq_port}; skipping")
         return
     host, port = await ctx.launch_protomq()
+    if not port:
+        # A broker that never announced (bound) its MQTT port must fail HERE, not
+        # later in write_secrets_msc with a port-0 secrets file (#21: two
+        # brokers on the fixed protoMQ ports collide).
+        raise StageError(
+            "launch_protomq: the broker reported no MQTT port (bind failed? another "
+            "protoMQ on the same ports?); see protomq.log"
+        )
     ctx.protomq_host, ctx.protomq_port = host, int(port)
     ctx.reset_since_broker = False
     if stage.get("record_checkins", True) and ctx.checkin_recorder is None:
@@ -2690,6 +2742,17 @@ async def _raise_dut_absent(
             f"({detail}) — host USB stack likely wedged"
         ) from exc
     after = f" right after this job's {ctx.dut_disturbed}" if ctx.dut_disturbed else ""
+    if evidence.peers_ports_off:
+        # Other boards under a present hub are gone too: that hub's downstream
+        # ports are off (e.g. a smart hub whose controller reset), not a blank DUT.
+        raise DutLostError(
+            f"{reason}: DUT serial node {port!r} absent after full recovery{after}, and "
+            f"other boards under the same (present) hub are gone too "
+            f"({', '.join(evidence.peers_ports_off)}): the hub's downstream ports are "
+            f"off. Not a host USB wedge: the host is NOT flagged for a reboot. Switch "
+            "the hub's ports back on (host power-up, e.g. POST /v1/hosts/<host>/power-up) "
+            f"and retry ({detail}; infra error, not a test verdict)"
+        ) from exc
     raise DutLostError(
         f"{reason}: DUT serial node {port!r} absent after full recovery{after}, but the "
         f"host looks healthy ({detail}). Not a host USB wedge: the host is NOT flagged "
@@ -2711,15 +2774,32 @@ async def _serial_node_present(ctx: BenchContext, path: str) -> bool:
 
 
 async def _await_serial_node(
-    ctx: BenchContext, path: str, *, present: bool, timeout_s: float
+    ctx: BenchContext, path: str, *, present: bool, timeout_s: float, poll_s: float = 0.5
 ) -> bool:
-    """Poll until the by-path serial node reaches the desired presence, or time out."""
+    """Poll until the by-path serial node reaches the desired presence, or time out.
+
+    Bounded by the clock and by the number of *poll_s* polls, whichever ends
+    first (so a slow transport can't stretch it, and tests with a patched sleep
+    don't wait in real time). The node is checked again as soon as each poll's
+    sleep ends, so a fast *poll_s* adds at most that much after the node appears.
+    """
+    poll_s = max(0.01, float(poll_s))
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    for _ in range(max(1, int(timeout_s / poll_s) + 1)):
         if await _serial_node_present(ctx, path) == present:
             return True
-        await asyncio.sleep(0.5)
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(poll_s)
     return False
+
+
+async def _serial_node_gone(ctx: BenchContext, path: str, *, gap_s: float = 0.25) -> bool:
+    """True only when two reads *gap_s* apart both find the node absent."""
+    if await _serial_node_present(ctx, path):
+        return False
+    await asyncio.sleep(gap_s)
+    return not await _serial_node_present(ctx, path)
 
 
 def _esptool_resettable(device: dict[str, Any]) -> bool:
@@ -4735,6 +4815,44 @@ async def _send_with_echo(
     return resp
 
 
+def _camera_exposure_log_line(headers: Any, exposure_us: int, gain: float) -> str:
+    """Log line for what the camera-server applied to a manual full-res still.
+
+    The camera-server (tools/camera-server, PR #58) reports ``X-Exposure-Us``,
+    ``X-Analogue-Gain`` and ``X-Manual-Exposure-Verified`` on a manual
+    ``?full=1&exposure=..`` still, and returns 503 instead of an auto-exposed
+    frame. A host still running the older server sends none of them and may
+    hand back an auto-exposed frame silently, so flag that as a WARNING; a
+    current server on a backend without manual stills (v4l2) falls back to the
+    warm frame with no headers too. Any verified value other than ``true`` is
+    also a WARNING.
+    """
+    applied = headers.get("X-Exposure-Us")
+    applied_gain = headers.get("X-Analogue-Gain")
+    verified = headers.get("X-Manual-Exposure-Verified")
+    if applied is None or verified is None:
+        return (
+            f"capture_display: WARNING camera did not report the applied exposure "
+            f"(requested exposure_us={exposure_us} gain={gain}; missing "
+            f"X-Exposure-Us/X-Manual-Exposure-Verified) and may have returned an "
+            f"auto-exposed frame. Either the camera-server on this host predates "
+            f"manual-exposure verification (redeploy it: scripts/deploy-camera-server.sh), "
+            f"or its camera backend cannot take manual full-res stills (e.g. v4l2) and "
+            f"served the warm frame instead."
+        )
+    if str(verified).strip().lower() != "true":
+        return (
+            f"capture_display: WARNING camera reported X-Manual-Exposure-Verified={verified}: "
+            f"the requested manual exposure was not confirmed applied "
+            f"(applied exposure_us={applied} gain={applied_gain}; requested "
+            f"exposure_us={exposure_us} gain={gain}); the frame may be auto-exposed."
+        )
+    return (
+        f"capture_display: camera applied exposure_us={applied} gain={applied_gain} "
+        f"verified={verified} (requested exposure_us={exposure_us} gain={gain})"
+    )
+
+
 async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> None:
     """Capture a camera proof of the DUT panel and write it for harvesting.
 
@@ -4793,6 +4911,7 @@ async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> No
     async with httpx.AsyncClient(timeout=40.0) as c:
         r = await c.get(url)
         r.raise_for_status()
+    ctx.log_line(_camera_exposure_log_line(r.headers, exposure, gain))
     im = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
     if im is None:
         raise StageError("capture_display: could not decode camera frame")
@@ -5765,6 +5884,15 @@ RP2_FLASH_STAGES: list[dict[str, Any]] = [
 ]
 
 
+#: Espressif parts whose names contain "pico": the TinyPICO boards and the
+#: ESP32-PICO-D4 / -V3 system-in-package modules.
+_ESPRESSIF_PICO = re.compile(r"tinypico|esp32|esp8266|\bpico-(?:d4|v3)")
+#: Raspberry Pi RP2 hints: the chip names, arduino-pico targets (rpipico,
+#: rpipicow, rpipico2w) and "pico" as a whole word ("Pico W", "Pico 2",
+#: mcu-pico-w-..., and the run-together PicoW / pico2w), never inside another word.
+_RP2_HINT = re.compile(r"rp2040|rp2350|rpipico|(?<![a-z0-9])pico(?:2?w)?(?![a-z])")
+
+
 def _is_rp2(device: dict[str, Any]) -> bool:
     flasher = str(device.get("flasher") or "").strip().lower()
     if flasher == "picotool":
@@ -5772,9 +5900,9 @@ def _is_rp2(device: dict[str, Any]) -> bool:
     if flasher:
         return False  # an explicit non-picotool flasher wins over name hints
     text = " ".join(str(device.get(k) or "") for k in ("build_target", "model", "id")).lower()
-    if "esp32" in text or "esp8266" in text:
-        return False  # ESP32-PICO-D4 / TinyPICO are Espressif, not RP2
-    return any(tag in text for tag in ("rp2040", "rp2350", "pico"))
+    if _ESPRESSIF_PICO.search(text):
+        return False  # TinyPICO / ESP32-PICO-D4 are Espressif, not RP2
+    return bool(_RP2_HINT.search(text))
 
 
 def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -5932,6 +6060,7 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     validate_stages(stages)
     _refuse_protected_usb_paths(stages, ctx)
     stages = await _adapt_for_uart_bridge(stages, ctx)
+    await _preflight_esptool_after(stages, ctx)
     async with learn_power_control(
         ctx.db_path or None,
         str(ctx.device.get("id") or "") or None,
@@ -5940,6 +6069,31 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
         on_observe=ctx.note_power_outcome,
     ):
         await _run_stage_list(stages, ctx)
+
+
+async def _preflight_esptool_after(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
+    """Refuse an ``after: watchdog_reset`` esptool stage on a host esptool older
+    than 4.8 before the first stage runs (A-36 review): the old in-session check
+    fired only after ``enter_bootloader`` and the erase, leaving the board erased
+    in the ROM. One ``esptool version`` call per job, shared with the spelling probe.
+    """
+    afters = {
+        str(s.get("after"))
+        for s in stages
+        if s.get("after") in ("watchdog_reset", "watchdog-reset")
+        and str(s.get("flasher") or "esptool") == "esptool"
+    }
+    if not afters:
+        return
+    flasher = ctx.make_flasher("esptool")
+    check = getattr(flasher, "require_after_mode", None)
+    if check is None:
+        return
+    for after in sorted(afters):
+        try:
+            await check(after)
+        except FlasherError as exc:
+            raise StageError(f"preflight: {exc}") from exc
 
 
 async def _run_stage_list(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
