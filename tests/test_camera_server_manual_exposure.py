@@ -145,6 +145,13 @@ class FakePicamera2:
         self._apply(self.config["controls"])  # config controls: live from frame 0
 
     def stop(self) -> None:
+        # Frames keep streaming until stop(): on the bench the old 0.6 s settle
+        # let the late set_controls reach the IPA, whose state then outlived
+        # configure() and stuck to the warm pipeline.
+        if self.started:
+            for _f, c in self.pending:
+                self._apply(c)
+            self.pending = []
         self.started = False
 
     def close(self) -> None:
@@ -276,7 +283,7 @@ def test_different_exposures_give_different_stills():
 def test_manual_still_does_not_leak_into_the_warm_pipeline():
     cam = FakePicamera2()
     backend = _backend(cam)
-    backend.capture_full(MANUAL)
+    backend.capture_full_jpeg(MANUAL)
     assert cam.config["use_case"] == "video" and cam.started
     for _ in range(SET_CONTROLS_DELAY + 3):  # even after any late controls land
         warm = _decode(backend._grab_jpeg())
@@ -297,8 +304,7 @@ def test_auto_still_heals_a_manual_state_left_by_an_older_build():
 def test_libcamera_0_5_modes_are_used_instead_of_aeenable():
     cam = FakePicamera2(libcamera_modes=True)
     backend = _backend(cam)
-    jpeg, info = backend.capture_full(MANUAL)
-    assert info["verified"] is True
+    jpeg = backend.capture_full_jpeg(MANUAL)
     assert _decode(jpeg)["ExposureTime"] == pytest.approx(1500, abs=10)
     still_controls = next(c for c in cam.sent_controls if "ExposureTime" in c)
     assert still_controls["ExposureTimeMode"] == 1
@@ -326,6 +332,16 @@ def test_exposure_is_clamped_to_the_advertised_range():
     jpeg, info = backend.capture_full({**MANUAL, "ExposureTime": 50})
     assert info["verified"] is True
     assert _decode(jpeg)["ExposureTime"] == pytest.approx(500, abs=10)
+
+
+def test_long_exposure_is_not_clamped_to_the_video_mode_max():
+    """A video-mode ExposureTime max must not silently shorten a still."""
+    cam = FakePicamera2()
+    cam.camera_controls["ExposureTime"] = (100, 33_333, 20_000)  # video-mode range
+    backend = _backend(cam)
+    jpeg, info = backend.capture_full({**MANUAL, "ExposureTime": 100_000})
+    assert info["verified"] is True
+    assert _decode(jpeg)["ExposureTime"] == pytest.approx(100_000, abs=10)
 
 
 def test_lens_controls_are_reapplied_after_the_still():

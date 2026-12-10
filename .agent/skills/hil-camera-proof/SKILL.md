@@ -152,10 +152,12 @@ bench, so always carry the frame size.
 **Known gap (2026-12-10):** `GET /v1/devices/{id}/camera/snapshot?res=warm`
 does *not* scale. It crops the warm frame with the stored coords as-is and
 ignores `roi_frame_*` (`src/hil_controller/api/cameras.py`, the warm branch
-passes `ref_w/ref_h=None`). A ROI saved against the full frame therefore lands
-2× off on a warm crop. Until that's fixed, express `capture_display` /
-warm-crop ROIs in warm-frame units (e.g. `[…, 2328, 1748]` on rpi-hil003),
-or use `res=full`.
+passes `ref_w/ref_h=None`). A device ROI saved against the full frame therefore
+lands 2× off on a warm crop. Until that's fixed, save the device ROI
+(`PUT …/camera/roi`) with the **warm** frame's `frame_width`/`frame_height`
+(e.g. 2328×1748 on rpi-hil003); then both `res=warm` and `res=full` crop
+correctly. `capture_display` is unaffected: it scales from the
+`frame_w`/`frame_h` in the stage's own `roi`.
 
 Endpoints (full detail: `docs/api.md` "Cameras & ROIs"):
 

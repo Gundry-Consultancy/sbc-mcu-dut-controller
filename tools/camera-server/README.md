@@ -122,7 +122,9 @@ How the server applies it (picamera2 backend):
 - Frames are checked against their metadata and discarded until one was
   exposed at the requested values (10% tolerance; the sensor quantises, e.g.
   1500 -> 1495 us). If none arrives within ~4 s the request fails with **503**
-  rather than returning an auto-exposed frame.
+  rather than returning an auto-exposed frame. Exposures below the sensor
+  minimum are raised to it; long exposures are not clamped (the advertised
+  max is the video mode's), so an impossible one also gives 503.
 - The response carries `X-Exposure-Us`, `X-Analogue-Gain` and (for a manual
   request) `X-Manual-Exposure-Verified: true`, so callers can log what the
   sensor actually used.

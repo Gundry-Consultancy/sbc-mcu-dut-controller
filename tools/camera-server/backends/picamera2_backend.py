@@ -99,14 +99,21 @@ def _exposure_controls(camera_controls, override: dict | None) -> dict:
     return out
 
 
-def _clamp_to_range(camera_controls, name: str, value):
-    """Clamp ``value`` to the (min, max, default) range libcamera advertises."""
+def _clamp_to_range(camera_controls, name: str, value, *, upper: bool = True):
+    """Clamp ``value`` to the (min, max, default) range libcamera advertises.
+
+    ``upper=False`` skips the max: ``camera_controls`` is read while the video
+    mode is configured, and its ExposureTime max can be the video frame
+    duration rather than the still mode's. Clamping a long still exposure to
+    it would pass verification against the wrong value; leave it unclamped
+    and let the metadata check reject it (503) if the sensor can't do it.
+    """
     rng = camera_controls.get(name) if hasattr(camera_controls, "get") else None
     try:
         lo, hi = rng[0], rng[1]
         if lo is not None and value < lo:
             return lo
-        if hi is not None and hi > 0 and value > hi:
+        if upper and hi is not None and hi > 0 and value > hi:
             return hi
     except (TypeError, IndexError, KeyError):
         pass
@@ -354,7 +361,9 @@ class Picamera2Backend(Backend):
             want_exp = override.get("ExposureTime")
             want_gain = override.get("AnalogueGain")
             if want_exp is not None:
-                want_exp = int(_clamp_to_range(camera_controls, "ExposureTime", int(want_exp)))
+                want_exp = int(
+                    _clamp_to_range(camera_controls, "ExposureTime", int(want_exp), upper=False)
+                )
                 override["ExposureTime"] = want_exp
             if want_gain is not None:
                 want_gain = float(
