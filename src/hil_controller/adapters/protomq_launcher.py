@@ -132,13 +132,14 @@ def start_argv(active_script: str | None = None) -> list[str]:
 #
 # Output: ``{api, type, envelope, path, v1_topic_suffix, hex, normalized}``.
 SEND_JSON_JS = r"""
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const pb = await import(pathToFileURL(process.cwd() + '/protobufs.js'));
 const rootV2 = pb.default;
 const rootV1 = pb.protobufRootV1 || null;
 rootV2.resolveAll();
 if (rootV1) rootV1.resolveAll();
-const req = JSON.parse(process.argv[1]);
+const req = JSON.parse(process.argv[1] ?? readFileSync(0, 'utf8'));
 const V1_PREFIX = 'wippersnapper.signal.v1.';
 const V1_CHECKIN = 'wippersnapper.description.v1.CreateDescriptionResponse';
 const V1_B2D = {
@@ -147,7 +148,9 @@ const V1_B2D = {
   uart: 'UARTRequest', display: 'DisplayRequest',
 };
 const strip = n => n.replace(/^\./, '');
-const camel = k => k.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+// Same rule as protobufjs util.camelCase (which named the fields): first
+// character kept, then _<lowercase letter> -> uppercase; _<digit> stays.
+const camel = k => k.charAt(0) + k.slice(1).replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 const INT32 = ['int32', 'sint32', 'sfixed32'];
 const UINT32 = ['uint32', 'fixed32'];
 const INT64 = ['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'];
@@ -311,9 +314,10 @@ ENCODE_JSON_JS = SEND_JSON_JS
 #: Decode captured MQTT frames (``[{topic, hex}]``) by topic shape with the
 #: job's own ``decodeByTopic`` (ws-b2d / ws-d2b -> V2, wprsnpr -> V1).
 DECODE_FRAMES_JS = r"""
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const pb = await import(pathToFileURL(process.cwd() + '/protobufs.js'));
-const frames = JSON.parse(process.argv[1]);
+const frames = JSON.parse(process.argv[1] ?? readFileSync(0, 'utf8'));
 const opts = { enums: String, longs: String, bytes: String };
 function fallback(topic, buf) {
   if (topic.includes('/ws-b2d/'))
@@ -443,9 +447,13 @@ class ProtomqLauncher:
         await self._forward("PROTOBUF_IMPORT_VERDICT ok=true command=npm_run_import-protos")
 
     async def _node(self, script: str, arg: Any, what: str) -> Any:
+        # The JSON argument goes over stdin, not argv: up to MAX_DECODE_FRAMES
+        # frames (or a large payload) can pass Linux's 128 KiB per-argument
+        # limit (MAX_ARG_STRLEN). The scripts still accept it as argv[1].
         result = await self.controller_transport.exec(
-            ["node", "--input-type=module", "-e", script, json.dumps(arg)],
+            ["node", "--input-type=module", "-e", script],
             cwd=self.work_dir,
+            stdin=json.dumps(arg).encode("utf-8"),
         )
         if result.exit_status != 0:
             raise ProtomqLaunchError(f"{what} failed: {_node_error(result.stderr)}")
@@ -486,7 +494,11 @@ class ProtomqLauncher:
         if self._proto_source is None:
             proto_dir = self._proto_dir()
             sha = await self.controller_transport.exec(["git", "rev-parse", "HEAD"], cwd=proto_dir)
-            ver = await self.controller_transport.exec(["cat", f"{proto_dir}/VERSION"])
+            # git, not `cat`: git is already required here and works on every
+            # controller OS (the checkout is a fresh clone, so HEAD == the tree).
+            ver = await self.controller_transport.exec(
+                ["git", "show", "HEAD:VERSION"], cwd=proto_dir
+            )
             self._proto_source = {
                 "ref": self.proto_ref,
                 "sha": (sha.stdout or "").strip() if sha.exit_status == 0 else "",

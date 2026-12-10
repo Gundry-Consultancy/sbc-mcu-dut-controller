@@ -790,15 +790,15 @@ when the job starts (after firmware staging, before the first stage runs):
 |---|---|---|
 | `display_class` | add / modify (v1: all) | `tft`, `epd`, `oled`, `char_lcd`, `led_backpack` |
 | `name`, `driver`, `panel` | add | `driver` passes through untouched for v2 (`ST7789`, `UC8151`, `SSD1306`, `charlcd`, `quadalphanum`, …); v1 SPI needs `ST7789` / `SSD1680` / `ILI0373`; v1 I2C needs a component name (table above) |
-| `spi` | SPI panels | `{pin_sck (required), pin_mosi, pin_miso, pin_cs, pin_dc, pin_rst, pin_sram_cs, pin_busy}`; `pin_cs` is required for write / remove / modify (the firmware finds an SPI display by CS) |
-| `i2c` | I2C panels | `{pin_scl, pin_sda, address, mux_address, mux_channel}` (v1: `{address, port, pin_scl, pin_sda, frequency}`, pins as `33` or `"D33"`) |
+| `spi` | SPI panels | `{pin_sck (required), pin_mosi, pin_miso, pin_cs, pin_dc, pin_rst, pin_sram_cs, pin_busy}`. `pin_cs` is optional on every action alike: the firmware finds an SPI display by CS, and two CS-less descriptors name the same display, so a display added without CS is written / removed without CS. **v1:** pins must be `"D<n>"` (the firmware's `parsePin` turns anything else into -1); a TFT needs `pin_cs`, `pin_dc`, `pin_mosi`, `pin_sck` (`pin_rst`, `pin_miso` optional), an EPD `pin_cs`, `pin_dc` (`pin_rst`, `pin_sram_cs`, `pin_busy` optional); other keys are not sent |
+| `i2c` | I2C panels | `{pin_scl, pin_sda, address, mux_address, mux_channel}`; `mux_channel` needs `mux_address` (v1: `{address, port, pin_scl, pin_sda, frequency}`, pins as `33` or `"D33"`) |
 | `width`, `height`, `rotation`, `text_size` | TFT / OLED / EPD add | |
 | `status_bar` / `hide_status_bar` | TFT / OLED / EPD add | default shown; alpha.6 sends `hideStatusBar: true` only to hide |
 | `mode` | EPD add | `mono`, `grayscale4`, `tricolor`, `quadcolor` (alpha.6). The protos have all four, but firmware #1197 (`adopt-protobuf-247`) rejects every mode except `mono` / `grayscale4`, so a `tricolor` / `quadcolor` Add fails on the device |
 | `rows`, `columns` | char LCD add | default 2 × 16 |
 | `brightness`, `alignment` | LED backpack add | 0–15, `left` / `right` |
 | `message` | write (required); add (optional initial write) | |
-| `previous` | modify | old `{spi}` / `{i2c}` to remove; default = the new one |
+| `previous` | modify | old `{spi}` / `{i2c}` to remove (same key rules); default = the new one |
 
 Write / Remove / Modify must carry the **same** `spi` / `i2c` block as the Add:
 the firmware matches a display by its descriptor. A display builder also
@@ -837,7 +837,12 @@ after the publish still counts, so unrelated traffic in the window (telemetry,
 sensor events) can show up as a reply; read `replies` with that in mind. The
 `proto-echo.jsonl` record is masked like the logs. The stage fails when the broker never delivered the
 sent message, when `expect_reply` is set and the device said nothing, or when
-the device answered with a `ws.error` (unless `fail_on_error: false`);
+the device answered with an error (unless `fail_on_error: false`): a v2
+`ws.error`, a v1 `DisplayResponse` whose `displayAdded.didAdd` /
+`displayRemoved.didRemove` is not true, or a v1 `I2CResponse` whose
+`busResponse` is not `BUS_RESPONSE_SUCCESS` (`BUS_RESPONSE_DEVICE_INIT_FAIL`,
+`BUS_RESPONSE_UNSUPPORTED_SENSOR`, ...). Each error in the record carries an
+`error_reason`;
 `soft: true` logs and carries on. **A v2 display Add / Write has no D2B
 acknowledgement** (`DeviceToBroker` has no display arm), so "echoed, no
 replies" is the normal v2 success; only failures come back. v1 answers with a

@@ -210,6 +210,44 @@ async def publish_with_capture(
     return result, frames
 
 
+#: v1 ``DisplayResponse`` arms and the bool that says the request worked. A
+#: proto3 ``false`` is not on the wire and protobufjs ``toObject`` (no
+#: ``defaults``) leaves it out, so "absent" is a failure too.
+_V1_DISPLAY_OK = {"displayAdded": "didAdd", "displayRemoved": "didRemove"}
+#: v1 ``I2CResponse`` arms carrying a ``BusResponse``. ``BUS_RESPONSE_UNSPECIFIED``
+#: (0, so absent after decoding) is "unspecified error" in the proto.
+_V1_I2C_BUS_ARMS = (
+    "respI2cInit", "respI2cScan", "respI2cDeviceInit", "respI2cDeviceDeinit",
+    "respI2cDeviceUpdate",
+)
+_V1_BUS_OK = "BUS_RESPONSE_SUCCESS"
+
+
+def reply_error(body: Any) -> str | None:
+    """Why a decoded device reply reports a failure, else None.
+
+    v2: a ``ws.error`` arm (``{"error": ...}``). v1: a ``DisplayResponse`` whose
+    ``displayAdded.didAdd`` / ``displayRemoved.didRemove`` is not true, or an
+    ``I2CResponse`` whose ``busResponse`` is not ``BUS_RESPONSE_SUCCESS``
+    (``BUS_RESPONSE_DEVICE_INIT_FAIL``, ``BUS_RESPONSE_UNSUPPORTED_SENSOR`` ...).
+    """
+    if not isinstance(body, dict):
+        return None
+    if "error" in body:
+        return "ws.error"
+    for arm, flag in _V1_DISPLAY_OK.items():
+        sub = body.get(arm)
+        if isinstance(sub, dict) and sub.get(flag) is not True:
+            return f"{arm}.{flag}=false"
+    for arm in _V1_I2C_BUS_ARMS:
+        sub = body.get(arm)
+        if isinstance(sub, dict):
+            bus = sub.get("busResponse", "BUS_RESPONSE_UNSPECIFIED")
+            if bus != _V1_BUS_OK:
+                return f"{arm}.busResponse={bus}"
+    return None
+
+
 def summarize_echo(
     *,
     sent_topic: str,
@@ -220,7 +258,9 @@ def summarize_echo(
     traffic, device replies and device errors.
 
     ``decoded`` entries are ``{topic, hex?, decoded, name?, json?, t_s?}``
-    (protomq ``decodeByTopic`` output merged with the raw frame).
+    (protomq ``decodeByTopic`` output merged with the raw frame). A reply is an
+    error when :func:`reply_error` says so (v2 ``ws.error``, v1 failed
+    ``DisplayResponse`` / ``I2CResponse``); its frame gets ``"error_reason"``.
     """
     echo: dict[str, Any] | None = None
     broker_other: list[dict[str, Any]] = []
@@ -230,9 +270,9 @@ def summarize_echo(
         topic = frame.get("topic", "")
         if is_reply(topic):
             replies.append(frame)
-            body = frame.get("json") or {}
-            if isinstance(body, dict) and "error" in body:
-                errors.append(frame)
+            why = reply_error(frame.get("json"))
+            if why:
+                errors.append({**frame, "error_reason": why})
         elif echo is None and topic == sent_topic and frame.get("hex") == sent_hex:
             echo = frame
         else:
@@ -286,6 +326,12 @@ def build_send_stage(
     params: dict[str, Any] = {}
     preview: dict[str, Any] = {}
     if generic:
+        if proto or api:
+            raise ValueError(
+                "proto / api select a display builder layout; a generic send takes its "
+                "API from message_type (ws.* = v2, wippersnapper.* = v1) and its protos "
+                "from protobuf_ref"
+            )
         if not message_type or not _TYPE_NAME.fullmatch(message_type):
             raise ValueError(
                 "message_type must be a fully-qualified protobuf message name, e.g. "

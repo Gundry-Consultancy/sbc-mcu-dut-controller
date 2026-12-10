@@ -137,7 +137,8 @@ Protobuf#247 = `api-v2` `7e536f8`), `alpha.5` (#246 head `0b22433`), or `v1`
   `brightness` / `alignment` (LED backpack). alpha.6 sends `hide_status_bar`
   only when `status_bar: false`.
 - Write / Remove / Modify: the **same** `spi` / `i2c` block as the Add (the
-  firmware finds the display by descriptor; SPI needs `pin_cs`), plus `message`.
+  firmware finds an SPI display by `pin_cs`; a display added without CS is
+  written / removed without CS), plus `message`. v1 SPI pins are `"D<n>"`.
 - `echo: true` on the stage logs the broker's decoded view
   (`PROTO_ECHO`, `PROTO_SEND_VERDICT`) and saves `proto-echo.jsonl`. A v2
   display gets no D2B ack; a `ws.error` reply fails the stage.
