@@ -1279,3 +1279,14 @@ async def test_node_back_after_recovery_cycle_continues_the_ladder(monkeypatch) 
         await bs._stage_enter_bootloader({"type": "enter_bootloader", "node_wait_s": 2}, ctx)
     assert "reset" in flasher.calls  # the reset rung ran once the node was back
 
+
+@pytest.mark.asyncio
+async def test_launch_protomq_without_an_mqtt_port_fails_the_stage() -> None:
+    """A-4 / #21: a broker that announced no MQTT port fails launch_protomq itself."""
+    from hil_controller.adapters.bench_stages import _stage_launch_protomq
+
+    ctx = _ctx(_transport())
+    ctx.launch_protomq = AsyncMock(return_value=("192.168.1.169", 0))
+    with pytest.raises(StageError, match="no MQTT port"):
+        await _stage_launch_protomq({"type": "launch_protomq"}, ctx)
+    assert not ctx.protomq_port

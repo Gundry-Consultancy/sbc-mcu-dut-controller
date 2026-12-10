@@ -2675,6 +2675,14 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
         ctx.log_line(f"protomq already up on {ctx.protomq_host}:{ctx.protomq_port}; skipping")
         return
     host, port = await ctx.launch_protomq()
+    if not port:
+        # A broker that never announced (bound) its MQTT port must fail HERE, not
+        # later in write_secrets_msc with a port-0 secrets file (#21: two
+        # brokers on the fixed protoMQ ports collide).
+        raise StageError(
+            "launch_protomq: the broker reported no MQTT port (bind failed? another "
+            "protoMQ on the same ports?); see protomq.log"
+        )
     ctx.protomq_host, ctx.protomq_port = host, int(port)
     ctx.reset_since_broker = False
     if stage.get("record_checkins", True) and ctx.checkin_recorder is None:
@@ -4781,6 +4789,44 @@ async def _send_with_echo(
     return resp
 
 
+def _camera_exposure_log_line(headers: Any, exposure_us: int, gain: float) -> str:
+    """Log line for what the camera-server applied to a manual full-res still.
+
+    The camera-server (tools/camera-server, PR #58) reports ``X-Exposure-Us``,
+    ``X-Analogue-Gain`` and ``X-Manual-Exposure-Verified`` on a manual
+    ``?full=1&exposure=..`` still, and returns 503 instead of an auto-exposed
+    frame. A host still running the older server sends none of them and may
+    hand back an auto-exposed frame silently, so flag that as a WARNING; a
+    current server on a backend without manual stills (v4l2) falls back to the
+    warm frame with no headers too. Any verified value other than ``true`` is
+    also a WARNING.
+    """
+    applied = headers.get("X-Exposure-Us")
+    applied_gain = headers.get("X-Analogue-Gain")
+    verified = headers.get("X-Manual-Exposure-Verified")
+    if applied is None or verified is None:
+        return (
+            f"capture_display: WARNING camera did not report the applied exposure "
+            f"(requested exposure_us={exposure_us} gain={gain}; missing "
+            f"X-Exposure-Us/X-Manual-Exposure-Verified) and may have returned an "
+            f"auto-exposed frame. Either the camera-server on this host predates "
+            f"manual-exposure verification (redeploy it: scripts/deploy-camera-server.sh), "
+            f"or its camera backend cannot take manual full-res stills (e.g. v4l2) and "
+            f"served the warm frame instead."
+        )
+    if str(verified).strip().lower() != "true":
+        return (
+            f"capture_display: WARNING camera reported X-Manual-Exposure-Verified={verified}: "
+            f"the requested manual exposure was not confirmed applied "
+            f"(applied exposure_us={applied} gain={applied_gain}; requested "
+            f"exposure_us={exposure_us} gain={gain}); the frame may be auto-exposed."
+        )
+    return (
+        f"capture_display: camera applied exposure_us={applied} gain={applied_gain} "
+        f"verified={verified} (requested exposure_us={exposure_us} gain={gain})"
+    )
+
+
 async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> None:
     """Capture a camera proof of the DUT panel and write it for harvesting.
 
@@ -4839,6 +4885,7 @@ async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> No
     async with httpx.AsyncClient(timeout=40.0) as c:
         r = await c.get(url)
         r.raise_for_status()
+    ctx.log_line(_camera_exposure_log_line(r.headers, exposure, gain))
     im = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
     if im is None:
         raise StageError("capture_display: could not decode camera frame")
@@ -5811,6 +5858,15 @@ RP2_FLASH_STAGES: list[dict[str, Any]] = [
 ]
 
 
+#: Espressif parts whose names contain "pico": the TinyPICO boards and the
+#: ESP32-PICO-D4 / -V3 system-in-package modules.
+_ESPRESSIF_PICO = re.compile(r"tinypico|esp32|esp8266|\bpico-(?:d4|v3)")
+#: Raspberry Pi RP2 hints: the chip names, arduino-pico targets (rpipico,
+#: rpipicow, rpipico2w) and "pico" as a whole word ("Pico W", "Pico 2",
+#: mcu-pico-w-..., and the run-together PicoW / pico2w), never inside another word.
+_RP2_HINT = re.compile(r"rp2040|rp2350|rpipico|(?<![a-z0-9])pico(?:2?w)?(?![a-z])")
+
+
 def _is_rp2(device: dict[str, Any]) -> bool:
     flasher = str(device.get("flasher") or "").strip().lower()
     if flasher == "picotool":
@@ -5818,9 +5874,9 @@ def _is_rp2(device: dict[str, Any]) -> bool:
     if flasher:
         return False  # an explicit non-picotool flasher wins over name hints
     text = " ".join(str(device.get(k) or "") for k in ("build_target", "model", "id")).lower()
-    if "esp32" in text or "esp8266" in text:
-        return False  # ESP32-PICO-D4 / TinyPICO are Espressif, not RP2
-    return any(tag in text for tag in ("rp2040", "rp2350", "pico"))
+    if _ESPRESSIF_PICO.search(text):
+        return False  # TinyPICO / ESP32-PICO-D4 are Espressif, not RP2
+    return bool(_RP2_HINT.search(text))
 
 
 def default_stages_for(device: dict[str, Any] | None) -> list[dict[str, Any]]:
