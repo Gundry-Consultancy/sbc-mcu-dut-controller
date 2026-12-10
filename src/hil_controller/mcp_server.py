@@ -214,6 +214,10 @@ FIRMWARE_CHUNK_MAX = 2 * 1024 * 1024
 FIRMWARE_UPLOAD_MAX = 32 * 1024 * 1024
 #: An unfinished chunked upload is dropped after this many seconds.
 FIRMWARE_UPLOAD_TTL_S = 1800
+#: Unfinished chunked uploads held at once, and the bytes they may hold in
+#: total (they live in this process's memory until the final chunk).
+FIRMWARE_UPLOADS_MAX = 4
+FIRMWARE_UPLOADS_TOTAL_MAX = 64 * 1024 * 1024
 _FIRMWARE_NAME = re.compile(r"[A-Za-z0-9_.-]+\.(bin|uf2|hex)")
 _UPLOAD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -398,19 +402,32 @@ def create_server(
             raise ValueError("upload_id must be 1-64 characters of [A-Za-z0-9_-]")
         if final and not _FIRMWARE_NAME.fullmatch(filename):
             raise ValueError("Use a simple .bin, .uf2, or .hex filename")
-        state = uploads.setdefault(upload_id, {"parts": [], "size": 0, "t": now})
-        if index != len(state["parts"]):
-            expected = len(state["parts"])
+        state = uploads.get(upload_id)
+        expected = len(state["parts"]) if state else 0
+        if index != expected:
             raise ValueError(f"chunk {index} out of order; expected index {expected}")
+        if state is None and len(uploads) >= FIRMWARE_UPLOADS_MAX:
+            raise ValueError(
+                f"{FIRMWARE_UPLOADS_MAX} chunked uploads are already in progress; "
+                "finish one (or wait for it to expire) first"
+            )
         try:
             chunk = base64.b64decode(content_base64, validate=True)
         except (ValueError, binascii.Error):
             raise ValueError("Chunk content must be valid base64") from None
         if not chunk or len(chunk) > FIRMWARE_CHUNK_MAX:
             raise ValueError("Each chunk must be nonempty and at most 2 MiB")
-        if state["size"] + len(chunk) > FIRMWARE_UPLOAD_MAX:
+        if state is not None and state["size"] + len(chunk) > FIRMWARE_UPLOAD_MAX:
             uploads.pop(upload_id, None)
             raise ValueError("Firmware exceeds the 32 MiB chunked upload limit")
+        held = sum(v["size"] for v in uploads.values())
+        if held + len(chunk) > FIRMWARE_UPLOADS_TOTAL_MAX:
+            raise ValueError(
+                "Too much unfinished chunked upload data is held on this server; "
+                "finish or abandon other uploads first"
+            )
+        if state is None:
+            state = uploads[upload_id] = {"parts": [], "size": 0, "t": now}
         state["parts"].append(chunk)
         state["size"] += len(chunk)
         state["t"] = now
@@ -432,6 +449,8 @@ def create_server(
             offered by a stdio MCP server, which runs on your own machine.
             """
             src = Path(path).expanduser()
+            if src.suffix.lower() not in (".bin", ".uf2", ".hex"):
+                raise ValueError("Only a .bin, .uf2 or .hex file can be uploaded")
             name = filename or src.name
             if not _FIRMWARE_NAME.fullmatch(name):
                 raise ValueError("Use a simple .bin, .uf2, or .hex filename")

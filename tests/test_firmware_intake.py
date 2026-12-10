@@ -205,3 +205,120 @@ async def test_firmware_bench_resolves_an_artifact(tmp_path: Path, monkeypatch) 
     remote = await a._stage_firmware(PurePosixPath("/tmp/hil/job-1"))
     assert seen and seen[0]["artifact"] == ART
     assert str(remote).endswith("firmware.bin")
+
+
+# --------------------------------------------------------------------------- #
+# Review fixes: token scope, repo allowlist, upload caps
+# --------------------------------------------------------------------------- #
+@respx.mock
+async def test_fetch_token_is_never_sent_to_a_non_github_host(tmp_path: Path) -> None:
+    route = respx.get("https://evil.example/fw.bin").mock(
+        return_value=httpx.Response(200, content=IMAGE))
+    lines: list[str] = []
+    await ff.resolve_firmware_local(
+        {"url": "https://evil.example/fw.bin"}, dest_dir=tmp_path, token="ghs_secret",
+        on_line=lines.append,
+    )
+    assert "authorization" not in route.calls[0].request.headers
+    assert any("token=no" in ln for ln in lines)
+
+
+@respx.mock
+async def test_fetch_token_only_for_allowlisted_github_repos(tmp_path: Path) -> None:
+    other = "https://api.github.com/repos/someone/private-thing/actions/artifacts/1/zip"
+    r_other = respx.get(other).mock(return_value=httpx.Response(200, content=_zip({
+        "a.combined.bin": IMAGE})))
+    await ff.resolve_firmware_local({"url": other}, dest_dir=tmp_path, token="ghs_secret")
+    assert "authorization" not in r_other.calls[0].request.headers
+    r_ok = respx.get(ZIP_URL).mock(return_value=httpx.Response(200, content=_zip({
+        "a.combined.bin": IMAGE})))
+    await ff.resolve_firmware_local({"url": ZIP_URL}, dest_dir=tmp_path, token="ghs_secret")
+    assert r_ok.calls[0].request.headers["authorization"] == "Bearer ghs_secret"
+
+
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("https://api.github.com/repos/adafruit/Adafruit_Wippersnapper_Arduino/x", True),
+        ("https://API.GITHUB.COM/repos/gundry-consultancy/anything/x", True),
+        ("https://raw.githubusercontent.com/Gundry-Consultancy/r/main/fw.bin", True),
+        ("http://api.github.com/repos/adafruit/Adafruit_Wippersnapper_Arduino/x", False),
+        ("https://api.github.com:8443/repos/adafruit/Adafruit_Wippersnapper_Arduino/x", False),
+        ("https://u:p@api.github.com/repos/adafruit/Adafruit_Wippersnapper_Arduino/x", False),
+        ("https://api.github.com/repos/adafruit/Adafruit_CircuitPython/x", False),
+        ("https://api.github.com/user", False),
+        ("https://objects.githubusercontent.com/github-production-release-asset/1/2", False),
+        ("https://raw.githubusercontent.com.evil.example/adafruit/x/fw.bin", False),
+        ("https://github.com/adafruit/Adafruit_Wippersnapper_Arduino/releases/x.bin", False),
+        ("https://api.github.com/repos/../../x", False),
+    ],
+)
+def test_token_for_url(url: str, sent: bool) -> None:
+    assert (ff.token_for_url(url, "t") == "t") is sent
+    assert ff.token_for_url(url, None) is None
+
+
+def test_artifact_repo_allowlist(monkeypatch) -> None:
+    monkeypatch.delenv("HIL_FIRMWARE_FETCH_REPOS", raising=False)
+    with pytest.raises(ff.FirmwareFetchError, match="not allowed .*HIL_FIRMWARE_FETCH_REPOS"):
+        ff.validate_artifact_spec({**ART, "repo": "someone/private"})
+    assert ff.validate_artifact_spec({**ART, "repo": "gundry-consultancy/x"})
+    with pytest.raises(ff.FirmwareFetchError, match="owner/name"):
+        ff.validate_artifact_spec({**ART, "repo": "../.."})
+    monkeypatch.setenv("HIL_FIRMWARE_FETCH_REPOS", "someone/*")
+    assert ff.validate_artifact_spec({**ART, "repo": "someone/private"})
+    with pytest.raises(ff.FirmwareFetchError, match="not allowed"):
+        ff.validate_artifact_spec(ART)
+
+
+async def test_artifact_and_url_together_are_refused(tmp_path: Path, authed_client) -> None:
+    with pytest.raises(ff.FirmwareFetchError, match="not both"):
+        await ff.resolve_firmware_local(
+            {"artifact": ART, "url": "https://evil.example/fw.bin"}, dest_dir=tmp_path, token="t")
+    body = {
+        "target": {"device": {"id": "dut"}, "pool": "public"},
+        "script": "firmware-bench",
+        "params": {"firmware": {"artifact": ART, "url": "https://evil.example/fw.bin"}},
+    }
+    r = await authed_client.post("/v1/jobs", json=body)
+    assert r.status_code == 422 and "not both" in r.text
+
+
+async def test_chunked_upload_caps(monkeypatch) -> None:
+    from hil_controller import mcp_server
+
+    received: list = []
+    one = base64.b64encode(b"x" * 1024).decode()
+    async with create_connected_server_and_client_session(_server(received)) as session:
+        # a wrong first index leaves no entry behind
+        bad = await session.call_tool("upload_firmware_chunk", {
+            "upload_id": "ghost", "index": 3, "content_base64": one})
+        assert bad.isError and "expected index 0" in bad.content[0].text
+        for i in range(mcp_server.FIRMWARE_UPLOADS_MAX):
+            r = await session.call_tool("upload_firmware_chunk", {
+                "upload_id": f"u{i}", "index": 0, "content_base64": one})
+            assert not r.isError, r.content
+        full = await session.call_tool("upload_firmware_chunk", {
+            "upload_id": "one-too-many", "index": 0, "content_base64": one})
+        assert full.isError and "already in progress" in full.content[0].text
+        # finishing one frees a slot
+        done = await session.call_tool("upload_firmware_chunk", {
+            "upload_id": "u0", "index": 1, "content_base64": one, "final": True,
+            "filename": "a.bin"})
+        assert not done.isError, done.content
+        monkeypatch.setattr(mcp_server, "FIRMWARE_UPLOADS_TOTAL_MAX", 3 * 1024)
+        over = await session.call_tool("upload_firmware_chunk", {
+            "upload_id": "u1", "index": 1, "content_base64": one})
+        assert over.isError and "Too much unfinished" in over.content[0].text
+    assert len(received) == 1
+
+
+async def test_file_upload_needs_a_firmware_source_suffix(tmp_path: Path) -> None:
+    secret = tmp_path / "id_rsa"
+    secret.write_bytes(b"not firmware")
+    async with create_connected_server_and_client_session(
+        _server([], local_files=True)
+    ) as session:
+        r = await session.call_tool(
+            "upload_firmware_file", {"path": str(secret), "filename": "x.bin"})
+        assert r.isError and ".bin, .uf2 or .hex" in r.content[0].text

@@ -68,7 +68,8 @@ GET  /v1/targets                                  → what can run right now
 POST /v1/firmware?filename=fw.combined.bin        → { path, sha256, … }   (raw body = the .bin)
    … or skip the upload: params.firmware = {"artifact": {"repo": "owner/name", "run_id": N,
        "name": "<artifact>"}, "member": "*combined.bin", "sha256"?: "…"}
-       (the controller fetches CI's artifact itself with HIL_FIRMWARE_FETCH_TOKEN)
+       (the controller fetches CI's artifact itself with HIL_FIRMWARE_FETCH_TOKEN;
+       repo must match HIL_FIRMWARE_FETCH_REPOS, see docs/api.md)
 POST /v1/jobs                                     → 202 { id }
 GET  /v1/jobs/{id}/wait?since=N&timeout=10        → { events, next_since, state }
 GET  /v1/jobs/{id}/assets                         → { assets: [serial.log, protomq.log, …] }

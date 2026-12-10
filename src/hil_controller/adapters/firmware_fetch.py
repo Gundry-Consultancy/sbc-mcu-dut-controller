@@ -28,6 +28,7 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -46,6 +47,79 @@ class FirmwareFetchError(RuntimeError):
 GITHUB_API = "https://api.github.com"
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
+#: Repos ``HIL_FIRMWARE_FETCH_TOKEN`` may be used for (artifact lookups and
+#: token-bearing downloads) when ``HIL_FIRMWARE_FETCH_REPOS`` is unset: a
+#: comma-separated list of ``owner/name`` globs, matched case-insensitively.
+DEFAULT_FETCH_REPOS = (
+    "Gundry-Consultancy/*",
+    "adafruit/Adafruit_Wippersnapper_Arduino",
+    "adafruit/Adafruit_Wippersnapper_Python",
+)
+#: Largest zip / file download and largest extracted firmware member.
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_MEMBER_BYTES = 64 * 1024 * 1024
+
+
+def allowed_fetch_repos() -> list[str]:
+    """``HIL_FIRMWARE_FETCH_REPOS`` (comma-separated globs), else the defaults."""
+    raw = os.environ.get("HIL_FIRMWARE_FETCH_REPOS", "")
+    pats = [p.strip() for p in raw.split(",") if p.strip()]
+    return pats or list(DEFAULT_FETCH_REPOS)
+
+
+def repo_allowed(repo: str, patterns: list[str] | None = None) -> bool:
+    """True when *repo* (``owner/name``) matches an allowed glob (any case)."""
+    r = repo.lower()
+    pats = allowed_fetch_repos() if patterns is None else patterns
+    return any(fnmatch.fnmatchcase(r, p.lower()) for p in pats)
+
+
+def _valid_repo(repo: str) -> bool:
+    if not _REPO_RE.fullmatch(repo):
+        return False
+    return all(seg.strip(".") for seg in repo.split("/"))  # no ".", "..", "..."
+
+
+def _repo_from_url(url: str) -> str | None:
+    """The ``owner/name`` a GitHub URL belongs to, or None.
+
+    Only ``https://api.github.com/repos/<owner>/<name>/...`` and
+    ``https://raw.githubusercontent.com/<owner>/<name>/...`` name a repo; any
+    other host, scheme, port or userinfo (and GitHub URLs whose path carries no
+    repo, e.g. release-asset blobs) gives None."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password:
+        return None
+    host = (parts.hostname or "").lower()
+    segs = [s for s in parts.path.split("/") if s]
+    if host == "api.github.com" and len(segs) >= 3 and segs[0] == "repos":
+        repo = f"{segs[1]}/{segs[2]}"
+    elif host == "raw.githubusercontent.com" and len(segs) >= 2:
+        repo = f"{segs[0]}/{segs[1]}"
+    else:
+        return None
+    return repo if _valid_repo(repo) else None
+
+
+def token_for_url(url: str, token: str | None) -> str | None:
+    """*token* if it may be sent to *url*, else None.
+
+    ``HIL_FIRMWARE_FETCH_TOKEN`` only ever goes to GitHub (``api.github.com`` /
+    ``raw.githubusercontent.com`` over https) and only for a repo on
+    :func:`allowed_fetch_repos`. A job's ``params.firmware.url`` pointing at any
+    other host is fetched without it, so a job submitter can't capture the
+    token or read another repo's private artifacts with it."""
+    if not token:
+        return None
+    repo = _repo_from_url(url)
+    if repo is None or not repo_allowed(repo):
+        return None
+    return token
+
 
 def validate_artifact_spec(spec: Any) -> dict[str, Any]:
     """Check ``params.firmware.artifact``; return it normalised.
@@ -59,8 +133,13 @@ def validate_artifact_spec(spec: Any) -> dict[str, Any]:
     if unknown:
         raise FirmwareFetchError(f"firmware.artifact: unknown key(s) {sorted(unknown)}")
     repo = str(spec.get("repo") or "")
-    if not _REPO_RE.fullmatch(repo):
+    if not _valid_repo(repo):
         raise FirmwareFetchError("firmware.artifact.repo must be 'owner/name'")
+    if not repo_allowed(repo):
+        raise FirmwareFetchError(
+            f"firmware.artifact.repo {repo!r} is not allowed on this controller "
+            "(HIL_FIRMWARE_FETCH_REPOS)"
+        )
     run_id = spec.get("run_id")
     if isinstance(run_id, str) and run_id.isdigit():
         run_id = int(run_id)
@@ -135,18 +214,27 @@ async def download_to(
 ) -> str:
     """Download ``url`` to ``dest`` (streaming), optionally verifying ``sha256``.
 
-    A ``token`` is sent as ``Authorization: Bearer`` for private asset URLs.
-    Raises :class:`FirmwareFetchError` on HTTP error or digest mismatch.
+    A ``token`` is sent as ``Authorization: Bearer`` only where
+    :func:`token_for_url` allows it (GitHub, allowed repos); httpx drops it on a
+    cross-origin redirect. Raises :class:`FirmwareFetchError` on HTTP error,
+    a download over :data:`MAX_DOWNLOAD_BYTES`, or a digest mismatch.
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    token = token_for_url(url, token)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
             async with http.stream("GET", url, headers=headers) as r:
                 r.raise_for_status()
+                size = 0
                 with open(dest, "wb") as f:
                     async for chunk in r.aiter_bytes(1 << 20):
+                        size += len(chunk)
+                        if size > MAX_DOWNLOAD_BYTES:
+                            raise FirmwareFetchError(
+                                f"download from {url} exceeds {MAX_DOWNLOAD_BYTES} bytes"
+                            )
                         f.write(chunk)
     except httpx.HTTPError as exc:
         raise FirmwareFetchError(f"download failed for {url}: {exc}") from exc
@@ -185,7 +273,8 @@ async def _extract_zip_member(
     its size + sha256. ``sha256`` (when given) verifies the EXTRACTED MEMBER (the
     firmware bytes — stable), not the zip."""
     zip_dest = Path(dest_dir) / f"artifact-{uuid.uuid4().hex}.zip"
-    log_fn(f"firmware: downloading zip {url} (token={'yes' if token else 'no'})")
+    sent = token_for_url(url, token)
+    log_fn(f"firmware: downloading zip {url} (token={'yes' if sent else 'no'})")
     await download_to(url, zip_dest, token=token)
     zip_sha = _sha256_file(zip_dest)
     log_fn(
@@ -210,6 +299,10 @@ async def _extract_zip_member(
                 f"{matches}; using {matches[0]}"
             )
         chosen = matches[0]
+        if zf.getinfo(chosen).file_size > MAX_MEMBER_BYTES:
+            raise FirmwareFetchError(
+                f"zip member {chosen!r} is larger than {MAX_MEMBER_BYTES} bytes"
+            )
         data = zf.read(chosen)
     out = Path(dest_dir) / os.path.basename(chosen)
     out.write_bytes(data)
@@ -261,13 +354,15 @@ async def resolve_firmware_local(
     Every download/extract/verify step is logged through *on_line* so nothing is
     hidden. Raises :class:`FirmwareFetchError` if nothing is usable."""
     log_fn = on_line or (lambda _m: None)
-    if fw.get("artifact") and not fw.get("url"):
+    if fw.get("artifact") and fw.get("url"):
+        raise FirmwareFetchError("firmware: set artifact or url, not both")
+    if fw.get("artifact"):
         art = validate_artifact_spec(fw["artifact"])
         log_fn(
             f"firmware: looking up artifact {art['name']!r} of {art['repo']} run "
             f"{art['run_id']} (token={'yes' if token else 'no'})"
         )
-        fw = {**fw, "url": await resolve_artifact_url(art, token=token), "zip": True}
+        fw = {**fw, "url": await resolve_artifact_url(art, token=token)}
         log_fn(f"firmware: artifact zip {fw['url']}")
     path = fw.get("path")
     if path:
@@ -291,7 +386,8 @@ async def resolve_firmware_local(
             )
         name = url.rstrip("/").rsplit("/", 1)[-1] or f"firmware-{uuid.uuid4().hex}.bin"
         dest = Path(dest_dir) / name
-        log_fn(f"firmware: downloading {url} → {name} (token={'yes' if token else 'no'})")
+        sent = token_for_url(url, token)
+        log_fn(f"firmware: downloading {url} → {name} (token={'yes' if sent else 'no'})")
         out = await download_to(url, dest, sha256=fw.get("sha256"), token=token)
         log_fn(
             f"firmware: downloaded {name} ({Path(out).stat().st_size} bytes) "

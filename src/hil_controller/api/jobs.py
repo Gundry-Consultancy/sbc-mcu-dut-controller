@@ -163,6 +163,8 @@ async def submit_job(request: Request, body: JobRequest, _auth: Auth) -> JobSubm
         )
 
         try:
+            if firmware.get("url"):
+                raise FirmwareFetchError("firmware: set artifact or url, not both")
             validate_artifact_spec(firmware["artifact"])
         except FirmwareFetchError as exc:
             raise HTTPException(status_code=422, detail=f"params.{exc}") from exc
