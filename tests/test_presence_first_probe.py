@@ -619,3 +619,41 @@ async def test_dmesg_count_with_busid_mixes_own_and_host_wide_lines() -> None:
     )
     assert await host_recovery.dmesg_usb_error_count(ssh, busid="1-1.2") == 2
     assert await host_recovery.dmesg_usb_error_count(ssh) == 3
+
+
+class _DmesgOnly:
+    """Returns a fixed stdout for the dmesg command (uptime line included)."""
+
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+        self.cmds: list[Any] = []
+
+    async def exec(self, argv: list[str], **_kw: Any) -> Any:
+        from types import SimpleNamespace
+
+        self.cmds.append(argv)
+        return SimpleNamespace(exit_status=0, stdout=self.stdout, stderr="")
+
+
+async def test_dmesg_count_ignores_errors_older_than_the_window() -> None:
+    """Review follow-up (#62): an old host-wide FSM line no longer counts once
+    it is outside the time window; a recent one still does."""
+    old = "[  100.000000] dwc_otg 3f980000.usb: Timed out waiting for FSM\n"
+    new = "[ 4990.000000] usb 1-1.2: device descriptor read/64, error -71\n"
+    ssh = _DmesgOnly("uptime=5000.00\n" + old + new)
+    assert await host_recovery.dmesg_usb_error_count(ssh, busid="1-1.2") == 1
+    assert await host_recovery.dmesg_usb_error_count(ssh) == 1
+    # window_s=None keeps the old untimed tail
+    assert await host_recovery.dmesg_usb_error_count(ssh, window_s=None) == 2
+    assert "/proc/uptime" in ssh.cmds[0][-1]
+
+
+async def test_dmesg_count_without_uptime_or_timestamps_is_untimed() -> None:
+    """No readable uptime, or lines without a timestamp: nothing is filtered."""
+    lines = (
+        "[  100.000000] dwc_otg 3f980000.usb: Timed out waiting for FSM\n"
+        "usb 1-1.2: device descriptor read/64, error -71\n"
+    )
+    assert await host_recovery.dmesg_usb_error_count(_DmesgOnly("uptime=\n" + lines)) == 2
+    no_ts = "uptime=5000.0\nusb 1-1.2: device descriptor read/64, error -71\n"
+    assert await host_recovery.dmesg_usb_error_count(_DmesgOnly(no_ts)) == 1
