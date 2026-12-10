@@ -35,7 +35,11 @@ from backends import picamera2_backend  # noqa: E402
 from backends.base import FrameConfig, ManualExposureNotApplied  # noqa: E402
 from backends.picamera2_backend import Picamera2Backend  # noqa: E402
 from illuminators import NullIlluminator  # noqa: E402
-from server import SnapshotHandler, manual_controls_from_query  # noqa: E402
+from server import (  # noqa: E402
+    MAX_EXPOSURE_US,
+    SnapshotHandler,
+    manual_controls_from_query,
+)
 
 SENSOR = (4656, 3496)
 WARM = (2328, 1748)
@@ -79,7 +83,13 @@ class _FakeRequest:
 class FakePicamera2:
     """Stateful stand-in for a Picamera2 handle on an imx519."""
 
-    def __init__(self, *, libcamera_modes: bool = False, ignore_manual: bool = False):
+    def __init__(
+        self,
+        *,
+        libcamera_modes: bool = False,
+        ae_wrapper: bool = False,
+        ignore_manual: bool = False,
+    ):
         self.sensor_resolution = SENSOR
         self.sensor_modes = [
             {"size": (1280, 720), "crop_limits": (1048, 1042, 2560, 1440)},
@@ -95,10 +105,14 @@ class FakePicamera2:
             "AnalogueGain": (1.0, 16.0, 1.0),
             "FrameDurationLimits": (100, 1_000_000_000, 33_333),
         }
-        if libcamera_modes:  # libcamera >= 0.5: AeEnable is gone
+        # libcamera >= 0.5 adds ExposureTimeMode / AnalogueGainMode. The Pi
+        # build still advertises AeEnable as a wrapper over them
+        # (ae_wrapper=True, the real 0.5 case); libcamera_modes alone models a
+        # build that drops it.
+        if libcamera_modes:
             self.camera_controls["ExposureTimeMode"] = (0, 1, 0)
             self.camera_controls["AnalogueGainMode"] = (0, 1, 0)
-        else:
+        if ae_wrapper or not libcamera_modes:
             self.camera_controls["AeEnable"] = (False, True, True)
         self.ignore_manual = ignore_manual
         self.options: dict = {}
@@ -182,10 +196,12 @@ class FakePicamera2:
         self.sent_controls.append(dict(ctrls))
         if self.ignore_manual:
             return
-        if "AeEnable" in ctrls:
-            self.manual = not ctrls["AeEnable"]
+        # The IPA handles the mode controls first; ExposureTime/AnalogueGain
+        # are ignored while the matching mode is Auto.
         if "ExposureTimeMode" in ctrls:
             self.manual = ctrls["ExposureTimeMode"] == 1
+        elif "AeEnable" in ctrls:
+            self.manual = not ctrls["AeEnable"]
         if "ExposureTime" in ctrls:
             self.fixed_exposure = int(ctrls["ExposureTime"])
         if "AnalogueGain" in ctrls:
@@ -315,6 +331,59 @@ def test_libcamera_0_5_modes_are_used_instead_of_aeenable():
     assert (warm["ExposureTime"], warm["AnalogueGain"]) == AE_VIDEO
 
 
+def test_libcamera_0_5_with_aeenable_wrapper_sends_both_consistently():
+    """Real libcamera 0.5 on the Pi: AeEnable still advertised next to the modes."""
+    cam = FakePicamera2(libcamera_modes=True, ae_wrapper=True)
+    backend = _backend(cam)
+    jpeg, info = backend.capture_full(MANUAL)
+    assert _decode(jpeg)["ExposureTime"] == pytest.approx(1500, abs=10)
+    assert info["verified"] is True
+    still_controls = next(c for c in cam.sent_controls if "ExposureTime" in c)
+    assert still_controls["ExposureTimeMode"] == 1
+    assert still_controls["AnalogueGainMode"] == 1
+    assert still_controls["AeEnable"] is False
+    restore = cam.sent_controls[-1]
+    assert restore["ExposureTimeMode"] == 0 and restore["AeEnable"] is True
+    for _ in range(SET_CONTROLS_DELAY + 3):
+        warm = _decode(backend._grab_jpeg())
+    assert (warm["ExposureTime"], warm["AnalogueGain"]) == AE_VIDEO
+
+
+def test_non_finite_metadata_or_request_never_verifies():
+    nan, inf = float("nan"), float("inf")
+    match = picamera2_backend._manual_matches
+    assert match({"ExposureTime": 1495, "AnalogueGain": 1.0}, 1500, 1.0)
+    assert not match({"ExposureTime": 1495, "AnalogueGain": nan}, 1500, 1.0)
+    assert not match({"ExposureTime": 1495, "AnalogueGain": 1.0}, 1500, nan)
+    assert not match({"ExposureTime": inf, "AnalogueGain": 1.0}, 1500, 1.0)
+
+
+def test_get_lens_does_not_block_behind_a_held_camera():
+    cam = FakePicamera2()
+    backend = _backend(cam)
+    first = backend.get_lens()
+    assert first["busy"] is False and first["position"] == 1.0
+    backend.lens_probe_lock_timeout_s = 0.05
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with backend._cam_lock:
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    held.wait(5)
+    try:
+        lens = backend.get_lens()
+    finally:
+        release.set()
+        t.join(5)
+    assert lens["busy"] is True
+    assert lens["position"] == 1.0  # last known, not None
+    assert backend.get_lens()["busy"] is False
+
+
 def test_sensor_that_never_applies_manual_raises_and_restores_video():
     cam = FakePicamera2(ignore_manual=True)
     backend = _backend(cam)
@@ -368,9 +437,23 @@ def test_manual_controls_from_query():
         "ExposureTime": 32000,
         "AnalogueGain": 3.0,
     }
-    for bad in ({"exposure": ["fast"]}, {"exposure": ["-5"]}, {"exposure": ["10"], "gain": ["0"]}):
+    for bad in (
+        {"exposure": ["fast"]},
+        {"exposure": ["-5"]},
+        {"exposure": ["10"], "gain": ["0"]},
+        {"exposure": ["inf"]},
+        {"exposure": ["1e400"]},
+        {"exposure": ["nan"]},
+        {"exposure": ["1500"], "gain": ["nan"]},
+        {"exposure": ["1500"], "gain": ["inf"]},
+        {"exposure": [str(MAX_EXPOSURE_US + 1)]},
+        {"exposure": ["60000000"]},
+    ):
         with pytest.raises(ValueError):
             manual_controls_from_query(bad)
+    assert manual_controls_from_query({"exposure": [str(MAX_EXPOSURE_US)]})["ExposureTime"] == (
+        MAX_EXPOSURE_US
+    )
 
 
 @pytest.fixture
@@ -413,6 +496,17 @@ def test_http_full_bad_exposure_is_400(picam_server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/?full=1&exposure=abc", timeout=5)
     assert exc.value.code == 400
+
+
+@pytest.mark.parametrize(
+    "query", ["exposure=inf", "exposure=1e400", "exposure=1500&gain=nan", "exposure=60000000"]
+)
+def test_http_full_out_of_range_or_non_finite_is_400(picam_server, query):
+    port, cam = picam_server
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/?full=1&{query}", timeout=5)
+    assert exc.value.code == 400
+    assert cam.config["use_case"] == "video"  # the camera was never touched
 
 
 def test_http_full_auto_has_no_verified_header(picam_server):

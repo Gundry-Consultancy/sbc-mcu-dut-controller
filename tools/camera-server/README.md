@@ -113,6 +113,12 @@ stretches the still to ~250 ms / gain 6 for the dark box). Pass
 `GET /?full=1&exposure=<microseconds>&gain=<analogue>` to pin manual sensor
 controls for that one still (`gain` defaults to 1.0).
 
+`exposure` must be a finite number in `(0, 2000000]` microseconds (2 s,
+`MAX_EXPOSURE_US` in `server.py`) and `gain` a finite positive number;
+anything else returns **400**. The cap exists because a manual still holds
+the camera for roughly four frames of the exposure: the warm `/` stream
+stops meanwhile, and the controller's `capture_display` gives up after 40 s.
+
 How the server applies it (picamera2 backend):
 
 - The controls go into the **still configuration**, so libcamera applies them
@@ -131,13 +137,19 @@ How the server applies it (picamera2 backend):
 - On the way back to the warm pipeline, **auto-exposure is switched back on
   explicitly**. The Pi IPA keeps AGC state across `configure()`, so without
   this a manual still leaves the warm `/` frames stuck at that exposure.
+  The AGC restarts from the manual values, so the first warm frames after a
+  still are transitional for a few hundred ms.
+- `/health` does not wait for a full-res still: while one holds the camera,
+  it reports the last-known lens position with `"lens": {..., "busy": true}`.
 
 Before 2026-12-10 the override was set *after* `start()` with a 0.6 s
 "settle", and the grabbed still was whatever frame came next. On the imx519
 (rpi-hil003) that frame was always auto-exposed (EXIF 250 ms / ISO 600 for
 200, 1500 and 100000 us requests alike), and the manual values then leaked
 into the warm frames (1495 us / ISO 100, near-black). If a still's
-`X-Exposure-Us` header is missing, the host runs pre-fix code: redeploy.
+`X-Exposure-Us` header is missing on the picamera2 backend, the host runs
+pre-fix code: redeploy. (Backends without a native-res path, e.g. v4l2,
+return the warm frame with no headers either.)
 
 Tuned values (picked against the pre-fix server, so re-check them after the
 fix is deployed):

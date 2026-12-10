@@ -6,14 +6,15 @@ without per-request AF cycles.
 from __future__ import annotations
 
 import io
+import math
 import threading
 import time
 
 from .base import Backend, BackendUnavailable, FrameConfig, ManualExposureNotApplied
 
 try:
-    from picamera2 import Picamera2  # type: ignore[import-not-found]
     from libcamera import controls  # type: ignore[import-not-found]
+    from picamera2 import Picamera2  # type: ignore[import-not-found]
     _IMPORT_ERROR: Exception | None = None
 except Exception as exc:  # noqa: BLE001
     Picamera2 = None  # type: ignore[assignment]
@@ -121,16 +122,23 @@ def _clamp_to_range(camera_controls, name: str, value, *, upper: bool = True):
 
 
 def _manual_matches(md: dict, want_exp: int | None, want_gain: float | None) -> bool:
-    """True when frame metadata ``md`` was exposed at the requested values."""
+    """True when frame metadata ``md`` was exposed at the requested values.
+
+    A non-finite request or metadata value never matches (NaN compares false
+    against any tolerance, which would otherwise read as a match).
+    """
+    for v in (want_exp, want_gain):
+        if v is not None and not math.isfinite(v):
+            return False
     if want_exp:
         got = md.get("ExposureTime")
-        if got is None:
+        if got is None or not math.isfinite(got):
             return False
         if abs(got - want_exp) > max(_EXPOSURE_REL_TOL * want_exp, _EXPOSURE_ABS_TOL_US):
             return False
     if want_gain:
         got = md.get("AnalogueGain")
-        if got is None:
+        if got is None or not math.isfinite(got):
             return False
         if abs(got - want_gain) > max(_GAIN_REL_TOL * want_gain, _GAIN_ABS_TOL):
             return False
@@ -159,6 +167,11 @@ class Picamera2Backend(Backend):
         # the requested manual exposure before giving up (seconds, on top of a
         # per-frame allowance for the exposure itself).
         self.manual_settle_timeout_s = 4.0
+        # /health must not stall behind a full-res still (seconds of lock
+        # hold): get_lens waits this long, then reports the last-known
+        # LensPosition with busy=True.
+        self.lens_probe_lock_timeout_s = 0.25
+        self._last_lens_position: float | None = None
 
     def supports_autofocus(self) -> bool:
         return True
@@ -260,16 +273,26 @@ class Picamera2Backend(Backend):
 
     def get_lens(self) -> dict:
         reported: float | None = None
+        busy = False
         if self._cam is not None:
-            try:
-                with self._cam_lock:
+            if self._cam_lock.acquire(timeout=self.lens_probe_lock_timeout_s):
+                try:
                     md = self._cam.capture_metadata()
-                reported = md.get("LensPosition")
-            except Exception:
-                reported = None
+                    reported = md.get("LensPosition")
+                    self._last_lens_position = reported
+                except Exception:
+                    reported = None
+                finally:
+                    self._cam_lock.release()
+            else:
+                # A full-res still holds the camera; don't make the health
+                # probe (3 s timeout on the controller) wait for it.
+                busy = True
+                reported = self._last_lens_position
         return {
             "mode": getattr(self, "_lens_mode", "auto"),
             "position": reported,
+            "busy": busy,
             "manual_position": getattr(self, "_manual_position", None),
             "window": getattr(self, "_af_window_norm", None),
             "af_window_px": getattr(self, "_af_window", None),

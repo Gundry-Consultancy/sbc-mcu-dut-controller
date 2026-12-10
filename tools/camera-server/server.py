@@ -6,7 +6,8 @@ Endpoints:
     GET  /?full=1     -> image/jpeg at sensor-native resolution (slow ~1-2s);
                          &exposure=<us>&gain=<x> pins manual exposure/gain for
                          that one still (self-lit panels that auto-exposure
-                         blows out or crushes). The frame is verified against
+                         blows out or crushes); exposure must be finite and
+                         <= 2 s (MAX_EXPOSURE_US), else 400. The frame is verified against
                          its metadata (503 if the sensor never applied it);
                          X-Exposure-Us / X-Analogue-Gain report what was used.
     GET  /stream      -> multipart/x-mixed-replace MJPEG stream
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -215,24 +217,39 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} - {fmt % args}", flush=True)
 
 
+# Longest manual exposure a full-res still may ask for. The capture holds the
+# camera lock for roughly 4 frames of it (plus two reconfigures), stopping the
+# warm pipeline and lens probes meanwhile, and the controller's capture_display
+# gives up after 40 s; a longer request is a typo, not a bench setting.
+MAX_EXPOSURE_US = 2_000_000
+
+
 def manual_controls_from_query(query: dict) -> dict | None:
     """``?exposure=<us>&gain=<x>`` -> a manual-exposure override, or None for AE.
 
     ``gain`` defaults to 1.0 when only ``exposure`` is given; ``gain`` alone is
     ignored (the server has never offered gain-only, keep it that way). Raises
-    ValueError for a non-numeric or non-positive value.
+    ValueError (-> HTTP 400) for a non-numeric, non-finite or non-positive
+    value, or an exposure above ``MAX_EXPOSURE_US``.
     """
     exp = (query.get("exposure") or [None])[0]
     if not exp:
         return None
     gain = (query.get("gain") or ["1.0"])[0] or "1.0"
     try:
-        exposure_us = int(float(exp))
+        exposure_f = float(exp)
         analogue_gain = float(gain)
     except ValueError:
         raise ValueError(f"exposure/gain must be numbers, got exposure={exp!r} gain={gain!r}")
+    if not (math.isfinite(exposure_f) and math.isfinite(analogue_gain)):
+        raise ValueError(f"exposure/gain must be finite, got exposure={exp!r} gain={gain!r}")
+    exposure_us = int(exposure_f)
     if exposure_us <= 0 or analogue_gain <= 0:
         raise ValueError("exposure and gain must be positive")
+    if exposure_us > MAX_EXPOSURE_US:
+        raise ValueError(
+            f"exposure {exposure_us} us is above the {MAX_EXPOSURE_US} us limit"
+        )
     return {"AeEnable": False, "ExposureTime": exposure_us, "AnalogueGain": analogue_gain}
 
 
