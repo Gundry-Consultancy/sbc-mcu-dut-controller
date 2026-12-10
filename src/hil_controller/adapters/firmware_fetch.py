@@ -9,6 +9,9 @@ bench. CI can supply that file three ways, all resolving to a local path here:
 * uploaded  — via ``POST /v1/firmware`` (see api/firmware.py), which stores the
               bytes through :func:`store_uploaded_firmware` and returns a path
               the job then passes as ``params.firmware.path``.
+* artifact  — ``{"artifact": {"repo", "run_id", "name"}, "member"?}``: a GitHub
+              Actions artifact, looked up through the GitHub API and downloaded
+              with the controller's token, so CI's exact image is flashed (#28).
 
 Kept dependency-light (httpx, hashlib) and side-effect-narrow so it's testable.
 """
@@ -19,10 +22,12 @@ import fnmatch
 import hashlib
 import logging
 import os
+import re
 import uuid
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -36,6 +41,80 @@ DEFAULT_ZIP_MEMBER = "*combined.bin"
 
 class FirmwareFetchError(RuntimeError):
     """Firmware could not be resolved to a local file."""
+
+
+GITHUB_API = "https://api.github.com"
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def validate_artifact_spec(spec: Any) -> dict[str, Any]:
+    """Check ``params.firmware.artifact``; return it normalised.
+
+    ``{"repo": "owner/name", "run_id": <int>, "name": "<artifact name>"}``.
+    Raises :class:`FirmwareFetchError` naming the bad field.
+    """
+    if not isinstance(spec, dict):
+        raise FirmwareFetchError("firmware.artifact must be an object {repo, run_id, name}")
+    unknown = set(spec) - {"repo", "run_id", "name"}
+    if unknown:
+        raise FirmwareFetchError(f"firmware.artifact: unknown key(s) {sorted(unknown)}")
+    repo = str(spec.get("repo") or "")
+    if not _REPO_RE.fullmatch(repo):
+        raise FirmwareFetchError("firmware.artifact.repo must be 'owner/name'")
+    run_id = spec.get("run_id")
+    if isinstance(run_id, str) and run_id.isdigit():
+        run_id = int(run_id)
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise FirmwareFetchError("firmware.artifact.run_id must be a positive integer")
+    name = str(spec.get("name") or "").strip()
+    if not name:
+        raise FirmwareFetchError("firmware.artifact.name is required")
+    return {"repo": repo, "run_id": run_id, "name": name}
+
+
+async def resolve_artifact_url(
+    spec: dict[str, Any],
+    *,
+    token: str | None,
+    client: httpx.AsyncClient | None = None,
+    api: str = GITHUB_API,
+) -> str:
+    """The ``archive_download_url`` of a run's artifact (by exact name)."""
+    art = validate_artifact_spec(spec)
+    if not token:
+        raise FirmwareFetchError(
+            "firmware.artifact needs a GitHub token on the controller "
+            "(HIL_FIRMWARE_FETCH_TOKEN, actions:read on the repo)"
+        )
+    url = f"{api}/repos/{art['repo']}/actions/runs/{art['run_id']}/artifacts"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    own = client is None
+    http = client or httpx.AsyncClient(timeout=30, follow_redirects=True)
+    try:
+        resp = await http.get(url, headers=headers, params={"name": art["name"], "per_page": 100})
+    except httpx.HTTPError as exc:
+        raise FirmwareFetchError(f"GitHub artifact lookup failed: {exc}") from exc
+    finally:
+        if own:
+            await http.aclose()
+    if resp.status_code != 200:
+        raise FirmwareFetchError(
+            f"GitHub artifact lookup for {art['repo']} run {art['run_id']} failed: "
+            f"HTTP {resp.status_code}"
+        )
+    found = [a for a in (resp.json().get("artifacts") or []) if a.get("name") == art["name"]]
+    if not found:
+        raise FirmwareFetchError(
+            f"no artifact named {art['name']!r} in {art['repo']} run {art['run_id']}"
+        )
+    live = [a for a in found if not a.get("expired")]
+    if not live:
+        raise FirmwareFetchError(f"artifact {art['name']!r} has expired")
+    return str(live[0]["archive_download_url"])
 
 
 def _sha256_file(path: str | Path) -> str:
@@ -168,6 +247,9 @@ async def resolve_firmware_local(
     * ``{"path": ...}`` — already on the controller (returned as-is).
     * ``{"url": ..., "sha256"?: ...}`` — a direct file download (``sha256``
       verifies the downloaded file).
+    * ``{"artifact": {"repo", "run_id", "name"}, "member"?, "sha256"?}`` — a
+      GitHub Actions artifact: its zip URL is looked up with ``token`` and then
+      handled as the zip form below.
     * ``{"url": <zip>, "member"?: <glob>, "sha256"?: ...}`` — a zip (a GitHub
       Actions ``.../artifacts/<id>/zip`` or any ``*.zip``): the zip is downloaded
       (with ``token`` as ``Authorization: Bearer`` for private/artifact URLs),
@@ -179,6 +261,14 @@ async def resolve_firmware_local(
     Every download/extract/verify step is logged through *on_line* so nothing is
     hidden. Raises :class:`FirmwareFetchError` if nothing is usable."""
     log_fn = on_line or (lambda _m: None)
+    if fw.get("artifact") and not fw.get("url"):
+        art = validate_artifact_spec(fw["artifact"])
+        log_fn(
+            f"firmware: looking up artifact {art['name']!r} of {art['repo']} run "
+            f"{art['run_id']} (token={'yes' if token else 'no'})"
+        )
+        fw = {**fw, "url": await resolve_artifact_url(art, token=token), "zip": True}
+        log_fn(f"firmware: artifact zip {fw['url']}")
     path = fw.get("path")
     if path:
         if not os.path.isfile(path):
