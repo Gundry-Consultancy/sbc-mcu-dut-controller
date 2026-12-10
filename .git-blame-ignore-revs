@@ -1,5 +1,5 @@
 # Commits that only reformat, skipped by `git blame` (GitHub's blame view reads
-# this file automatically; locally run once:
+# this file automatically). Locally, run once:
 #   git config blame.ignoreRevsFile .git-blame-ignore-revs
 #
 # c93c592 (#45) rewrote ~20 files from CRLF back to LF; content unchanged.
