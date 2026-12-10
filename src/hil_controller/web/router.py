@@ -2848,7 +2848,7 @@ async def new_arduino_ws_job_page(
                 "serial_default_port": cfg.serial_default_port,
                 "mqtt_default_host": cfg.mqtt_default_host,
             },
-            "defaults": _ARDUINO_WS_DEFAULTS,
+            "defaults": _arduino_ws_defaults(),
             "default_build_steps": _default_build_steps(
                 cfg.pio_default_env, cfg.serial_default_port
             ),
@@ -2894,7 +2894,7 @@ async def arduino_ws_scripts_refresh(
             '<option value="">(only github.com repos supported for refresh)</option>'
         )
     owner, repo = parsed
-    ref = protomq_ref.strip() or _ARDUINO_WS_DEFAULTS["protomq_ref"]
+    ref = protomq_ref.strip() or _arduino_ws_defaults()["protomq_ref"]
     api = f"https://api.github.com/repos/{owner}/{repo}/contents/scripts"
 
     headers = {"Accept": "application/vnd.github+json"}
@@ -2967,7 +2967,7 @@ async def submit_arduino_ws_job(
     if not protomq_repo:
         protomq_repo = cfg.protomq_repo
     if not protomq_ref:
-        protomq_ref = _ARDUINO_WS_DEFAULTS["protomq_ref"]
+        protomq_ref = _arduino_ws_defaults()["protomq_ref"]
     if not wippersnapper_ref:
         wippersnapper_ref = _ARDUINO_WS_DEFAULTS["wippersnapper_ref"]
     if not pio_env:
@@ -3028,7 +3028,7 @@ async def submit_arduino_ws_job(
                 "serial_default_port": cfg.serial_default_port,
                 "mqtt_default_host": cfg.mqtt_default_host,
             },
-            "defaults": _ARDUINO_WS_DEFAULTS,
+            "defaults": _arduino_ws_defaults(),
             "default_build_steps": _default_build_steps(pio_env, serial_port),
             "disk": _disk_info(_jobs_dir()),
             "form": form_vals,
@@ -3668,7 +3668,6 @@ async def purge_eligible(request: Request, hil_token: str = Cookie(default="")) 
 
 _ARDUINO_WS_DEFAULTS = {
     "wippersnapper_ref": "displays-v2",
-    "protomq_ref": "displays-v2-testing",
     "setup": (
         "pip install -e . && pip install -e protomq/ && "
         "cd protomq && npm ci && cp .env.example.json .env.json && "
@@ -3676,6 +3675,16 @@ _ARDUINO_WS_DEFAULTS = {
     ),
     "test_cmd": ". .venv/bin/activate && python -m pytest tests/ -v --tb=short",
 }
+
+
+def _arduino_ws_defaults() -> dict[str, str]:
+    """:data:`_ARDUINO_WS_DEFAULTS` plus the protoMQ ref, which comes from the
+    one controller setting every protoMQ path uses
+    (``HIL_FIRMWARE_BENCH_PROTOMQ_REF``), so switching the default broker
+    branch is a config change, not a code change."""
+    from hil_controller.config import get_settings
+
+    return {**_ARDUINO_WS_DEFAULTS, "protomq_ref": get_settings().firmware_bench_protomq_ref}
 
 
 def _default_build_steps(pio_env: str, serial_port: str = "") -> str:

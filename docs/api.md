@@ -645,6 +645,10 @@ broker's protos).
 The `protomq_ref` default is still `displays-v2-testing`, which
 `adafruit/protomq` `main` already contains. It flips to `main` after a bench
 check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
+The default is one controller setting, `HIL_FIRMWARE_BENCH_PROTOMQ_REF`
+(`run/controller.env`), used by firmware-bench, controller-launched pytest-suite
+brokers and the web Arduino WS Test form alike, so an operator can switch the
+whole controller to `main` (or back) with a restart and no code change.
 
 ---
 
