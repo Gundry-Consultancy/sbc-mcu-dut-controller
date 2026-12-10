@@ -137,8 +137,11 @@ async def post_device_power(
         )
     source = f"api:{auth.subject or auth.kind}"
     power = await _resolve(request, device, source)
+    from hil_controller.power_learning import learn_power_control
+
     try:
-        note = await power.act(body.action, off_s=body.off_s)
+        async with learn_power_control(db_path, device_id, source=f"manual {source}"):
+            note = await power.act(body.action, off_s=body.off_s)
     except DevicePowerError as exc:
         await audit_manual(db_path, power, body.action, source=source, ok=False, error=str(exc))
         raise HTTPException(

@@ -151,6 +151,14 @@ asset holds the `PATCH /v1/devices/{id}` body to record it. Log line: `BOARD_IDE
 `POST /v1/devices/{id}/identify` (MCP `identify_device`). Details: `docs/api.md`
 "Board identity check".
 
+**Matrix 2026-12-09 safeguards** (`docs/api.md` "Matrix 2026-12-09 safeguards"):
+- A reboot after a passing check-in fails the job (`params.assert_no_reset_after_checkin`, default true).
+- A `verify` after a flash that booted the app is refused at submit.
+- An image whose header asks for more flash than the chip has is refused (`params.chip_flash_size` / `patch_flash_size`).
+- Secrets with no `WIFI_SSID` get the bench Wi-Fi, else the stage fails.
+- UART-bridge boards skip the touch and use esptool's reset.
+- The S2 secrets-first order applies with no working power switch (`params.s2_secrets_first`).
+
 ## Stage vocabulary (current registry)
 
 `params.stages` entries, in the order you want them run

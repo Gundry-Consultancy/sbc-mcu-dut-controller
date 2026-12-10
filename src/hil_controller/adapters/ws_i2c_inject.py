@@ -204,6 +204,33 @@ def _read_varint(buf: bytes, i: int) -> tuple[int, int]:
         shift += 7
 
 
+#: ws.signal.DeviceToBroker.checkin (ws.checkin.D2B); its ``request`` is field 1.
+_SIGNAL_D2B_CHECKIN = 20
+_CHECKIN_D2B_REQUEST = 1
+
+
+def is_v2_checkin_request(payload: Any) -> bool:
+    """True when *payload* is a ``ws.signal.DeviceToBroker`` carrying a
+    ``checkin.D2B.request`` (field 20 -> field 1): the message a v2 board sends
+    once per boot. Any other D2B traffic (component events, errors, a check-in
+    ``complete``) is from a session that is already up, so it never proves a
+    fresh check-in. Undecodable payloads are False.
+    """
+    if isinstance(payload, str):
+        payload = payload.encode("latin1", "replace")
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        return False
+    try:
+        for f, wt, v in _walk(bytes(payload)):
+            if f == _SIGNAL_D2B_CHECKIN and wt == 2:
+                return any(
+                    f2 == _CHECKIN_D2B_REQUEST and wt2 == 2 for f2, wt2, _ in _walk(v)
+                )
+    except (IndexError, ValueError):
+        return False
+    return False
+
+
 def _walk(buf: bytes) -> list[tuple[int, int, Any]]:
     """Yield ``(field_number, wiretype, value)`` for each top-level field.
 
@@ -517,7 +544,10 @@ class WsI2cProbeInjector:
 
         With :attr:`fresh_only` the ``state/clients`` list and retained messages
         are not accepted: the list has no connect time, so after a reset it
-        cannot tell the DUT's new session from its old one."""
+        cannot tell the DUT's new session from its old one. Nor is any D2B
+        message: only a check-in ``request`` (:func:`is_v2_checkin_request`),
+        since the old session's component traffic can still arrive after a
+        reset that did not take."""
         if not _AIOMQTT_AVAILABLE:
             raise WsI2cInjectError("aiomqtt not installed; cannot observe checkin")
         deadline = asyncio.get_event_loop().time() + timeout
@@ -544,6 +574,8 @@ class WsI2cProbeInjector:
                             self._note_stale(candidates, rejected, stale)
                             continue
                     elif self.fresh_only and getattr(message, "retain", False):
+                        continue
+                    elif self.fresh_only and not is_v2_checkin_request(message.payload):
                         continue
                     else:
                         uid = self._checkin_uid(topic)

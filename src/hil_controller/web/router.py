@@ -5093,8 +5093,13 @@ async def _port_power_action(
         return _bench_result_panel(
             ok=False, title="Power control not usable", body_html=html.escape(str(exc))
         )
+    from hil_controller.power_learning import learn_power_control
+
     try:
-        verification = await power.act(verb)
+        async with learn_power_control(
+            db_path, str(device.get("id") or "") or None, source="manual web-ui"
+        ):
+            verification = await power.act(verb)
     except DevicePowerError as exc:
         await audit_manual(db_path, power, verb, source="web-ui", ok=False, error=str(exc))
         return _bench_result_panel(
@@ -5131,6 +5136,7 @@ async def _solenoid_action(request, device_id, hil_token, verb):
     hub, channel, hub_host_id, device = got
     from hil_controller.adapters.power_verify import PowerOffIneffectiveError
     from hil_controller.adapters.solenoid_hub import SolenoidHubError
+    from hil_controller.power_learning import learn_power_control
 
     try:
         if verb == "on":
@@ -5138,18 +5144,24 @@ async def _solenoid_action(request, device_id, hil_token, verb):
             title = f"Powered ON channel {channel} on {hub_host_id}"
             note = "Pressed the ON latch."
         elif verb == "off":
-            note = await _manual_off(
-                hub, channel, cycle=False,
-                present=_presence_probe_for(request, device), device_id=device_id,
-                device=device,
-            )
+            async with learn_power_control(
+                request.app.state.db_path, device_id, source="manual web-ui"
+            ):
+                note = await _manual_off(
+                    hub, channel, cycle=False,
+                    present=_presence_probe_for(request, device), device_id=device_id,
+                    device=device,
+                )
             title = f"Powered OFF channel {channel} on {hub_host_id}"
         else:  # cycle
-            note = await _manual_off(
-                hub, channel, cycle=True,
-                present=_presence_probe_for(request, device), device_id=device_id,
-                device=device,
-            )
+            async with learn_power_control(
+                request.app.state.db_path, device_id, source="manual web-ui"
+            ):
+                note = await _manual_off(
+                    hub, channel, cycle=True,
+                    present=_presence_probe_for(request, device), device_id=device_id,
+                    device=device,
+                )
             title = f"Power-cycled channel {channel} on {hub_host_id}"
             note += " Allow a couple of seconds to re-enumerate."
     except PowerOffIneffectiveError as exc:
@@ -5263,12 +5275,20 @@ async def host_solenoid_channel_ui(
                         body_html=html.escape(skip[channel]),
                     )
             device = await _channel_device(db_path, host_id, channel) if channel < 8 else None
-            note = await _manual_off(
-                hub, channel, cycle=action == "cycle",
-                present=_presence_probe_for(request, device),
-                device_id=str((device or {}).get("id") or f"ch {channel}"),
-                device=device,
-            )
+            from hil_controller.power_learning import learn_power_control
+
+            # Learned only when the channel is one device's own (its presence is checked).
+            async with learn_power_control(
+                db_path if device else None,
+                str((device or {}).get("id") or "") or None,
+                source="manual web-ui (host channel)",
+            ):
+                note = await _manual_off(
+                    hub, channel, cycle=action == "cycle",
+                    present=_presence_probe_for(request, device),
+                    device_id=str((device or {}).get("id") or f"ch {channel}"),
+                    device=device,
+                )
             verb = "OFF" if action == "off" else "cycled"
         else:
             return _bench_result_panel(

@@ -15,6 +15,7 @@ from hil_controller.adapters.board_identity import normalize_chip, normalize_mac
 from hil_controller.auth.principal import Principal
 from hil_controller.auth.tokens import require_auth
 from hil_controller.db.connection import get_db
+from hil_controller.power_learning import learned_power_control, learned_view
 
 router = APIRouter(prefix="/v1/devices", tags=["devices"])
 
@@ -42,6 +43,9 @@ class DeviceSummary(BaseModel):
     capabilities: list[str]
     pool: str
     status: str
+    #: Learned, not configured (hil_controller.power_learning): did the last
+    #: presence-checked power-OFF drop the device? null = unknown.
+    power_control_effective: bool | None = None
 
 
 class DeviceDetail(DeviceSummary):
@@ -75,6 +79,9 @@ class DeviceDetail(DeviceSummary):
     #: WipperSnapper ``Board ID`` verify_checkin expects ("metroesp32s2").
     ws_board_id: str | None = None
     build_target: str | None = None
+    #: When / where ``power_control_effective`` was last observed.
+    power_control_checked_at: str | None = None
+    power_control_reason: str | None = None
 
 
 @router.get("", response_model=list[DeviceSummary])
@@ -126,6 +133,7 @@ async def list_devices(
             capabilities=json.loads(r["capabilities_json"]),
             pool=r["pool"],
             status=r["status"],
+            power_control_effective=learned_power_control(dict(r)),
         )
         for r in rows
     ]
@@ -267,6 +275,10 @@ class DevicePatch(BaseModel):
     #: WipperSnapper ``Board ID`` from the board's wipper_boot_out.txt
     #: ("metroesp32s2"); verify_checkin then only accepts that board's check-in.
     ws_board_id: str | None = None
+    #: Learned state (hil_controller.power_learning), normally written by the
+    #: bench itself. null clears it to unknown (after fixing a switch); true /
+    #: false records an operator observation (timestamped now).
+    power_control_effective: bool | None = None
 
     @field_validator("ws_board_id")
     @classmethod
@@ -355,6 +367,13 @@ async def patch_device(
         if "usb" in changes:
             usb = changes.pop("usb")
             changes["usb_json"] = json.dumps(usb) if usb else None
+        if "power_control_effective" in changes:
+            learned = changes["power_control_effective"]
+            changes["power_control_effective"] = None if learned is None else int(learned)
+            changes["power_control_checked_at"] = None if learned is None else _now_iso()
+            changes["power_control_reason"] = (
+                None if learned is None else "set by an operator (PATCH /v1/devices)"
+            )
         if {"power_control", "power_hub", "hub_port_path", "hub_host_id", "host_id"} & set(
             changes
         ):
@@ -476,6 +495,7 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         chip=dict(row).get("chip"),
         ws_board_id=dict(row).get("ws_board_id"),
         build_target=dict(row).get("build_target"),
+        **learned_view(dict(row)),
     )
 
 

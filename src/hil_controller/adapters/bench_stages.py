@@ -22,6 +22,7 @@ orchestrator wires to job events.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -224,6 +225,32 @@ class DutLostError(StageError):
     device is marked unavailable."""
 
 
+#: esptool's own reset lines ("Hard resetting via RTS pin...", "Hard resetting
+#: with a watchdog...", "Soft resetting..."): printed as the reset happens, at
+#: the very end of the session. "Staying in bootloader" / "Leaving..." are not
+#: resets of the app.
+_ESPTOOL_RESET_LINE = re.compile(r"^\s*(?:Hard|Soft) resetting\b", re.MULTILINE)
+
+
+def _reset_seen_in(argv: list[str], out: str, err: str, rc: Any) -> str:
+    """Why this finished command reset the DUT just now, else ``""``.
+
+    esptool: its reset line. ``picotool load -x`` / ``picotool reboot`` and
+    ``bossac --reset`` / ``-R``: a successful exit (the reboot is their last act).
+    """
+    if _ESPTOOL_RESET_LINE.search(out or "") or _ESPTOOL_RESET_LINE.search(err or ""):
+        return "esptool reset"
+    if rc not in (0, None):
+        return ""
+    words = [str(a) for a in argv]
+    joined = " ".join(words)
+    if "picotool" in joined and ("reboot" in words or ("load" in words and "-x" in words)):
+        return "picotool reboot"
+    if "bossac" in joined and ("--reset" in words or "-R" in words):
+        return "bossac reset"
+    return ""
+
+
 class _RecordingTransport:
     """Transport proxy that records every ``exec`` into a sink, then delegates.
 
@@ -337,6 +364,34 @@ class BenchContext:
     #: ``launch_protomq`` clears the flag: a new broker has no old sessions.
     last_reset_at: float = 0.0
     reset_since_broker: bool = False
+    #: Reset-stage bookkeeping (:func:`_note_reset` / :func:`_finish_reset`):
+    #: ``last_reset_at`` is moved to when the reset took effect (a verified
+    #: power drop, an esptool / picotool / bossac reset line), else to the end
+    #: of the stage; a stage whose OFF was seen to do nothing leaves the
+    #: previous mark (the board did not reset). Review F2 of PR #57.
+    reset_marked: bool = False
+    reset_ineffective: bool = False
+    reset_before_stage: tuple[float, bool] | None = None
+    #: Records every check-in on the job's broker from ``launch_protomq`` on
+    #: (adapters/checkin_recorder.py), so ``verify_checkin`` also accepts a
+    #: check-in that landed before its own watcher subscribed (infra 4).
+    checkin_recorder: Any = None
+    #: No-reset-after-check-in guard (:func:`_check_no_reset_after_checkin`):
+    #: the serial.log size when the last ``verify_checkin`` passed, or None when
+    #: disarmed (no check-in yet, or a stage that resets the DUT ran since).
+    checkin_serial_offset: int | None = None
+    #: Job ``params.assert_no_reset_after_checkin`` (default True).
+    assert_no_reset_after_checkin: bool = True
+    #: True when the DUT's USB is a UART bridge (CP210x / CH34x / FTDI): no
+    #: 1200-baud touches, esptool's own reset on every session (infra 7).
+    uart_bridge: bool = False
+    #: The chip's flash size in bytes when known (params.chip_flash_size, a
+    #: ``N<MB>`` in the build target / model, or an esptool flash_id this job
+    #: ran); the flash stage refuses an image whose header asks for more.
+    chip_flash_bytes: int | None = None
+    #: Job ``params.patch_flash_size``: rewrite an oversized image header to the
+    #: chip's size (esptool ``--flash-size``) instead of refusing the flash.
+    patch_flash_size: bool = False
     #: Set once a 1200-baud touch has asked the DUT to reboot into its
     #: bootloader (bootloader_touch, or enter_bootsel without a BOOTSEL
     #: solenoid). An RP2 in BOOTSEL has no CDC node, so picotool_rescue then
@@ -473,6 +528,20 @@ class BenchContext:
             if v and any(h in k.upper() for h in _SECRET_KEY_HINTS)
         ]
 
+    def mark_reset_effective(self, why: str = "") -> None:
+        """The DUT's reset took effect now (check-ins before this are stale)."""
+        self.last_reset_at = time.monotonic()
+        self.reset_marked = True
+        if why:
+            log.debug("reset took effect: %s", why)
+
+    def note_power_outcome(self, effective: bool, _detail: str = "") -> None:
+        """A power-OFF outcome seen during a stage (power_verify observer)."""
+        if effective:
+            self.mark_reset_effective("power drop verified")
+        else:
+            self.reset_ineffective = True
+
     def log_line(self, msg: str) -> None:
         # Keep the message (and any command/arg it carries) intact, but mask any
         # credential value down to its last 4 chars before it reaches the log,
@@ -565,6 +634,9 @@ class BenchContext:
         self.transcript.append(
             {"at": _now_iso(), "cmd": cmd, "exit": rc, "stdout": out, "stderr": err}
         )
+        why = _reset_seen_in(argv, out, err, rc)
+        if why:
+            self.mark_reset_effective(why)
 
         head = f"{_now_iso()}  $ {cmd}  → exit {rc}"
         if self.stream_log_level == "filtered":
@@ -681,7 +753,14 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
     handled by :func:`_enter_bootloader_sam`.
     """
     if stage.get("flasher") in ("bossac", "uf2-msc"):
+        await _guard_uf2_on_native_esp(stage, ctx)
         await _enter_bootloader_sam(stage, ctx)
+        return
+    if stage.get("skip_uart_bridge"):
+        ctx.log_line(
+            "enter_bootloader: skipped on a UART-bridge board (the next esptool session's "
+            "--before default_reset enters the ROM)"
+        )
         return
 
     entry = str(stage.get("entry") or "auto").lower()
@@ -694,6 +773,7 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
     settle_s = float(stage.get("settle_s", 3.0))
 
     if await flasher.is_in_download_mode():
+        _remember_flash_size(ctx, getattr(flasher, "last_probe_text", ""))
         ctx.log_line("already in ROM download mode — no touch needed")
         return
 
@@ -702,6 +782,7 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         await flasher.enter_download_mode(
             attempts=attempts, settle_s=settle_s, on_line=ctx.log_line
         )
+        _remember_flash_size(ctx, getattr(flasher, "last_probe_text", ""))
         ctx.log_line("device is in ROM download mode")
         return
     except FlasherError as exc:
@@ -1319,6 +1400,35 @@ async def _recover_download_via_hub(
     ctx.log_line("device is in ROM download mode (after hub recovery)")
 
 
+async def _guard_uf2_on_native_esp(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """``flasher: uf2-msc`` on a native-USB ESP32-S2/S3 that sits in its ROM: fail fast.
+
+    The UF2 route needs TinyUF2. CircuitPython 10 on the Feather S2 TFT did
+    not reach it on 1200-baud touches (even after a power cycle) and the board
+    sat in the ROM download mode instead (``303a:0002``, matrix jobs
+    291ae9e1 / 83fc7a97), where the hammer can never land. The esptool path
+    flashes from there (2e95fac9). A ``.bin`` job is rewritten to it at build
+    time (firmware-bench); a ``.uf2`` job stops here with what to send instead.
+    """
+    if stage.get("flasher") != "uf2-msc" or not ctx.native_usb_family or not ctx.usb_on_dut_host:
+        return
+    from hil_controller.adapters.esp_native_usb import ROM, USB_JTAG, usb_mode
+
+    busid = (ctx.device or {}).get("hub_port_path")
+    try:
+        mode = await usb_mode(ctx.dut_transport, str(busid) if busid else None)
+    except Exception:  # noqa: BLE001 — unknown: let the flasher try
+        return
+    if mode.kind in (ROM, USB_JTAG):
+        raise StageError(
+            f"uf2-msc on a native-USB {ctx.native_usb_family}: the board is in its ROM "
+            f"download mode ({mode.label()}), not TinyUF2, so a .uf2 cannot be copied. "
+            "Flash the combined .bin through the esptool path instead (flasher esptool, the "
+            "default for this board; enter_bootloader entry native_usb + one flash at 0x0) "
+            "(infra error, not a test verdict)"
+        )
+
+
 async def _enter_bootloader_sam(stage: dict[str, Any], ctx: BenchContext) -> None:
     """Get a SAM (SAMD51) DUT into its UF2 / SAM-BA bootloader.
 
@@ -1524,6 +1634,11 @@ RESET_STAGE_TYPES: frozenset[str] = frozenset({
 })
 
 
+#: Stages that may make the DUT reboot on purpose (a crash-vs-graceful inject,
+#: diagnose cycles): they disarm the no-reset-after-check-in guard too.
+_EXPECTED_RESET_STAGES = frozenset({"inject_pixelwrite", "diagnose"})
+
+
 def _stage_resets_dut(stage: dict[str, Any]) -> bool:
     stype = stage.get("type")
     if stype in RESET_STAGE_TYPES:
@@ -1534,12 +1649,54 @@ def _stage_resets_dut(stage: dict[str, Any]) -> bool:
 
 
 def _note_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
-    """Record when a DUT-resetting stage starts (before it runs, so a check-in
-    the DUT makes during the stage's own settle is still after the mark)."""
+    """A DUT-resetting stage starts: open its reset window.
+
+    ``last_reset_at`` is provisionally the stage start; :func:`_finish_reset`
+    settles it when the stage ends. During the stage it moves to the moment
+    the reset is seen to take effect (:meth:`BenchContext.mark_reset_effective`:
+    a verified power drop, an esptool / picotool / bossac reset), so a check-in
+    the DUT makes during the stage's own settle is still after the mark, while
+    a message from the old session that lands after the stage started but
+    before the reset (a board still finishing its first check-in, a retry, a
+    presence wait) is not.
+    """
+    if _stage_resets_dut(stage) or stage.get("type") in _EXPECTED_RESET_STAGES or (
+        stage.get("expect_reset")
+    ):
+        # A deliberate reset after the check-in is not the DUT rebooting by itself.
+        ctx.checkin_serial_offset = None
     if _stage_resets_dut(stage):
+        ctx.reset_before_stage = (ctx.last_reset_at, ctx.reset_since_broker)
+        ctx.reset_marked = False
+        ctx.reset_ineffective = False
         ctx.last_reset_at = time.monotonic()
         if ctx.protomq_port:
             ctx.reset_since_broker = True
+
+
+def _finish_reset(stage: dict[str, Any], ctx: BenchContext) -> None:
+    """Settle ``last_reset_at`` for a resetting stage that just ended (or failed).
+
+    * a reset seen during the stage: its moment stays;
+    * else, an OFF seen to do nothing (a tolerated ``power_control_ineffective``):
+      the board never reset, so the previous mark and ``reset_since_broker``
+      come back;
+    * else (nothing observable: an unverified OFF, a touch, a uf2 copy): the
+      end of the stage, the latest moment the reset can have landed.
+    """
+    if not _stage_resets_dut(stage) or ctx.reset_before_stage is None:
+        return
+    before, ctx.reset_before_stage = ctx.reset_before_stage, None
+    if ctx.reset_marked:
+        how = "the observed reset"
+    elif ctx.reset_ineffective:
+        ctx.last_reset_at, ctx.reset_since_broker = before
+        how = "the previous reset (this stage's OFF did not drop the DUT)"
+    else:
+        ctx.last_reset_at = time.monotonic()
+        how = "the stage end (no reset observed)"
+    if ctx.checkin_recorder is not None:
+        ctx.log_line(f"{stage.get('type')}: check-ins count as fresh from {how}")
 
 
 def _require_fresh_checkin(ctx: BenchContext, stage: dict[str, Any]) -> bool:
@@ -1974,6 +2131,24 @@ def _is_esptool(stage: dict[str, Any]) -> bool:
     return stage.get("flasher") in (None, "", "esptool")
 
 
+@contextlib.asynccontextmanager
+async def _serial_released(ctx: BenchContext) -> Any:
+    """Pause the serial capture around a stage that needs the DUT's port.
+
+    With the capture holding the port a 1200-baud touch never drops DTR
+    (matrix job 291ae9e1) and esptool reads "multiple access on port?"
+    (f1350935). Same as ``power_cycle reset_via: esptool``; a no-op when
+    nothing is capturing.
+    """
+    if ctx.pause_serial is not None:
+        await ctx.pause_serial()
+    try:
+        yield
+    finally:
+        if ctx.resume_serial is not None:
+            await ctx.resume_serial()
+
+
 def _native_s2(ctx: BenchContext) -> bool:
     """True for a native-USB ESP32-S2 (download mode does not survive a session)."""
     family = ctx.native_usb_family or native_usb_family(ctx.device, ctx.esptool_chip)
@@ -1983,6 +2158,30 @@ def _native_s2(ctx: BenchContext) -> bool:
 # --------------------------------------------------------------------------- #
 # secrets.json for boards with no USB drive: LittleFS image via esptool        #
 # --------------------------------------------------------------------------- #
+
+
+def _require_wifi(stage: dict[str, Any], ctx: BenchContext, label: str) -> None:
+    """Refuse a ``secrets.json`` with no Wi-Fi network.
+
+    WipperSnapper halts on it ("Could not find network_type_wifi", matrix job
+    d0aee9ea) and the job then times out much later at the check-in. The job's
+    ``WIFI_SSID`` comes from its secrets, else the bench Wi-Fi
+    (HIL_BENCH_WIFI_SSID, filled in by firmware-bench). A ``secrets_extra``
+    that carries its own ``network_type_wifi``, or ``allow_no_wifi: true``,
+    skips the check.
+    """
+    if stage.get("allow_no_wifi") or (ctx.secrets.get("WIFI_SSID") or "").strip():
+        return
+    extra = stage.get("secrets_extra")
+    if isinstance(extra, dict) and isinstance(extra.get("network_type_wifi"), dict):
+        if extra["network_type_wifi"].get("network_ssid"):
+            return
+    raise StageError(
+        f"{label}: no Wi-Fi SSID for secrets.json: the job's secrets have no WIFI_SSID and "
+        "the controller has no HIL_BENCH_WIFI_SSID. The board would halt with 'Could not "
+        "find network_type_wifi'. Send secrets.WIFI_SSID / WIFI_PASSWORD, set "
+        "HIL_BENCH_WIFI_SSID in run/controller.env, or set allow_no_wifi: true on the stage"
+    )
 
 
 def _render_job_secrets(stage: dict[str, Any], ctx: BenchContext, label: str) -> str:
@@ -1997,6 +2196,7 @@ def _render_job_secrets(stage: dict[str, Any], ctx: BenchContext, label: str) ->
             f"{label} needs a broker host+port, launch protomq before this stage, "
             "or set io_url/io_port on the stage"
         )
+    _require_wifi(stage, ctx, label)
     return render_secrets_json(
         io_url=io_url,
         io_port=int(io_port),
@@ -2210,6 +2410,7 @@ async def _stage_erase(stage: dict[str, Any], ctx: BenchContext) -> None:
 
 async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     which = stage.get("flasher", "esptool")
+    await _guard_uf2_on_native_esp(stage, ctx)
     artifact = ctx.stage_artifact(stage)
     before, after = stage.get("before"), stage.get("after")
     if _is_esptool(stage):
@@ -2226,6 +2427,7 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     erase_all = bool(stage.get("erase_all", False))
     if erase_all and which != "esptool":
         raise StageError(f"flash: erase_all is an esptool option (flasher {which!r})")
+    flash_size = _image_flash_size_arg(stage, ctx, artifact) if _is_esptool(stage) else None
 
     async def _do() -> Any:
         flasher = ctx.make_flasher(which)
@@ -2233,11 +2435,13 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
             try:
                 if segments is not None:
                     result = await flasher.write_segments(
-                        segments, before=before, after=after, erase_all=erase_all
+                        segments, before=before, after=after, erase_all=erase_all,
+                        flash_size=flash_size,
                     )
                 else:
                     result = await flasher.flash(
-                        artifact, before=before, after=after, erase_all=erase_all
+                        artifact, before=before, after=after, erase_all=erase_all,
+                        flash_size=flash_size,
                     )
             except FlasherError as exc:
                 _deferred_identity_on_failure(ctx, exc)
@@ -2253,6 +2457,103 @@ async def _stage_flash(stage: dict[str, Any], ctx: BenchContext) -> None:
     finally:
         if secrets_remote:
             await _delete_secret_files(ctx, only=secrets_remote)
+
+
+def _remember_flash_size(ctx: BenchContext, text: str) -> None:
+    """Keep the chip's flash size from an esptool flash_id the job already ran
+    (the download-mode probe prints "Detected flash size: 4MB")."""
+    size = parse_flash_size_bytes(text or "")
+    if size and ctx.chip_flash_bytes != size:
+        ctx.chip_flash_bytes = size
+        ctx.log_line(f"esptool: chip flash size {size // (1024 * 1024)}MB (flash_id)")
+
+
+def _image_flash_size_arg(
+    stage: dict[str, Any], ctx: BenchContext, artifact: Artifact
+) -> str | None:
+    """Refuse an image whose header asks for more flash than the chip has.
+
+    A ``qtpy_esp32s3`` app with an 8 MB header written to a 4 MB QT Py ESP32-S3
+    boot-looped the board off USB (error -110). The header that decides is the
+    bootloader's in a combined image (at the chip's bootloader offset), else
+    the image's own. The chip's size comes from ``ctx.chip_flash_bytes``
+    (``params.chip_flash_size``, an ``N<MB>`` module code in the record's
+    build target / model, or an esptool ``flash_id`` earlier in the job).
+
+    Returns the esptool ``--flash-size`` to pass: the stage's own
+    ``flash_size``, or (``params.patch_flash_size`` / stage
+    ``patch_flash_size``) the chip's size for an oversized header; else None.
+    Raises :class:`StageError` for an oversized header without the opt-in.
+    Unknown sizes are logged and let through.
+    """
+    from hil_controller.adapters.board_identity import normalize_chip
+    from hil_controller.adapters.esp_image import (
+        esptool_flash_size_arg,
+        esptool_patches_header,
+        image_flash_bytes,
+        parse_size,
+    )
+
+    explicit = stage.get("flash_size")
+    if explicit:
+        if str(explicit).lower() not in ("keep", "detect"):
+            try:
+                parse_size(explicit)
+            except ValueError as exc:
+                raise StageError(f"flash: {exc}") from exc
+        return str(explicit)
+    if stage.get("path") or not ctx.local_firmware_path:
+        return None  # an image already on the DUT host: not readable here
+    chip = (
+        normalize_chip((ctx.device or {}).get("chip"))
+        or normalize_chip(ctx.esptool_chip)
+        or ctx.native_usb_family
+    )
+    found = image_flash_bytes(
+        ctx.local_firmware_path, image_offset=artifact.offset or 0, chip=chip
+    )
+    if found is None:
+        return None
+    image_bytes, pos = found
+    have = ctx.chip_flash_bytes
+    mb = 1024 * 1024
+    if have is None:
+        ctx.log_line(
+            f"flash: image header asks for {image_bytes // mb}MB flash (header at file "
+            f"0x{pos:X}); the chip's flash size is unknown (set params.chip_flash_size), "
+            "not checked"
+        )
+        return None
+    if image_bytes <= have:
+        ctx.log_line(
+            f"flash: image header {image_bytes // mb}MB fits the chip's {have // mb}MB flash"
+        )
+        return None
+    if (ctx.patch_flash_size or stage.get("patch_flash_size")) and not esptool_patches_header(
+        image_offset=artifact.offset or 0, header_pos=pos, chip=chip
+    ):
+        raise StageError(
+            f"flash: the image header asks for {image_bytes // mb}MB flash but the chip has "
+            f"{have // mb}MB, and patch_flash_size cannot fix it here: esptool only rewrites a "
+            f"header written exactly at the chip's bootloader offset ({chip or 'chip unknown'}"
+            f"; this header is at file 0x{pos:X}, written at 0x{artifact.offset or 0:X}). Flash "
+            "the build for this module. Nothing was written (infra error, not a test verdict)"
+        )
+    if ctx.patch_flash_size or stage.get("patch_flash_size"):
+        size = esptool_flash_size_arg(have)
+        ctx.log_line(
+            f"flash: image header asks for {image_bytes // mb}MB but the chip has "
+            f"{have // mb}MB: esptool rewrites the header (--flash-size {size}, "
+            "patch_flash_size)"
+        )
+        return size
+    raise StageError(
+        f"flash: the image header asks for {image_bytes // mb}MB flash (header at file "
+        f"0x{pos:X}) but this board's chip has {have // mb}MB. Written as is it boot-loops "
+        "off USB (a qtpy_esp32s3 8MB app on a 4MB QT Py did, error -110). Flash the build "
+        "for this module, or set params.patch_flash_size: true to let esptool rewrite the "
+        "header (--flash-size). Nothing was written (infra error, not a test verdict)"
+    )
 
 
 async def _flash_with_recovery(
@@ -2337,6 +2638,16 @@ async def _stage_launch_protomq(stage: dict[str, Any], ctx: BenchContext) -> Non
     host, port = await ctx.launch_protomq()
     ctx.protomq_host, ctx.protomq_port = host, int(port)
     ctx.reset_since_broker = False
+    if stage.get("record_checkins", True) and ctx.checkin_recorder is None:
+        from hil_controller.adapters.checkin_recorder import CheckinRecorder
+
+        recorder = CheckinRecorder(host, int(port))
+        if await recorder.start():
+            ctx.checkin_recorder = recorder
+            ctx.log_line("check-in recorder: listening on the job broker from now on")
+        else:
+            await recorder.stop()
+            ctx.log_line("check-in recorder: could not subscribe; verify_checkin listens live only")
 
 
 async def _stage_start_serial_log(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -2652,6 +2963,7 @@ async def _stage_write_secrets_msc(stage: dict[str, Any], ctx: BenchContext) -> 
             "write_secrets_msc needs a broker host+port — launch protomq before "
             "this stage, or set io_url/io_port on the stage"
         )
+    _require_wifi(stage, ctx, "write_secrets_msc")
     body = render_secrets_json(
         io_url=io_url,
         io_port=int(io_port),
@@ -2707,6 +3019,15 @@ async def _stage_print_boot_log(stage: dict[str, Any], ctx: BenchContext) -> Non
     if not msc_filter:
         ctx.log_line("print_boot_log: no msc_filter set; skipping")
         return
+    if not stage.get("force"):
+        from hil_controller.adapters.littlefs_secrets import ws_secrets_storage
+
+        storage, why = ws_secrets_storage(ctx.device, ctx.esptool_chip)
+        if storage == "littlefs":
+            # ~26 s of retries on a drive that never appears delayed the check-in
+            # watcher past a fast board's check-in (matrix job 76888327).
+            ctx.log_line(f"print_boot_log: skipped, this board has no USB drive ({why})")
+            return
     globs = tuple(stage.get("globs") or ("*boot_out.txt",))
     attempts = int(stage.get("attempts", 4))
     settle_s = float(stage.get("settle_s", 4.0))
@@ -3278,6 +3599,8 @@ async def _stage_esptool_rescue(stage: dict[str, Any], ctx: BenchContext) -> Non
             )
             family, mac = parse_chip_family(out), parse_mac(out)
             flash_bytes = parse_flash_size_bytes(out)
+            if flash_bytes:
+                ctx.chip_flash_bytes = flash_bytes
             ctx.transcript.append(
                 {
                     "at": _now_iso(),
@@ -3829,6 +4152,8 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         ok = await _await_serial_marker(ctx.serial_log_path, marker, timeout)
         ctx.log_line(f"CHECKIN_VERDICT ok={'true' if ok else 'false'}")
         ctx.checkin_ok = ok  # type: ignore[attr-defined]
+        if ok and stage.get("no_reset_after") is not False:
+            ctx.checkin_serial_offset = _serial_size(ctx.serial_log_path)
         if not ok and not stage.get("soft", False):
             raise StageError(
                 f"verify_checkin (serial): {marker.pattern!r} not seen within {timeout:.0f}s "
@@ -3884,6 +4209,12 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
         )
     uid = None
     matched = None
+    recorded = _recorded_checkin(ctx, io_user, expect, proto, watch["fresh_only"], rejected)
+    if recorded is not None:
+        uid, matched = recorded
+        for t in watchers:
+            t.cancel()
+        watchers = {}
     pending = set(watchers)
     while pending and not uid:
         done, pending = await asyncio.wait(
@@ -3907,6 +4238,9 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
     ctx.checkin_ok = ok  # type: ignore[attr-defined]
     if ok:
         ctx.protomq_io_user = io_user  # the topic user the DUT really uses
+        # Arm the no-reset-after-check-in guard from here (run_stages checks it).
+        if ctx.serial_log_path and stage.get("no_reset_after") is not False:
+            ctx.checkin_serial_offset = _serial_size(ctx.serial_log_path)
     if ok and matched == "v2":
         # Reuse this check-in's uid: a later inject_protobuf publishes to
         # <user>/ws-b2d/<uid> straight away instead of waiting for a *new*
@@ -3931,6 +4265,42 @@ async def _stage_verify_checkin(stage: dict[str, Any], ctx: BenchContext) -> Non
             f"{io_user}/wprsnpr/# or {io_user}/ws-d2b/# within {checkin_timeout:.0f}s"
             f"{others} (device booted with secrets pointing at protomq?)"
         )
+
+
+def _recorded_checkin(
+    ctx: BenchContext,
+    io_user: str,
+    expect: CheckinExpectation,
+    proto: str,
+    fresh_only: bool,
+    rejected: dict[str, str],
+) -> tuple[str, str] | None:
+    """A check-in the job's recorder saw before this watcher subscribed.
+
+    After a reset (``fresh_only``) only one received since the DUT's last
+    reset counts (the recorder keeps receive times, unlike protoMQ's
+    ``state/clients``); without one, any since the broker started. Must match
+    the DUT's expectation like a live one. Returns ``(uid, proto)`` or None.
+    """
+    recorder = ctx.checkin_recorder
+    if recorder is None:
+        return None
+    from hil_controller.adapters.checkin_recorder import recorder_note
+
+    since = ctx.last_reset_at if fresh_only else 0.0
+    for rec in reversed(recorder.checkins_since(since, io_user)):
+        if proto in ("v1", "v2") and rec.proto != proto:
+            continue
+        why = expect.mismatch(rec.uid)
+        if why is not None:
+            rejected.setdefault(rec.uid, f"recorded check-in: {why}")
+            continue
+        ctx.log_line(
+            f"verify_checkin: {recorder_note(rec, since)} (recorded on the job broker "
+            "before this watcher subscribed)"
+        )
+        return rec.uid, rec.proto
+    return None
 
 
 async def _ensure_boot_identity(stage: dict[str, Any], ctx: BenchContext) -> None:
@@ -5087,7 +5457,10 @@ async def _stage_io_ws_expect(stage: dict[str, Any], ctx: BenchContext) -> None:
                 ctx.log_line(f"{stype}: running guarded step {step['type']}")
                 try:
                     _note_reset(step, ctx)
-                    await STAGE_HANDLERS[step["type"]](step, ctx)
+                    try:
+                        await STAGE_HANDLERS[step["type"]](step, ctx)
+                    finally:
+                        _finish_reset(step, ctx)
                 except Exception as exc:  # noqa: BLE001 — re-raised unchanged below
                     raise _IoStepFailed(exc) from exc
             messages = aiter(client.messages)
@@ -5458,12 +5831,53 @@ def walk_stages(stages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
             yield from walk_stages([step])
 
 
+#: esptool ``--after`` values that boot the app. An omitted ``after`` is
+#: esptool's default, ``hard_reset``.
+_BOOTING_AFTER = (None, "hard_reset", "watchdog_reset", "soft_reset")
+
+
+def _check_verify_after_boot(stages: list[dict[str, Any]]) -> None:
+    """Refuse a ``verify`` after an esptool write that already booted the app.
+
+    The app runs between the two sessions and writes its own flash (NVS,
+    filesystem) inside the image's range, so ``verify_flash`` then reports a
+    digest mismatch for a good write (matrix 2026-12-09 job ce4d82f7: ``flash
+    --after hard_reset`` then ``verify``). ``write_flash`` already hash-checks
+    every segment ("Hash of data verified"), so drop the verify, or end the
+    flash with ``after: no_reset`` and boot after the verify.
+    ``allow_after_reset: true`` on the verify stage opts out.
+    """
+    booted_at: int | None = None
+    for i, st in enumerate(stages):
+        stype = st.get("type")
+        esptool = str(st.get("flasher") or "esptool") == "esptool"
+        write = (stype == "flash" and esptool) or (
+            stype == "esptool_rescue" and st.get("action") == "write"
+        )
+        if write:
+            after = st.get("after")
+            after = None if after is None else str(after).strip().lower().replace("-", "_")
+            booted_at = i if after in _BOOTING_AFTER else None
+        elif stype == "verify" and booted_at is not None and not st.get("allow_after_reset"):
+            raise StageError(
+                f"stage {i} (verify) follows stage {booted_at} (flash), whose --after "
+                f"{stages[booted_at].get('after') or 'hard_reset (esptool default)'} boots the "
+                "app: the app writes its own flash before the verify reads it back, so "
+                "verify_flash reports a digest mismatch for a good write. write_flash already "
+                "hash-verifies each segment: drop the verify, or give the flash after: "
+                "no_reset and boot after the verify (allow_after_reset: true on the verify "
+                "to keep it anyway)"
+            )
+
+
 def validate_stages(stages: list[dict[str, Any]]) -> None:
     """Raise :class:`StageError` if any stage (or nested ``step``) has an unknown type.
 
     Called before a run starts so a typo'd stage fails fast at submit time
-    rather than mid-flash.
+    rather than mid-flash. Also refuses a ``verify`` after a flash that booted
+    the app (:func:`_check_verify_after_boot`).
     """
+    _check_verify_after_boot([s for s in stages if isinstance(s, dict)])
     for i, stage in enumerate(stages):
         for inner in walk_stages([stage]):
             stype = inner.get("type") if isinstance(inner, dict) else None
@@ -5506,19 +5920,147 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
 
     Refuses up front (before any stage touches the bench) when the DUT or any
     stage port parameter addresses one of the host's ``protected_usb_paths``.
+
+    Power-OFF outcomes seen by the stages are learned into the device's
+    ``power_control_effective`` (:mod:`hil_controller.power_learning`): an
+    ineffective OFF always, a verified drop only while this job's broker is up
+    (a drop seen before that may be the board rebooting by itself, not the
+    switch working).
     """
+    from hil_controller.power_learning import learn_power_control
+
     validate_stages(stages)
     _refuse_protected_usb_paths(stages, ctx)
+    stages = await _adapt_for_uart_bridge(stages, ctx)
+    async with learn_power_control(
+        ctx.db_path or None,
+        str(ctx.device.get("id") or "") or None,
+        source="job stage",
+        accept_effective=lambda: bool(ctx.protomq_port),
+        on_observe=ctx.note_power_outcome,
+    ):
+        await _run_stage_list(stages, ctx)
+
+
+async def _run_stage_list(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     total = len(stages)
     try:
         for i, stage in enumerate(stages, start=1):
             stype = stage["type"]
             ctx.log_line(f"── stage {i}/{total}: {stype} ──")
             _note_reset(stage, ctx)
-            await STAGE_HANDLERS[stype](stage, ctx)
+            try:
+                if _needs_serial_released(stage):
+                    async with _serial_released(ctx):
+                        await STAGE_HANDLERS[stype](stage, ctx)
+                else:
+                    await STAGE_HANDLERS[stype](stage, ctx)
+            finally:
+                _finish_reset(stage, ctx)
+        await _check_no_reset_after_checkin(ctx)
     finally:
         # Secrets-bearing images (LittleFS / firmware+secrets) never outlive the run.
         await _delete_secret_files(ctx)
+        if ctx.checkin_recorder is not None:
+            await ctx.checkin_recorder.stop()
+
+
+def _needs_serial_released(stage: dict[str, Any]) -> bool:
+    """Stages that open the DUT's port themselves (infra 5): ``esptool_rescue``
+    and every ``uf2-msc`` stage (its 1200-baud touch must drop DTR)."""
+    if stage.get("type") == "esptool_rescue":
+        return True
+    return stage.get("flasher") == "uf2-msc" and stage.get("type") in (
+        "enter_bootloader", "erase", "flash",
+    )
+
+
+#: esptool stages whose ``before`` a UART-bridge board turns into default_reset.
+_UART_RESET_STAGES = ("erase", "flash", "verify", "write_secrets_littlefs")
+
+
+async def _adapt_for_uart_bridge(
+    stages: list[dict[str, Any]], ctx: BenchContext
+) -> list[dict[str, Any]]:
+    """A UART-bridge board (CP210x / CH34x / FTDI) needs no touch and no probe.
+
+    esptool's DTR/RTS reset (``--before default_reset``) puts its chip in the
+    ROM at 115200 by itself. The native-USB route wasted ~2 min on eight
+    1200-baud touches on the CH9102 Feather V2, then probed at 921600 with
+    ``--after no_reset``, so every ``--before no_reset`` session after it got
+    "No serial data received" (matrix 2026-12-09 job 62045d4b). So, for such a
+    board: ``enter_bootloader`` (esptool) is skipped, and each esptool step's
+    ``before: no_reset`` becomes ``default_reset``. ``entry: touch`` on the
+    enter_bootloader stage or ``keep_before: true`` on a step opts out.
+    """
+    if ctx.native_usb_family or not any(
+        _is_esptool(st) and st.get("type") in (*_UART_RESET_STAGES, "enter_bootloader")
+        for st in stages
+    ):
+        return stages
+    if not await _uart_bridge_dut(ctx):
+        return stages
+    ctx.uart_bridge = True
+    out: list[dict[str, Any]] = []
+    changed: list[str] = []
+    for orig in stages:
+        st = dict(orig)
+        stype = st.get("type")
+        if (
+            stype == "enter_bootloader" and _is_esptool(st)
+            and str(st.get("entry") or "auto").lower() != "touch"
+        ):
+            st["skip_uart_bridge"] = True
+        elif (
+            stype in _UART_RESET_STAGES and _is_esptool(st) and not st.get("keep_before")
+            and str(st.get("before") or "").replace("-", "_") == "no_reset"
+        ):
+            st["before"] = "default_reset"
+            changed.append(stype)
+        out.append(st)
+    ctx.log_line(
+        "UART-bridge board: esptool's own DTR/RTS reset enters the ROM on every session "
+        "(no 1200-baud touch, no probe)"
+        + (f"; before: no_reset -> default_reset on {', '.join(changed)}" if changed else "")
+    )
+    return out
+
+
+#: Serial lines that only appear when the DUT has rebooted: ROM banners, reset
+#: reasons, a bootloop header, WipperSnapper's own boot banner.
+_RESET_AFTER_CHECKIN_MARKERS = re.compile(
+    r"ESP-ROM:|rst:0x[0-9a-fA-F]|invalid header|\[ws:boot\] build=|ESP Reset Reason:|"
+    r"task_wdt: Task watchdog got triggered|Guru Meditation Error|Rebooting\.\.\."
+)
+
+
+async def _check_no_reset_after_checkin(ctx: BenchContext) -> None:
+    """Fail the job when the DUT rebooted by itself after it checked in.
+
+    A firmware-bench run used to end ``pass`` with the DUT task-watchdog
+    rebooting mid-job (matrix D6 job 1be482a5). After a passing
+    ``verify_checkin`` the serial capture from that point is scanned for
+    reboot markers when the run ends. A stage that resets the DUT on purpose
+    (power_cycle, flash, rescue stages, ``inject_pixelwrite``, ``diagnose``,
+    a stage with ``expect_reset: true``) disarms it until the next
+    check-in. Job ``params.assert_no_reset_after_checkin: false`` turns it off.
+    """
+    offset = ctx.checkin_serial_offset
+    if offset is None or not ctx.assert_no_reset_after_checkin or not ctx.serial_log_path:
+        return
+    await asyncio.sleep(0.5)  # let the capture write its last lines
+    text = _read_serial_since(ctx.serial_log_path, offset)
+    m = _RESET_AFTER_CHECKIN_MARKERS.search(text or "")
+    if not m:
+        ctx.log_line("RESET_AFTER_CHECKIN_VERDICT ok=true (no reboot marker on serial)")
+        return
+    line = next((ln for ln in text.splitlines() if m.group(0) in ln), m.group(0)).strip()
+    ctx.log_line(f"RESET_AFTER_CHECKIN_VERDICT ok=false marker={m.group(0)!r}")
+    raise StageError(
+        f"the DUT rebooted after it checked in (serial: {line[:200]!r}). A mid-job reboot "
+        "is a failure, not a pass; set params.assert_no_reset_after_checkin: false, or "
+        "expect_reset: true on the stage that causes it, if it is intended"
+    )
 
 
 def _refuse_protected_usb_paths(stages: list[dict[str, Any]], ctx: BenchContext) -> None:

@@ -58,6 +58,10 @@ async def build_export_dict(db_path: str) -> dict[str, Any]:
                 dp.setdefault(r["device_id"], []).append(r["peripheral_id"])
 
         devices = []
+        # Not exported on purpose: the learned power_control_* columns
+        # (power_learning.py) and the availability bookkeeping. They are
+        # observations the bench makes, not configuration; written into the
+        # YAML they would read as a claim the next deploy has to re-observe.
         async with db.execute("SELECT * FROM devices ORDER BY id") as cur:
             for row in await cur.fetchall():
                 r = dict(row)

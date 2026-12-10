@@ -357,6 +357,18 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     except Exception:
         pass  # column already exists
 
+    # Learned power-control state (power_learning.py). Additive; no-op when present.
+    for col, ddl in (
+        ("power_control_effective", "INTEGER"),
+        ("power_control_checked_at", "TEXT"),
+        ("power_control_reason", "TEXT"),
+    ):
+        try:
+            await db.execute(f"ALTER TABLE devices ADD COLUMN {col} {ddl}")
+            await db.commit()
+        except Exception:
+            pass  # column already exists
+
     # Device/hub exclusivity leases.
     try:
         await db.execute(

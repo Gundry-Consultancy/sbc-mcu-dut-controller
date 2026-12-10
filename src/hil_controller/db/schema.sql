@@ -139,7 +139,14 @@ CREATE TABLE IF NOT EXISTS devices (
     -- 0 = a power-OFF that leaves this device enumerated is only logged (a board
     -- powered from elsewhere); NULL/1 = it fails as power_control_ineffective.
     -- A stage's require_power_drop overrides it. See adapters/power_verify.py.
-    require_power_drop  INTEGER
+    require_power_drop  INTEGER,
+    -- LEARNED (never seeded from or exported to the topology): did this
+    -- device's last presence-checked power-OFF drop it? NULL = unknown, 1 = a
+    -- verified drop, 0 = it stayed enumerated. Written by job stages, teardown,
+    -- the reconciler's probe and manual power. See power_learning.py.
+    power_control_effective  INTEGER,
+    power_control_checked_at TEXT,
+    power_control_reason     TEXT
 );
 
 -- Multi-VID/PID per device (bootloader, runtime, dfu, msc, ...).

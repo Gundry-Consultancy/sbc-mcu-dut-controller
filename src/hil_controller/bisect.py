@@ -335,6 +335,9 @@ class BisectRunner:
                 "firmware": {"url": asset_url},
                 "window_minutes": self.cfg.window_minutes,
                 "stages": self._stages,
+                # The verdict is the soft CHECKIN_VERDICT line; a reboot after it
+                # must not turn a version's verdict into a job error.
+                "assert_no_reset_after_checkin": False,
             },
             "secrets": self.cfg.secrets,
         }

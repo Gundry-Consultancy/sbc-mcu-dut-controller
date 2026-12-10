@@ -26,14 +26,28 @@ A device that was enumerated before the OFF and is not continuously gone after
 ``require_power_drop: false`` (per device in the topology, overridden per
 stage) turns the failure back into a logged warning, for boards known to keep
 power from another source.
+
+**Observed outcomes.** Every verified drop (:func:`await_absent` returning
+True) and every ineffective OFF (a :class:`PowerOffIneffectiveError` being
+built, raised or only logged) is reported to the power-OFF observer of the
+current context, if one is set (:func:`observing_power_off`). The controller
+uses it to learn, per device, whether its power switch really works
+(``devices.power_control_effective``, see :mod:`hil_controller.power_learning`).
+With no observer set, reporting is a no-op. Only code that knows which device
+the presence check belongs to sets an observer.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextvars import ContextVar
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 #: Log / error code for an OFF that left the DUT enumerated.
 POWER_CONTROL_INEFFECTIVE = "power_control_ineffective"
@@ -53,6 +67,44 @@ PRESENCE_SAMPLE_S = 3.0
 
 #: Presence callable: True while the DUT is enumerated.
 PresenceFn = Callable[[], Awaitable[bool]]
+
+
+#: ``observer(effective, detail)``: called synchronously with every observed
+#: power-OFF outcome in the current context.
+PowerOffObserver = Callable[[bool, str], None]
+
+_POWER_OFF_OBSERVER: ContextVar[PowerOffObserver | None] = ContextVar(
+    "power_off_observer", default=None
+)
+
+
+def report_power_off(effective: bool, detail: str = "") -> None:
+    """Hand one observed OFF outcome to the current observer (no-op without one).
+
+    ``effective=True``: the DUT left the bus and stayed gone (a verified drop).
+    ``effective=False``: the OFF left it enumerated. Never raises.
+    """
+    observer = _POWER_OFF_OBSERVER.get()
+    if observer is None:
+        return
+    try:
+        observer(effective, detail)
+    except Exception:  # noqa: BLE001 — an observer must never break a power path
+        log.warning("power-off observer raised", exc_info=True)
+
+
+@contextlib.contextmanager
+def observing_power_off(observer: PowerOffObserver | None) -> Generator[None, None, None]:
+    """Route OFF outcomes in this context (and tasks started from it) to *observer*.
+
+    ``None`` masks an outer observer (for code that checks presence on a port
+    that is not the observed device's).
+    """
+    token = _POWER_OFF_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _POWER_OFF_OBSERVER.reset(token)
 
 
 async def _sleep(seconds: float) -> None:
@@ -122,6 +174,9 @@ class PowerOffIneffectiveError(RuntimeError):
         self.detail = detail
         self.restore_error = restore_error
         super().__init__(self._message())
+        # Built only where an OFF was seen to leave the DUT enumerated (raised,
+        # or logged with require_power_drop: false): an observation either way.
+        report_power_off(False, self._message())
 
     def _message(self) -> str:
         return power_off_ineffective_message(
@@ -208,6 +263,7 @@ async def await_absent(
         absent = await probe_presence(present) is False
         streak = streak + 1 if absent else 0
         if streak > confirm_polls:
+            report_power_off(True, "device left the bus after the OFF and stayed gone")
             return True
         if streak == 0 and i >= start_polls - 1:
             return False

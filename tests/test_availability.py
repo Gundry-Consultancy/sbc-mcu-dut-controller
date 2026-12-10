@@ -76,6 +76,9 @@ def test_target_record_available_row() -> None:
         "kind": None,
         "reason": None,
         "retry_after": None,
+        "power_control_effective": None,
+        "power_control_checked_at": None,
+        "power_control_reason": None,
         "host": None,
     }
 

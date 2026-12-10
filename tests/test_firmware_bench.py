@@ -99,6 +99,10 @@ def _patch_collaborators(monkeypatch: pytest.MonkeyPatch):
     return calls
 
 
+#: Every secrets-writing job needs Wi-Fi (the stage refuses an empty SSID).
+_WIFI = {"WIFI_SSID": "bench-wifi", "WIFI_PASSWORD": "changeme"}
+
+
 def _adapter(tmp_path: Path, **params_over: Any) -> FirmwareBenchAdapter:
     bin_path = tmp_path / "combined.bin"
     bin_path.write_bytes(b"\x00" * 16)
@@ -118,7 +122,7 @@ def _adapter(tmp_path: Path, **params_over: Any) -> FirmwareBenchAdapter:
         job_id="job-1",
         device={"id": "dut-1", "serial_port": "/dev/ttyACM0", "solenoid_channel": 2},
         params=params,
-        secrets={"IO_USERNAME": "u", "IO_KEY": "k"},
+        secrets={"IO_USERNAME": "u", "IO_KEY": "k", **_WIFI},
         controller_ip="192.168.1.169",
     )
 
@@ -308,7 +312,7 @@ def test_anon_io_cred_from_job_id() -> None:
 def test_local_broker_derives_anon_creds_when_placeholder(tmp_path: Path) -> None:
     # Local (no io_url) write_secrets + placeholder creds → derive from job id.
     a = _adapter(tmp_path, stages=[{"type": "flash"}, {"type": "write_secrets_msc"}])
-    a.secrets = {"IO_USERNAME": "hil", "IO_KEY": "placeholder"}
+    a.secrets = {"IO_USERNAME": "hil", "IO_KEY": "placeholder", **_WIFI}
     a._build_stages(log_port="")
     assert a.secrets["IO_USERNAME"] == "job1"
     assert a.secrets["IO_KEY"] == "job1"
@@ -317,7 +321,7 @@ def test_local_broker_derives_anon_creds_when_placeholder(tmp_path: Path) -> Non
 def test_local_broker_preserves_real_creds(tmp_path: Path) -> None:
     # A real account must NOT be overwritten by the anon derivation.
     a = _adapter(tmp_path, stages=[{"type": "flash"}, {"type": "write_secrets_msc"}])
-    a.secrets = {"IO_USERNAME": "playground_example", "IO_KEY": "aio_realkey"}
+    a.secrets = {"IO_USERNAME": "playground_example", "IO_KEY": "aio_realkey", **_WIFI}
     a._build_stages(log_port="")
     assert a.secrets["IO_KEY"] == "aio_realkey"
 
@@ -329,7 +333,7 @@ def test_cloud_broker_no_anon_derivation(tmp_path: Path) -> None:
         tmp_path,
         stages=[{"type": "flash"}, {"type": "write_secrets_msc", "io_url": "io.adafruit.com"}],
     )
-    a.secrets = {}
+    a.secrets = dict(_WIFI)
     a._build_stages(log_port="")
     assert "IO_KEY" not in a.secrets
 
