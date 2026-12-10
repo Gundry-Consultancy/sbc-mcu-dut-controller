@@ -1084,6 +1084,22 @@ def _dmesg_line_is_for(line: str, busid: str) -> bool:
     return bool(sep) and port.isdigit() and f"usb {parent}-port{port}:" in line
 
 
+#: A kernel line about one USB device, interface or hub port: ``usb 1-1.2:``,
+#: ``usb 1-1-port2:``, ``usb usb1-port3:``, ``hub 1-1:1.0:``,
+#: ``cdc_acm 1-1.3:1.0:``. Lines without one (``dwc_otg ... Timed out waiting
+#: for FSM``, ``xhci_hcd 0000:01:00.0: HC died``) are host-wide.
+_USB_DEVICE_PREFIX_RE = re.compile(
+    r"(?<![\w.])(?:usb\d+-port\d+|\d+-\d+(?:\.\d+)*(?:-port\d+)?(?::\d+\.\d+)?):"
+)
+
+
+def _dmesg_line_counts_for(line: str, busid: str) -> bool:
+    """Busid-scoped filter for :func:`dmesg_usb_error_count`: lines for *busid*
+    or its hub port, plus host-wide lines that name no USB device at all (a
+    controller storm affects every device on the host, A-21)."""
+    return _dmesg_line_is_for(line, busid) or not _USB_DEVICE_PREFIX_RE.search(line)
+
+
 async def dmesg_usb_error_count(
     transport: Any, *, tail: int = 60, busid: str | None = None
 ) -> int:
@@ -1091,8 +1107,11 @@ async def dmesg_usb_error_count(
 
     Benign "new … device … using dwc_otg" lines are NOT counted (see
     :data:`USB_DMESG_ERROR_RE`). 0 = a clean bus; >0 = a dwc_otg/USB error storm.
-    With *busid*, only lines for that device or its hub port count, so an old
-    error from another board on a quiet host does not mark this one unhealthy.
+    With *busid*, a line about another device (``usb 1-1.3: error -71``) does
+    not count, so an old error from another board on a quiet host does not mark
+    this one unhealthy. Host-wide controller lines that name no device
+    (``dwc_otg ... Timed out waiting for FSM``) still count: a present device on
+    a storming host is not healthy.
     """
     try:
         res = await asyncio.wait_for(
@@ -1102,7 +1121,7 @@ async def dmesg_usb_error_count(
         return 0
     out = getattr(res, "stdout", "") or ""
     if busid:
-        out = "\n".join(ln for ln in out.splitlines() if _dmesg_line_is_for(ln, busid))
+        out = "\n".join(ln for ln in out.splitlines() if _dmesg_line_counts_for(ln, busid))
     return len(USB_DMESG_ERROR_RE.findall(out))
 
 
