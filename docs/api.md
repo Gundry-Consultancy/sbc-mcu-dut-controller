@@ -117,6 +117,25 @@ names its USB/IP receiver: an SSH host (e.g. `rpi-hil006`) attaches the busid
 and runs flash/serial there; `localhost` (or the bridge itself) attaches on the
 controller. Move one with `PATCH /v1/devices/{id}` `{"host_id": "rpi-hil006"}`.
 
+### `GET /v1/jobs?state=&device=&host=&limit=` — list jobs
+
+Recent jobs, newest first, as `{ "jobs": [ <snapshot>, … ] }` (the snapshot
+shape below). `state` filters by state: repeat it or comma-separate values;
+`state=active` is every non-terminal state (`queued | assigned | preparing |
+flashing | running`). `device` / `host` filter on the assigned device / host;
+`limit` is 1–500 (default 50). Use it before submitting to see what already
+holds the bench: today every firmware-bench protoMQ listens on the same fixed
+ports (protoMQ `main` has no port settings yet), so two jobs that both launch
+one on the same host collide (issue #21).
+
+### `GET /v1/leases?active_only=true` — exclusivity leases
+
+`[{ id, device_id, hub_host_id, job_id, kind, acquired_at, expires_at,
+released_at }]`. `kind` is `exclusive_device` (a job or learn run holds one
+DUT) or `exclusive_hub` (learn-usb holds a whole hub host). `active_only=false`
+includes released leases. `POST /v1/leases` / `DELETE /v1/leases/{id}` take
+and release one by hand (operator use).
+
 ### `GET /v1/jobs/{id}` — snapshot
 
 `{ id, state, result, … }`. `state` ∈ `queued | assigned | preparing |
@@ -664,6 +683,10 @@ broker's protos).
 The `protomq_ref` default is still `displays-v2-testing`, which
 `adafruit/protomq` `main` already contains. It flips to `main` after a bench
 check on `main` (issue #26). To try `main` now, pass `"protomq_ref": "main"`.
+The default is one controller setting, `HIL_FIRMWARE_BENCH_PROTOMQ_REF`
+(`run/controller.env`), used by firmware-bench, controller-launched pytest-suite
+brokers and the web Arduino WS Test form alike, so an operator can switch the
+whole controller to `main` (or back) with a restart and no code change.
 
 ---
 

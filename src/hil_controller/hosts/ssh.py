@@ -12,6 +12,28 @@ from hil_controller.hosts.base import ExecResult
 
 log = logging.getLogger(__name__)
 
+#: ``ExecResult.exit_status`` when the remote exit status is unknown: asyncssh
+#: reports ``None`` when the command died on a signal or the channel closed
+#: before an exit status arrived. It must never read as success (0), and it is
+#: not 1 either, so three-state checks such as ``host_recovery._node_state``
+#: (``test -e``: 0 present, 1 absent, else unknown) report it as unknown.
+UNKNOWN_EXIT_STATUS = -1
+
+
+def _exit_status(proc: Any) -> tuple[int, str]:
+    """``(exit_status, stderr note)`` for an asyncssh result or process.
+
+    A ``None`` exit status maps to :data:`UNKNOWN_EXIT_STATUS` with a note
+    naming the signal when asyncssh reports one.
+    """
+    status = getattr(proc, "exit_status", None)
+    if status is not None:
+        return int(status), ""
+    sig = getattr(proc, "exit_signal", None)
+    name = sig[0] if isinstance(sig, tuple) and sig else None
+    why = f"killed by signal {name}" if name else "no exit status (channel closed)"
+    return UNKNOWN_EXIT_STATUS, f"[ssh] remote exit status unknown: {why}\n"
+
 
 class SSHTransport:
     def __init__(
@@ -77,10 +99,11 @@ class SSHTransport:
                 result = await conn.run(
                     cmd, env=env, input=ssh_input, encoding="utf-8", errors="replace"
                 )
+            status, note = _exit_status(result)
             return ExecResult(
-                exit_status=result.exit_status or 0,
+                exit_status=status,
                 stdout=result.stdout or "",
-                stderr=result.stderr or "",
+                stderr=(result.stderr or "") + note,
             )
 
         # Streaming path: fire on_line per stdout line as it arrives (HIL capture
@@ -110,7 +133,9 @@ class SSHTransport:
 
                 await asyncio.gather(_pump_out(), _pump_err())
                 await proc.wait()
-                rc = proc.exit_status or 0
+                rc, note = _exit_status(proc)
+                if note:
+                    err_parts.append(note)
 
         return ExecResult(exit_status=rc, stdout="".join(out_parts), stderr="".join(err_parts))
 

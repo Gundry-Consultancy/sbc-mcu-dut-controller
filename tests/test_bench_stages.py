@@ -1182,3 +1182,15 @@ async def test_failed_verify_checkin_leaves_uid_unset(monkeypatch):
         [{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 1, "soft": True}], ctx
     )
     assert not ctx.protomq_uid
+
+
+@pytest.mark.asyncio
+async def test_launch_protomq_without_an_mqtt_port_fails_the_stage() -> None:
+    """A-4 / #21: a broker that announced no MQTT port fails launch_protomq itself."""
+    from hil_controller.adapters.bench_stages import _stage_launch_protomq
+
+    ctx = _ctx(_transport())
+    ctx.launch_protomq = AsyncMock(return_value=("192.168.1.169", 0))
+    with pytest.raises(StageError, match="no MQTT port"):
+        await _stage_launch_protomq({"type": "launch_protomq"}, ctx)
+    assert not ctx.protomq_port
