@@ -268,3 +268,19 @@ async def test_invalid_json_schema_values_fail_before_publish():
     tp.exec = AsyncMock(return_value=_result(1, stderr="unknown enum value"))
     with pytest.raises(ProtomqLaunchError, match="unknown enum"):
         await _launcher(tp).encode_payload({"i2c": {"add": {"types": {"0": "bad"}}}})
+
+
+def test_protomq_default_ref_is_one_switchable_setting(monkeypatch):
+    """A-3 prep: the default stays displays-v2-testing until the #26 bench check,
+    but every protoMQ path (incl. the Arduino WS Test form) reads one setting."""
+    from hil_controller import config as cfg
+    from hil_controller.web.router import _arduino_ws_defaults
+
+    monkeypatch.delenv("HIL_FIRMWARE_BENCH_PROTOMQ_REF", raising=False)
+    monkeypatch.setattr(cfg, "_settings", None)
+    assert cfg.Settings(_env_file=None).firmware_bench_protomq_ref == "displays-v2-testing"
+    monkeypatch.setenv("HIL_FIRMWARE_BENCH_PROTOMQ_REF", "main")
+    monkeypatch.setattr(cfg, "_settings", None)
+    assert cfg.get_settings().firmware_bench_protomq_ref == "main"
+    assert _arduino_ws_defaults()["protomq_ref"] == "main"
+    monkeypatch.setattr(cfg, "_settings", None)

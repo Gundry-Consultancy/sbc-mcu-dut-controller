@@ -149,15 +149,16 @@ sensors: imx519 (rpi-hil003) 2328×1748 warm vs 4656×3496 full, imx708
 warm size. A bare warm-frame ROI applied raw to a full still lands on empty
 bench, so always carry the frame size.
 
-**Known gap (2026-12-10):** `GET /v1/devices/{id}/camera/snapshot?res=warm`
-does *not* scale. It crops the warm frame with the stored coords as-is and
-ignores `roi_frame_*` (`src/hil_controller/api/cameras.py`, the warm branch
-passes `ref_w/ref_h=None`). A device ROI saved against the full frame therefore
-lands 2× off on a warm crop. Until that's fixed, save the device ROI
-(`PUT …/camera/roi`) with the **warm** frame's `frame_width`/`frame_height`
-(e.g. 2328×1748 on rpi-hil003); then both `res=warm` and `res=full` crop
-correctly. `capture_display` is unaffected: it scales from the
-`frame_w`/`frame_h` in the stage's own `roi`.
+Both `GET /v1/devices/{id}/camera/snapshot?res=warm` and `res=full` scale
+the stored coords from `roi_frame_*` to the fetched frame, so an ROI saved
+against either the warm or the full frame crops correctly on both. (Before
+2026-12-10 `res=warm` ignored `roi_frame_*` and cropped with the raw coords; a
+full-frame ROI landed 2x off. Legacy rows with no `roi_frame_*` are still used
+1:1.) `capture_display` scales from the `frame_w`/`frame_h` in the stage's own
+`roi`, and logs the camera-server's `X-Exposure-Us` / `X-Analogue-Gain` /
+`X-Manual-Exposure-Verified`; a `capture_display: WARNING camera did not
+report the applied exposure` line means that host's camera-server predates
+the manual-exposure fix: redeploy it.
 
 Endpoints (full detail: `docs/api.md` "Cameras & ROIs"):
 

@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from hil_controller.auth.principal import Principal
 from hil_controller.auth.tokens import require_auth
@@ -119,7 +119,19 @@ class JobSnapshot(BaseModel):
     created_at: str
     started_at: str | None
     finished_at: str | None
-    summary: str | None
+    #: ``{"CHECKIN_VERDICT": {"ok": "true", ...}, ...}``: every ``*_VERDICT``
+    #: line the job logged, last per verdict (written when the job ends).
+    summary: dict[str, Any] | str | None = None
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary_json(cls, v: Any) -> Any:
+        if isinstance(v, str) and v.startswith("{"):
+            try:
+                return json.loads(v)
+            except ValueError:
+                return v
+        return v
 
 
 class WaitResponse(BaseModel):
@@ -187,6 +199,74 @@ async def submit_job(request: Request, body: JobRequest, _auth: Auth) -> JobSubm
         wait_url=f"{base}/v1/jobs/{job_id}/wait",
         since=0,
     )
+
+
+#: Every job state (docs/api.md). ``active`` in a ``state`` filter = the
+#: non-terminal ones.
+JOB_STATES = (
+    "queued", "assigned", "preparing", "flashing", "running",
+    "finished", "failed", "cancelled", "error", "timeout",
+)
+ACTIVE_JOB_STATES = ("queued", "assigned", "preparing", "flashing", "running")
+
+
+class JobList(BaseModel):
+    jobs: list[JobSnapshot]
+
+
+@router.get("", response_model=JobList)
+async def list_jobs(
+    request: Request,
+    _auth: Auth,
+    state: Annotated[
+        list[str] | None,
+        Query(description="Filter by state; repeat or comma-separate. 'active' = non-terminal."),
+    ] = None,
+    device: str | None = None,
+    host: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> JobList:
+    """Recent jobs, newest first (issue #21: see which jobs hold the bench /
+    a protoMQ before submitting another)."""
+    wanted: set[str] = set()
+    for item in state or []:
+        for raw in str(item).split(","):
+            value = raw.strip().lower()
+            if not value:
+                continue
+            if value == "active":
+                wanted.update(ACTIVE_JOB_STATES)
+            elif value in JOB_STATES:
+                wanted.add(value)
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"unknown job state {value!r}; one of {', '.join(JOB_STATES)}, active",
+                )
+    sql = (
+        "SELECT id, state, result, assigned_host, assigned_device, created_at, started_at, "
+        "finished_at, summary FROM jobs"
+    )
+    where: list[str] = []
+    args: list[Any] = []
+    if wanted:
+        where.append(f"state IN ({','.join('?' * len(wanted))})")
+        args.extend(sorted(wanted))
+    if device:
+        where.append("assigned_device = ?")
+        args.append(device)
+    if host:
+        where.append("assigned_host = ?")
+        args.append(host)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    args.append(limit)
+    db_path: str = request.app.state.db_path
+    async with get_db(db_path) as db:
+        cur = await db.execute(sql, args)
+        rows = [dict(r) for r in await cur.fetchall()]
+    return JobList(jobs=[JobSnapshot(**r) for r in rows])
 
 
 @router.get("/{job_id}", response_model=JobSnapshot)
