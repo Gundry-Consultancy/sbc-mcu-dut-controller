@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from hil_controller.auth.principal import Principal
 from hil_controller.auth.tokens import require_auth
@@ -119,7 +119,19 @@ class JobSnapshot(BaseModel):
     created_at: str
     started_at: str | None
     finished_at: str | None
-    summary: str | None
+    #: ``{"CHECKIN_VERDICT": {"ok": "true", ...}, ...}``: every ``*_VERDICT``
+    #: line the job logged, last per verdict (written when the job ends).
+    summary: dict[str, Any] | str | None = None
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary_json(cls, v: Any) -> Any:
+        if isinstance(v, str) and v.startswith("{"):
+            try:
+                return json.loads(v)
+            except ValueError:
+                return v
+        return v
 
 
 class WaitResponse(BaseModel):

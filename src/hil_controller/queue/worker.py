@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shlex
@@ -14,6 +15,7 @@ from typing import Any
 
 from hil_controller.adapters.base import DeviceAdapter
 from hil_controller.queue.events import EventBus
+from hil_controller.verdicts import collect_verdicts
 
 log = logging.getLogger(__name__)
 
@@ -65,9 +67,14 @@ class JobWorker:
         self._protomq_observer: Any | None = None
         self._ctrl_protomq: Any | None = None
         self._hil_capture: Any | None = None
+        #: ``*_VERDICT`` lines seen in this job's logs (last per verdict wins),
+        #: written to ``jobs.summary`` as JSON on the terminal state (#29).
+        self._verdicts: dict[str, dict[str, str]] = {}
 
     async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         await self.event_bus.publish(self.job_id, {"kind": kind, "payload": payload})
+        if kind == "log":
+            collect_verdicts(payload.get("msg"), self._verdicts)
         if self.db_path:
             from hil_controller.db.connection import append_event, get_db, update_job_state
 
@@ -77,6 +84,8 @@ class JobWorker:
                     kw: dict[str, Any] = {}
                     if "result" in payload:
                         kw["result"] = payload["result"]
+                    if payload["state"] in TERMINAL_STATES and self._verdicts:
+                        kw["summary"] = json.dumps(self._verdicts, sort_keys=True)
                     await update_job_state(db, self.job_id, payload["state"], **kw)
         if kind == "state":
             await self._sync_camera_settings(payload["state"])

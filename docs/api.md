@@ -100,7 +100,10 @@ controller. Move one with `PATCH /v1/devices/{id}` `{"host_id": "rpi-hil006"}`.
 
 ### `GET /v1/jobs/{id}` — snapshot
 
-`{ id, state, result, … }`. `state` ∈ `queued | assigned | preparing |
+`{ id, state, result, summary, … }`. `summary` (set when the job ends) holds
+every `*_VERDICT` line the job logged, parsed, last line per verdict:
+`{"CHECKIN_VERDICT": {"ok": "true", "uid": "…"}, "PROTO_SEND_VERDICT": {…}}`
+(values are strings, as logged). `null` when no stage logged a verdict. `state` ∈ `queued | assigned | preparing |
 flashing | running | finished | failed | cancelled | error | timeout`.
 (`firmware-bench` runs its whole stage pipeline inside the **`flashing`** phase,
 then holds in **`running`** until the window/lease expires.)
