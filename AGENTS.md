@@ -26,6 +26,8 @@ from public `main`, and the live bench topology is `run/topology.yaml` here
 - Python 3.12, `ruff` + `mypy` + `pytest` (`pytest tests/`, asyncio auto mode).
 - **No secrets in the repo** — example creds only (`bench-wifi` / `changeme` /
   `dev-token-change-me`); real values live in the deploy host's `run/controller.env`.
+- `git blame`: run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once;
+  for files #45 touched (CRLF churn) use `git blame -w`.
 - Topology YAML seeds a runtime SQLite DB; live device status lives in the DB,
   not the YAML.
 - App-specific skills (WipperSnapper Arduino/Python) are canonical here under

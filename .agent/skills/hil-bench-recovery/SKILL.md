@@ -96,8 +96,8 @@ With `HIL_AVAIL_ACTIVE_PROBE` unset/true:
    while the DUT behind it is dead): `HIL_AVAIL_FORCE_POWER_PROBE=true` (all
    devices) or `force_power_probe: true` on one device (topology YAML or
    `PATCH /v1/devices/{id}`; save it with `POST /v1/topology/save`) skips the
-   presence-first check and always power-probes. Only the per-device field
-   lets the probe switch a shared channel.
+   presence-first check and always power-probes. A shared channel is only
+   switched with the separate per-device `allow_shared_channel_probe: true`.
 
 With `HIL_AVAIL_ACTIVE_PROBE=false` everything is checked passively (no power
 switched, overrides included). Channel-less MCUs are expected to be

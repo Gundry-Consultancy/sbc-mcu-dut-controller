@@ -7,11 +7,13 @@ on:
       - "src/**"
       - "tests/**"
       - "pyproject.toml"
+      - ".github/workflows/hil-controller-ci.yml"
   pull_request:
     paths:
       - "src/**"
       - "tests/**"
       - "pyproject.toml"
+      - ".github/workflows/hil-controller-ci.yml"
 
 jobs:
   test:
@@ -36,3 +38,61 @@ jobs:
 
       - name: Test
         run: pytest --cov=hil_controller --cov-report=term-missing
+
+  # The generic protobuf sender's node scripts (SEND_JSON_JS / DECODE_FRAMES_JS)
+  # and the vendored-protoMQ V1 parity test skip in the job above (no built
+  # protoMQ, submodule not checked out). Build protoMQ at the vendored pin
+  # against the Wippersnapper_Protobuf ref the builders target, and fail if
+  # any of them still skips (A-27).
+  node-sender:
+    permissions:
+      contents: read  # npm ci runs third-party install scripts
+    runs-on: ubuntu-latest
+    env:
+      PROTOBUF_REF: 7e536f8dda59b940c2993d9f2e1ca38c68bb2dd8  # api-v2, Protobuf#247
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out vendor/protomq (pinned submodule)
+        run: git submodule update --init --depth 1 vendor/protomq
+
+      # protoMQ's import-protos reads ../Wippersnapper_Protobuf/proto (.env.example.json)
+      - uses: actions/checkout@v4
+        with:
+          repository: adafruit/Wippersnapper_Protobuf
+          ref: ${{ env.PROTOBUF_REF }}
+          path: vendor/Wippersnapper_Protobuf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"  # protomq .tool-versions
+          cache: npm
+          cache-dependency-path: vendor/protomq/package-lock.json
+
+      - name: Build protoMQ protos
+        working-directory: vendor/protomq
+        run: |
+          cp -f .env.example.json .env.json
+          npm ci
+          npm run import-protos
+          test -f protobufs/bundle.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[test,mcp]"  # mcp: the MCP proto_send tool test
+
+      - name: Node sender tests
+        shell: bash  # -eo pipefail: a failing pytest fails the step despite the tee
+        env:
+          HIL_PROTOMQ_DIR: ${{ github.workspace }}/vendor/protomq
+        run: |
+          set -o pipefail
+          pytest tests/test_proto_send.py tests/test_ws_display_json.py -rs | tee node-tests.log
+          if grep -E "HIL_PROTOMQ_DIR|submodule not checked out" node-tests.log; then
+            echo "::error::node / vendored-protoMQ tests were skipped"
+            exit 1
+          fi

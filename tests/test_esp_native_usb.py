@@ -422,7 +422,7 @@ async def test_auto_spelling_probes_the_version_once_per_job() -> None:
         f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="auto", cli_cache=cache)
         await f.erase(before="no_reset", after="no_reset")
     versions = [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
-    assert len(versions) == 1 and cache == {"style": "v5"}
+    assert len(versions) == 1 and cache == {"style": "v5", "version": (5, 7)}
     assert all("erase-flash" in c for c in pi.esptool())
 
 
@@ -712,3 +712,62 @@ def test_arduino_exec_s2_falls_back_without_busid_or_shell() -> None:
     bridge = MagicMock()
     bridge.bridge = MagicMock(spec=EspUsbipBridgeClient)
     assert _arduino(c, bridge, METRO).effective_flash_mode() == "usbip"
+
+
+# --------------------------------------------------------------------------- #
+# A-36 (#47 review low 9): --after watchdog_reset needs esptool >= 4.8
+# --------------------------------------------------------------------------- #
+def test_esptool_version_parsing() -> None:
+    from hil_controller.adapters.flashers.esptool import esptool_version
+
+    assert esptool_version("esptool v5.7.0\n5.7.0") == (5, 7)
+    assert esptool_version("esptool.py v4.8.1") == (4, 8)
+    assert esptool_version("esptool.py v4.7.0") == (4, 7)
+    assert esptool_version("command not found") is None
+    # review: a warning line ahead of the banner is not the esptool version
+    assert esptool_version("Python 3.11 is deprecated\nesptool.py v4.8.1\n4.8.1") == (4, 8)
+    assert esptool_version("WARNING: Python 3.9.2\n5.1.0") == (5, 1)
+    assert esptool_version("Python 3.11.2") is None
+
+
+@pytest.mark.parametrize(
+    ("version", "refused"),
+    [("esptool.py v4.7.0", True), ("esptool.py v4.8.1", False), ("esptool v5.1.0", False)],
+)
+async def test_watchdog_reset_needs_esptool_4_8(version: str, refused: bool) -> None:
+    from hil_controller.adapters.flashers.base import FlasherError
+
+    pi = BenchPi(ROM_OTG, esptool_version=version)
+    f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="auto", cli_cache={})
+    if refused:
+        with pytest.raises(FlasherError, match=r"watchdog_reset needs esptool >= 4\.8 .*4\.7"):
+            await f.erase(before="no_reset", after="watchdog_reset")
+        assert pi.esptool() == []  # refused before any esptool session
+    else:
+        await f.erase(before="no_reset", after="watchdog_reset")
+        assert len(pi.esptool()) == 1
+
+
+async def test_watchdog_reset_unchecked_with_a_fixed_spelling() -> None:
+    pi = BenchPi(ROM_OTG, esptool_version="esptool.py v4.7.0")
+    f = EsptoolFlasher(transport=pi, port=BY_PATH, cli="legacy", cli_cache={})
+    await f.erase(before="no_reset", after="watchdog_reset")
+    assert not [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
+
+
+
+async def test_watchdog_reset_refused_before_any_board_session() -> None:
+    """A-36 review: the refusal happens in run_stages' preflight, before
+    enter_bootloader or the erase touch the board (no esptool session, no
+    1200-baud touch), with one ``esptool version`` call for the whole job."""
+    from hil_controller.adapters.bench_stages import StageError
+
+    pi = BenchPi(ROM_OTG, esptool_version="esptool.py v4.7.0\n4.7.0")
+    ctx = _ctx(pi, METRO, esptool_cli="auto")
+    stages = [s for s in default_stages_for(METRO) if s["type"] != "power_cycle"]
+    assert any(s.get("after") == "watchdog_reset" for s in stages)
+    with pytest.raises(StageError, match=r"preflight: .*watchdog_reset needs esptool >= 4\.8"):
+        await run_stages(stages, ctx)
+    versions = [c for c in pi.calls if c[1:4] == ["-m", "esptool", "version"]]
+    assert len(versions) == 1
+    assert [c for c in pi.calls if c not in versions] == []  # nothing else ran

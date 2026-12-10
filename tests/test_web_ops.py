@@ -464,3 +464,19 @@ def test_redact_masks_nested_and_embedded_values():
     assert out["params"]["stages"][0]["device_key"] == "dev-123"  # identifier, not a secret
     assert SECRET_KEY not in json.dumps(out)
     assert req["secrets"]["IO_KEY"] == SECRET_KEY  # input untouched
+
+
+def test_prepare_raw_job_agentjob_uses_the_device_flash_cycle() -> None:
+    """A-1: the raw-JSON page builds an AgentJob with its device's flash cycle."""
+    from hil_controller.web.ops_views import prepare_raw_job
+
+    job = {"runtime": "wippersnapper-arduino", "device_id": "mcu-pico-w-hil006",
+           "firmware": {"url": "https://example.org/fw.uf2"}}
+    devices = {"mcu-pico-w-hil006": {"id": "mcu-pico-w-hil006", "model": "Raspberry Pi Pico W",
+                                     "flasher": None, "usb": None}}
+    out = prepare_raw_job(json.dumps(job), devices=devices)
+    assert out["errors"] == []
+    types = [s["type"] for s in out["request"]["params"]["stages"]]
+    assert types[:3] == ["enter_bootsel", "picotool_rescue", "power_cycle"]
+    esp = prepare_raw_job(json.dumps(job))  # no device rows: the ESP32 esptool cycle
+    assert esp["request"]["params"]["stages"][0]["type"] == "enter_bootloader"

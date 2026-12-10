@@ -1,0 +1,15 @@
+# Commits that only reformat, skipped by `git blame` (GitHub's blame view reads
+# this file automatically). Locally, run once:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# c93c592 (#45) rewrote ~20 files from CRLF back to LF; content unchanged.
+#
+# Not listed on purpose: da588ac and 973d8b6, the two #45 commits that wrote
+# those files with Windows line endings. They also carry real changes (~1.8k
+# and ~180 lines), and skipping them makes blame misattribute about a thousand
+# of those lines. For the files #45 touched, use `git blame -w` instead: it
+# treats CR as whitespace and attributes every line to the commit that really
+# changed it.
+
+# Normalize line endings to LF in files touched by the review fixes (#45)
+c93c59292c1d993ef007382ba6532c533463db67

@@ -16,6 +16,12 @@ Streamable HTTP: `job_guide`, `list_targets`, `read_skill`, `prepare_job`,
 (builds an `inject_protobuf` stage + `protobuf_ref` pin; no hardware), and
 `identify_device` (chip + MAC of the board on a device's port vs its record, for
 surveys; writes nothing, but a UART-bridge board's app restarts). See `docs/mcp.md`.
+Firmware: `upload_firmware` takes one base64 image up to 2 MiB;
+`upload_firmware_chunk` takes up to 32 MiB as ordered base64 chunks of at most
+2 MiB each (same `upload_id`, `index` 0, 1, …, `final: true` + `filename` +
+optional `sha256` on the last); a **stdio** `hil-mcp` also offers
+`upload_firmware_file` (a path on your own machine). Each returns `path`: pass it
+as `params.firmware.path`.
 WipperSnapper Arduino jobs on boards with **no USB drive** (Huzzah32, Feather
 ESP32 V2, ESP32-C3/C5/C6) need nothing extra: `secrets_storage` defaults to
 `auto`, and the bench writes secrets.json as a LittleFS image in the same
@@ -43,6 +49,10 @@ require a dummy firmware artifact.
 - Base URL: `http://tachyon-16ee27b8.ostrich-escalator.ts.net:8080` over
   Tailscale, or the controller's current LAN address on port 8080. CI passes it
   as `HIL_API_BASE`. LAN DHCP addresses can change; do not assume `.169`.
+  **If the MagicDNS name does not resolve or times out** (seen from Windows dev
+  machines whose resolver ignores Tailscale's DNS), use the controller's
+  Tailscale IP (`tailscale ip -4 <controller>` or the admin console) or its LAN
+  address instead; only the host part of `HIL_API_BASE` changes.
   `HIL_CONTROLLER_IP` must advertise the current DUT-reachable LAN address for
   per-job protoMQ, even when the agent reaches the API over Tailscale.
 - Every `/v1/*` call: `Authorization: Bearer $HIL_API_TOKEN`. Tokens are static
@@ -56,6 +66,10 @@ require a dummy firmware artifact.
 ```
 GET  /v1/targets                                  → what can run right now
 POST /v1/firmware?filename=fw.combined.bin        → { path, sha256, … }   (raw body = the .bin)
+   … or skip the upload: params.firmware = {"artifact": {"repo": "owner/name", "run_id": N,
+       "name": "<artifact>"}, "member": "*combined.bin", "sha256"?: "…"}
+       (the controller fetches CI's artifact itself with HIL_FIRMWARE_FETCH_TOKEN;
+       repo must match HIL_FIRMWARE_FETCH_REPOS, see docs/api.md)
 POST /v1/jobs                                     → 202 { id }
 GET  /v1/jobs/{id}/wait?since=N&timeout=10        → { events, next_since, state }
 GET  /v1/jobs/{id}/assets                         → { assets: [serial.log, protomq.log, …] }

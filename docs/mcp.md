@@ -95,6 +95,13 @@ emitted after their actual cloud assertion, not merely a boot/Wi-Fi banner.
 1. Call `job_guide`, `list_targets`, and `list_skills`.
 2. Read `hil-job-api` and the relevant current task skill with `read_skill`.
 3. Call `prepare_job` to inspect a redacted request without running hardware.
+   With `firmware` and no `params.stages`, the flash cycle in the preview (and
+   in `submit_job`) is the target device's own, read from
+   `GET /v1/devices/{id}`: esptool for ESP32, the native-USB S2/S3 cycle,
+   UF2-MSC or bossac for SAMD, `enter_bootsel` + `picotool_rescue load` for
+   RP2040/RP2350. If the record can't be read, the preview carries a
+   `device_note` and the ESP32 esptool cycle is used; pass `params.stages`
+   to choose yourself.
 4. Call `submit_job` with the **original AgentJob**, not the redacted preview.
 5. Poll `wait_job` using `since=next_since` (each wait is at most 30 seconds).
 6. Stop on finished/failed/cancelled/error/timeout; inspect result and verdicts
