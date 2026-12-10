@@ -181,3 +181,27 @@ async def test_submit_rejects_a_malformed_artifact(authed_client) -> None:
     r = await authed_client.post("/v1/jobs", json=body)
     assert r.status_code == 422
     assert "artifact.repo" in r.text
+
+
+async def test_firmware_bench_resolves_an_artifact(tmp_path: Path, monkeypatch) -> None:
+    """firmware-bench hands params.firmware.artifact to resolve_firmware_local."""
+    from pathlib import PurePosixPath
+    from unittest.mock import AsyncMock
+
+    from tests.test_firmware_bench import _adapter
+
+    seen: list[dict] = []
+    fetched = tmp_path / "fetched.bin"
+    fetched.write_bytes(IMAGE)
+
+    async def fake_resolve(fw, **kw):
+        seen.append(dict(fw))
+        return str(fetched)
+
+    monkeypatch.setattr(ff, "resolve_firmware_local", fake_resolve)
+    monkeypatch.setenv("HIL_FIRMWARE_FETCH_TOKEN", "ghs_test")
+    a = _adapter(tmp_path, firmware={"artifact": ART, "member": "*combined.bin"})
+    a.bind_runtime(emit=AsyncMock(), db_path=None, job_id="job-1")
+    remote = await a._stage_firmware(PurePosixPath("/tmp/hil/job-1"))
+    assert seen and seen[0]["artifact"] == ART
+    assert str(remote).endswith("firmware.bin")
