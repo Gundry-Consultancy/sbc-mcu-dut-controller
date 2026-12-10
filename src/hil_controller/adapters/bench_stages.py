@@ -4365,6 +4365,32 @@ async def _send_with_echo(
     return resp
 
 
+def _camera_exposure_log_line(headers: Any, exposure_us: int, gain: float) -> str:
+    """Log line for what the camera-server applied to a manual full-res still.
+
+    The camera-server (tools/camera-server, PR #58) reports ``X-Exposure-Us``,
+    ``X-Analogue-Gain`` and ``X-Manual-Exposure-Verified`` on a manual
+    ``?full=1&exposure=..`` still, and returns 503 instead of an auto-exposed
+    frame. A host still running the older server sends none of them and may
+    hand back an auto-exposed frame silently, so flag that as a WARNING.
+    """
+    applied = headers.get("X-Exposure-Us")
+    applied_gain = headers.get("X-Analogue-Gain")
+    verified = headers.get("X-Manual-Exposure-Verified")
+    if applied is None or verified is None:
+        return (
+            f"capture_display: WARNING camera did not report the applied exposure "
+            f"(requested exposure_us={exposure_us} gain={gain}; missing "
+            f"X-Exposure-Us/X-Manual-Exposure-Verified): the camera-server on this host "
+            f"predates manual-exposure verification and may return an auto-exposed "
+            f"frame. Redeploy it (scripts/deploy-camera-server.sh)."
+        )
+    return (
+        f"capture_display: camera applied exposure_us={applied} gain={applied_gain} "
+        f"verified={verified} (requested exposure_us={exposure_us} gain={gain})"
+    )
+
+
 async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> None:
     """Capture a camera proof of the DUT panel and write it for harvesting.
 
@@ -4423,6 +4449,7 @@ async def _stage_capture_display(stage: dict[str, Any], ctx: BenchContext) -> No
     async with httpx.AsyncClient(timeout=40.0) as c:
         r = await c.get(url)
         r.raise_for_status()
+    ctx.log_line(_camera_exposure_log_line(r.headers, exposure, gain))
     im = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
     if im is None:
         raise StageError("capture_display: could not decode camera frame")

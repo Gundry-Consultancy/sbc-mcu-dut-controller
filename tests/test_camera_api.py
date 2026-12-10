@@ -227,6 +227,48 @@ async def test_set_roi_autodetects_frame_dims(client, monkeypatch):
     assert r.json()["roi_frame_width"] == 2328
 
 
+async def _warm_snapshot_crop_size(client, monkeypatch, tag, roi, frame_wh):
+    """Store ``roi`` for a device, serve a ``frame_wh`` warm frame, return the crop size."""
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from hil_controller.api import cameras as cam_api
+
+    fw, fh = frame_wh
+    _, enc = cv2.imencode(".jpg", np.full((fh, fw, 3), 200, dtype=np.uint8))
+
+    async def _fake_fetch(url):  # noqa: ANN001
+        return enc.tobytes()
+
+    monkeypatch.setattr(cam_api, "_fetch_frame", _fake_fetch)
+    await _create_camera(client, f"{tag}-cam", "http://cam/shot.jpg")
+    await _create_host_and_device(client, f"{tag}-host", f"{tag}-dev")
+    await _assign_camera(f"{tag}-dev", f"{tag}-cam")
+    r = await client.put(f"/v1/devices/{tag}-dev/camera/roi", json=roi, headers=AUTH)
+    assert r.status_code == 200, r.text
+    r = await client.get(f"/v1/devices/{tag}-dev/camera/snapshot?res=warm", headers=AUTH)
+    assert r.status_code == 200, r.text
+    out = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    h, w = out.shape[:2]
+    return w, h
+
+
+@pytest.mark.asyncio
+async def test_warm_snapshot_scales_roi_drawn_on_full_res_frame(client, monkeypatch):
+    """res=warm must scale an ROI calibrated on a bigger (full-res) frame."""
+    roi = {"x": 100, "y": 60, "w": 80, "h": 40, "frame_width": 400, "frame_height": 200}
+    assert await _warm_snapshot_crop_size(client, monkeypatch, "ws1", roi, (200, 100)) == (
+        40,
+        20,
+    )
+
+
+@pytest.mark.asyncio
+async def test_warm_snapshot_matching_frame_is_unscaled(client, monkeypatch):
+    roi = {"x": 10, "y": 10, "w": 50, "h": 30, "frame_width": 200, "frame_height": 100}
+    assert await _warm_snapshot_crop_size(client, monkeypatch, "ws2", roi, (200, 100)) == (50, 30)
+
+
 # ---------------------------------------------------------------------------
 # ROI-based focus
 # ---------------------------------------------------------------------------
