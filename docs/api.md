@@ -119,7 +119,11 @@ and release one by hand (operator use).
 
 ### `GET /v1/jobs/{id}` — snapshot
 
-`{ id, state, result, … }`. `state` ∈ `queued | assigned | preparing |
+`{ id, state, result, summary, … }`. `summary` (set when the job ends) holds
+every `*_VERDICT` line the job's stages logged on the controller's own `bench` stream (DUT serial,
+broker and script output are ignored), parsed, last line per verdict:
+`{"CHECKIN_VERDICT": {"ok": "true", "uid": "…"}, "PROTO_SEND_VERDICT": {…}}`
+(values are strings, as logged). `null` when no stage logged a verdict. `state` ∈ `queued | assigned | preparing |
 flashing | running | finished | failed | cancelled | error | timeout`.
 (`firmware-bench` runs its whole stage pipeline inside the **`flashing`** phase,
 then holds in **`running`** until the window/lease expires.)
