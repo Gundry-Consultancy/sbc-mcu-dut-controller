@@ -3,8 +3,8 @@
 Stages report their outcome as verdict lines in the event stream
 (``CHECKIN_VERDICT ok=true uid=...``, ``INJECT_VERDICT ...``,
 ``PICOTOOL_VERDICT ...``, ``PROTO_SEND_VERDICT ...``). The worker feeds every
-log message through :func:`collect_verdicts`; on the terminal state the
-collected dict is written to ``jobs.summary`` as JSON, so
+log message on a :data:`VERDICT_STREAMS` stream through
+:func:`collect_verdicts`; on the terminal state the collected dict is written to ``jobs.summary`` as JSON, so
 ``GET /v1/jobs/{id}`` answers "did it check in?" without scraping events.
 The last line of each verdict wins.
 """
@@ -21,6 +21,11 @@ _KV_RE = re.compile(r'([A-Za-z_][\w.-]*)=("([^"]*)"|\S*)')
 #: Most verdict names / keys kept, and longest value, so a noisy log can't
 #: grow the summary without bound.
 MAX_VERDICTS = 64
+#: Log streams verdicts are read from: the controller's own stage log
+#: (``ctx.log_line`` -> ``bench``). DUT serial, broker output and script
+#: stdout/stderr are not trusted: firmware printing ``CHECKIN_VERDICT ok=true``
+#: on its UART must not set the job's summary.
+VERDICT_STREAMS = frozenset({"bench"})
 MAX_KEYS = 32
 MAX_VALUE = 300
 

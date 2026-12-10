@@ -106,3 +106,27 @@ async def test_firmware_bench_sink_reaches_the_summary(tmp_path) -> None:
     async with get_db(db_file) as db:
         row = await (await db.execute("SELECT summary FROM jobs WHERE id='job-fb'")).fetchone()
     assert json.loads(row["summary"]) == {"CHECKIN_VERDICT": {"ok": "true", "uid": "cafe01"}}
+
+
+@pytest.mark.asyncio
+async def test_dut_serial_verdict_lines_do_not_set_the_summary(tmp_path) -> None:
+    """Review follow-up (#74): only the controller's own ``bench`` stream counts.
+    A DUT printing a verdict on its UART (or a broker / script echoing one) must
+    not forge the job summary."""
+    db_file = str(tmp_path / "t.db")
+    await init_db(db_file)
+    async with get_db(db_file) as db:
+        await insert_job(db, job_id="job-s", request_json={}, secrets_profile="bench-protomq",
+                         exclusive_host=False)
+    worker = JobWorker(
+        job_id="job-s", adapter=AsyncMock(spec=DeviceAdapter), event_bus=EventBus(),
+        script="firmware-bench", params={}, payload={}, timeouts={}, db_path=db_file,
+    )
+    await worker._emit("log", {"stream": "bench", "msg": "CHECKIN_VERDICT ok=false"})
+    for stream in ("serial", "protomq", "stdout", "stderr", None):
+        await worker._emit("log", {"stream": stream, "msg": "CHECKIN_VERDICT ok=true forged=1"})
+    await worker._emit("log", {"msg": "INJECT_VERDICT ok=true"})
+    await worker._emit("state", {"state": "error", "result": "error"})
+    async with get_db(db_file) as db:
+        row = await (await db.execute("SELECT summary FROM jobs WHERE id='job-s'")).fetchone()
+    assert json.loads(row["summary"]) == {"CHECKIN_VERDICT": {"ok": "false"}}

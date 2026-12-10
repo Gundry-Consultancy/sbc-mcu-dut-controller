@@ -15,7 +15,7 @@ from typing import Any
 
 from hil_controller.adapters.base import DeviceAdapter
 from hil_controller.queue.events import EventBus
-from hil_controller.verdicts import collect_verdicts
+from hil_controller.verdicts import VERDICT_STREAMS, collect_verdicts
 
 log = logging.getLogger(__name__)
 
@@ -67,13 +67,14 @@ class JobWorker:
         self._protomq_observer: Any | None = None
         self._ctrl_protomq: Any | None = None
         self._hil_capture: Any | None = None
-        #: ``*_VERDICT`` lines seen in this job's logs (last per verdict wins),
+        #: ``*_VERDICT`` lines seen in this job's own stage log (last per
+        #: verdict wins; DUT serial is ignored),
         #: written to ``jobs.summary`` as JSON on the terminal state (#29).
         self._verdicts: dict[str, dict[str, str]] = {}
 
     async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         await self.event_bus.publish(self.job_id, {"kind": kind, "payload": payload})
-        if kind == "log":
+        if kind == "log" and payload.get("stream") in VERDICT_STREAMS:
             collect_verdicts(payload.get("msg"), self._verdicts)
         if self.db_path:
             from hil_controller.db.connection import append_event, get_db, update_job_state

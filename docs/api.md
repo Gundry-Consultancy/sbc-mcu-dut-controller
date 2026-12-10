@@ -101,7 +101,8 @@ controller. Move one with `PATCH /v1/devices/{id}` `{"host_id": "rpi-hil006"}`.
 ### `GET /v1/jobs/{id}` — snapshot
 
 `{ id, state, result, summary, … }`. `summary` (set when the job ends) holds
-every `*_VERDICT` line the job logged, parsed, last line per verdict:
+every `*_VERDICT` line the job's stages logged on the controller's own `bench` stream (DUT serial,
+broker and script output are ignored), parsed, last line per verdict:
 `{"CHECKIN_VERDICT": {"ok": "true", "uid": "…"}, "PROTO_SEND_VERDICT": {…}}`
 (values are strings, as logged). `null` when no stage logged a verdict. `state` ∈ `queued | assigned | preparing |
 flashing | running | finished | failed | cancelled | error | timeout`.
