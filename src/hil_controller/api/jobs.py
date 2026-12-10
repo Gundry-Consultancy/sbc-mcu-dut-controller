@@ -167,6 +167,20 @@ async def submit_job(request: Request, body: JobRequest, _auth: Auth) -> JobSubm
             detail=f"Script '{body.script}' requires trusted-firmware capability",
         )
 
+    firmware = body.params.get("firmware") if isinstance(body.params, dict) else None
+    if isinstance(firmware, dict) and "artifact" in firmware:
+        from hil_controller.adapters.firmware_fetch import (
+            FirmwareFetchError,
+            validate_artifact_spec,
+        )
+
+        try:
+            if firmware.get("url"):
+                raise FirmwareFetchError("firmware: set artifact or url, not both")
+            validate_artifact_spec(firmware["artifact"])
+        except FirmwareFetchError as exc:
+            raise HTTPException(status_code=422, detail=f"params.{exc}") from exc
+
     job_id = str(uuid.uuid4())
     db_path: str = request.app.state.db_path
     scheduler = request.app.state.scheduler

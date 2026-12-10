@@ -68,6 +68,34 @@ Returns `{ id, filename, path, size_bytes, sha256 }`. Pass the returned `path`
 as `params.firmware.path` in the job. (Alternatively a job may set
 `params.firmware.url` + optional `sha256` and the controller downloads it.)
 
+A job can also name a **GitHub Actions artifact**, which the controller fetches
+with its own token (`HIL_FIRMWARE_FETCH_TOKEN`, `actions:read` on the repo), so
+the bench flashes exactly the bytes CI built:
+
+```json
+"firmware": {
+  "artifact": {"repo": "adafruit/Adafruit_Wippersnapper_Arduino", "run_id": 123456789,
+               "name": "build-esp32s3"},
+  "member": "*combined.bin",
+  "sha256": "<optional: sha256 of the extracted member>"
+}
+```
+
+The controller lists the run's artifacts, takes the unexpired one with that
+exact name, downloads its zip and extracts `member` (default `*combined.bin`),
+logging each step and the member's sha256. A malformed `artifact`, a repo not on
+the controller's allowlist, or `artifact` together with `url` is a 422 at submit.
+
+Token scope: `HIL_FIRMWARE_FETCH_TOKEN` is only used for repos matching
+`HIL_FIRMWARE_FETCH_REPOS` (comma-separated `owner/name` globs, any case; default
+`Gundry-Consultancy/*,adafruit/Adafruit_Wippersnapper_Arduino,adafruit/Adafruit_Wippersnapper_Python`),
+and is only ever sent over https to `api.github.com/repos/<owner>/<name>/…` or
+`raw.githubusercontent.com/<owner>/<name>/…` for such a repo. A `firmware.url` on any
+other host (or for another repo) is downloaded without it. Use a fine-grained token
+limited to those repos (`actions:read`, `contents:read`). Downloads are capped at
+512 MiB and the extracted member at 64 MiB. MCP agents with images over 2 MiB use `upload_firmware_chunk` (or
+`upload_firmware_file` on a stdio `hil-mcp`), see `docs/mcp.md`.
+
 ### `POST /v1/jobs` — submit a job
 
 ```jsonc
