@@ -195,16 +195,46 @@ async def test_shared_channel_is_never_switched(no_sleep) -> None:
     assert present is False
     assert reason is not None and "shared with hub-board-a, hub-board-b" in reason
     assert ssh.power_calls() == []
-    # The global override does not lift the shared-channel guard ...
+    # Neither force_power_probe (global or per device) lifts the shared-channel
+    # guard: since A-20 that is allow_shared_channel_probe's job alone ...
     present, _ = await host_recovery.probe_device_presence(
         _solenoid_device(), tf, force_power_probe=True, shared_channel_with=["hub-board-a"]
     )
     assert present is False and ssh.power_calls() == []
-    # ... the per-device field does.
-    present, _ = await host_recovery.probe_device_presence(
+    present, reason = await host_recovery.probe_device_presence(
         dict(_solenoid_device(), force_power_probe=1), tf, shared_channel_with=["hub-board-a"]
     )
+    assert present is False and ssh.power_calls() == []
+    assert reason is not None and "set allow_shared_channel_probe to override" in reason
+    # ... which does.
+    present, _ = await host_recovery.probe_device_presence(
+        dict(_solenoid_device(), allow_shared_channel_probe=1), tf,
+        shared_channel_with=["hub-board-a"],
+    )
     assert present is True and ssh.power_calls() == ON_OFF
+
+
+async def test_allow_shared_channel_probe_keeps_presence_first(no_sleep) -> None:
+    """A-20: allowing a shared channel does not skip the passive pre-check, so
+    a present device heals without cutting its peers' power."""
+    ssh = RecordingTransport(powered=True)
+    present, reason = await host_recovery.probe_device_presence(
+        dict(_solenoid_device(), allow_shared_channel_probe=True),
+        _registry(ssh, FakeBridge()), shared_channel_with=["peer"],
+    )
+    assert (present, reason) == (True, PRESENT)
+    assert ssh.power_calls() == []
+
+
+async def test_both_flags_force_the_probe_on_a_shared_channel(no_sleep) -> None:
+    """Both set = the old combined meaning: no pre-check, shared channel switched."""
+    ssh = RecordingTransport(powered=True)
+    present, _ = await host_recovery.probe_device_presence(
+        dict(_solenoid_device(), force_power_probe=1, allow_shared_channel_probe=1),
+        _registry(ssh, FakeBridge()), shared_channel_with=["peer"],
+    )
+    assert present is True
+    assert ssh.power_calls() == ON_OFF  # powered, but probed anyway
 
 
 async def test_shared_channel_present_device_still_heals_passively(no_sleep) -> None:
@@ -578,6 +608,82 @@ async def test_present_device_with_its_own_port_errors_is_unhealthy(no_sleep) ->
     assert present is False
     assert reason is not None and "USB errors" in reason
     assert ssh.power_calls() == []
+
+
+# --------------------------------------------------------------------------- #
+# allow_shared_channel_probe: its own column, topology field and PATCH (A-20)
+# --------------------------------------------------------------------------- #
+TOPO_SHARED = """\
+hosts:
+  - id: rpi-a
+    addr: 10.0.0.1
+devices:
+  - id: shared-a
+    host_id: rpi-a
+    kind: microcontroller
+    solenoid_channel: 2
+    allow_shared_channel_probe: true
+  - id: shared-b
+    host_id: rpi-a
+    kind: microcontroller
+    solenoid_channel: 2
+    force_power_probe: true
+"""
+
+
+async def test_allow_shared_channel_probe_seeds_exports_and_has_no_drift(tmp_path) -> None:
+    topo = tmp_path / "topology.yaml"
+    topo.write_text(TOPO_SHARED)
+    db_path = str(tmp_path / "t.db")
+    await init_db(db_path)
+    await seed_topology(db_path, str(topo))
+    rows = await _rows(db_path)
+    assert (rows["shared-a"]["allow_shared_channel_probe"],
+            rows["shared-a"]["force_power_probe"]) == (1, 0)
+    assert (rows["shared-b"]["allow_shared_channel_probe"],
+            rows["shared-b"]["force_power_probe"]) == (0, 1)
+    exported = {d["id"]: d for d in (await build_export_dict(db_path))["devices"]}
+    assert exported["shared-a"]["allow_shared_channel_probe"] is True
+    assert "force_power_probe" not in exported["shared-a"]
+    assert "allow_shared_channel_probe" not in exported["shared-b"]
+    assert (await topology_drift(db_path, str(topo)))["items"] == []
+    async with get_db(db_path) as db:
+        await db.execute("UPDATE devices SET allow_shared_channel_probe=1 WHERE id='shared-b'")
+        await db.commit()
+    drift = await topology_drift(db_path, str(topo))
+    assert [(i["id"], set(i["fields"])) for i in drift["items"]] == [
+        ("shared-b", {"allow_shared_channel_probe"})
+    ]
+
+
+async def test_allow_shared_channel_probe_patch_is_independent(tmp_path) -> None:
+    from hil_controller.hosts.registry import RealHostRegistry
+    from hil_controller.main import create_app
+
+    topo = tmp_path / "topology.yaml"
+    topo.write_text(TOPO_SHARED)
+    db_path = str(tmp_path / "patch.db")
+    await init_db(db_path)
+    await seed_topology(db_path, str(topo))
+    os.environ["HIL_DB_PATH"] = db_path
+    app = create_app(db_path=db_path, topology_file="")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with app.router.lifespan_context(app):
+        app.state.topology_file = str(topo)
+        app.state.host_registry = RealHostRegistry(topology_file=str(topo), db_path=db_path)
+        app.state.host_registry.load()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=headers
+        ) as c:
+            r = await c.patch("/v1/devices/shared-b", json={"allow_shared_channel_probe": True})
+            body = r.json()
+            assert r.status_code == 200
+            assert body["allow_shared_channel_probe"] is True and body["force_power_probe"] is True
+            r = await c.patch("/v1/devices/shared-b", json={"force_power_probe": None})
+            body = r.json()
+            assert body["allow_shared_channel_probe"] is True and body["force_power_probe"] is False
+            r = await c.patch("/v1/devices/shared-a", json={"allow_shared_channel_probe": None})
+            assert r.json()["allow_shared_channel_probe"] is False
 
 
 #: dwc_otg controller storm line: names no USB device, so it is host-wide (A-21).

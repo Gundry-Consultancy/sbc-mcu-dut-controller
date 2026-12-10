@@ -332,6 +332,17 @@ async def _migrate(db: aiosqlite.Connection) -> None:
     except Exception:
         pass  # column already exists
 
+    # Per-device permission for the reconciler's power probe to switch a
+    # solenoid channel shared with other device records (split out of
+    # force_power_probe, A-20). Additive; no-op when present.
+    try:
+        await db.execute(
+            "ALTER TABLE devices ADD COLUMN allow_shared_channel_probe INTEGER NOT NULL DEFAULT 0"
+        )
+        await db.commit()
+    except Exception:
+        pass  # column already exists
+
     # Per-device override for the reconciler's presence-first rule (see
     # host_recovery.probe_device_presence). Additive; no-op when present.
     try:

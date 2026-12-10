@@ -94,7 +94,8 @@ class Settings(BaseSettings):
     # enumerates while the DUT behind it is dead). The per-device topology
     # field ``force_power_probe: true`` does the same for one device. Neither
     # re-enables power when HIL_AVAIL_ACTIVE_PROBE=false. A solenoid channel
-    # shared by several devices is only switched with the per-device field.
+    # shared by several devices is only switched with the per-device field
+    # ``allow_shared_channel_probe: true`` (independent of these two).
     avail_force_power_probe: bool = False
     # Expected DUT-host downtime advertised to CI callers when a wedge/auto-reboot
     # is triggered: the flagged devices get retry_after = now + this many seconds
