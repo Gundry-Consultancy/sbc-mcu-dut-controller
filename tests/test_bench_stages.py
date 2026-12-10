@@ -535,7 +535,9 @@ async def test_recover_via_hub_raises_host_wedged_when_node_absent() -> None:
     ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4, "hub_port_path": "1-1.2"})
     ctx.make_flasher = lambda which: _FakeFlasher()  # type: ignore[method-assign]
     with pytest.raises(HostUsbWedgedError, match="parent hub 1-1 MISSING"):
-        await _recover_download_via_hub({}, ctx, reason="touch + USB-JTAG reset failed")
+        await _recover_download_via_hub(
+            {"recover_node_wait_s": 0}, ctx, reason="touch + USB-JTAG reset failed"
+        )
 
 
 @pytest.mark.asyncio
@@ -1182,3 +1184,98 @@ async def test_failed_verify_checkin_leaves_uid_unset(monkeypatch):
         [{"type": "verify_checkin", "proto": "v2", "checkin_timeout_s": 1, "soft": True}], ctx
     )
     assert not ctx.protomq_uid
+
+
+# --------------------------------------------------------------------------- #
+# A-6 (#23): fail fast when the DUT's serial node is absent
+# --------------------------------------------------------------------------- #
+class _CountingFlasher:
+    """Counts every esptool-backed call enter_bootloader / recovery makes."""
+
+    last_probe_text = ""
+
+    def __init__(self, *, in_download: bool = False) -> None:
+        self.calls: list[str] = []
+        self.in_download = in_download
+
+    async def is_in_download_mode(self, **kw):
+        self.calls.append("probe")
+        return self.in_download
+
+    async def enter_download_mode(self, **kw):
+        self.calls.append("touch")
+        raise FlasherError("no download mode")
+
+    async def force_download_via_reset(self, **kw):
+        self.calls.append("reset")
+        return False
+
+    async def read_boot_log(self, **kw):
+        self.calls.append("bootlog")
+        return ""
+
+
+def _absent_ctx(present_after: int | None = None):
+    """A DUT whose by-path node is absent (until the *present_after*-th check)."""
+    checks = {"n": 0}
+
+    async def dut_exec(argv, **kw):
+        if argv[:2] == ["test", "-e"]:
+            checks["n"] += 1
+            ok = present_after is not None and checks["n"] >= present_after
+            return _result(0 if ok else 1)
+        return _result(0)
+
+    dut = _transport()
+    dut.exec = AsyncMock(side_effect=dut_exec)
+    ctx = _ctx(dut, hub=_transport(), device={"solenoid_channel": 4, "hub_port_path": "1-1.2"})
+    flasher = _CountingFlasher()
+    ctx.make_flasher = lambda which: flasher  # type: ignore[method-assign]
+    return ctx, flasher
+
+
+@pytest.mark.asyncio
+async def test_absent_node_fails_fast_without_esptool(monkeypatch) -> None:
+    from hil_controller.adapters import bench_stages as bs
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _instant)
+    ctx, flasher = _absent_ctx()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with pytest.raises(StageError):
+        await bs._stage_enter_bootloader({"type": "enter_bootloader"}, ctx)
+    assert loop.time() - t0 < 30
+    assert flasher.calls == []  # no esptool session against a missing tty
+
+
+@pytest.mark.asyncio
+async def test_absent_node_without_recovery_is_a_clear_error(monkeypatch) -> None:
+    from hil_controller.adapters import bench_stages as bs
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _instant)
+    ctx, flasher = _absent_ctx()
+    with pytest.raises(StageError, match="absent .*recovery disabled"):
+        await bs._stage_enter_bootloader({"type": "enter_bootloader", "power_cycle": False}, ctx)
+    assert flasher.calls == []
+
+
+@pytest.mark.asyncio
+async def test_node_back_after_recovery_cycle_continues_the_ladder(monkeypatch) -> None:
+    from hil_controller.adapters import bench_stages as bs
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(bs.asyncio, "sleep", _instant)
+    # absent for the pre-check polls, present once the recovery power cycle ran
+    ctx, flasher = _absent_ctx(present_after=20)
+    with pytest.raises(FlasherError):
+        await bs._stage_enter_bootloader({"type": "enter_bootloader", "node_wait_s": 2}, ctx)
+    assert "reset" in flasher.calls  # the reset rung ran once the node was back
+

@@ -772,6 +772,22 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
     attempts = int(stage.get("attempts", 8))
     settle_s = float(stage.get("settle_s", 3.0))
 
+    # Fail fast on an absent DUT (#23): with no serial node every esptool / stty
+    # rung below fails after its own timeouts (minutes, dozens of invocations).
+    # Give the node a few seconds to appear, then go straight to the one hub
+    # recovery, which raises DutLostError / HostUsbWedgedError if it stays gone.
+    port = ctx.flash_serial_port or ctx.log_serial_port
+    if port and not await _await_serial_node(
+        ctx, port, present=True, timeout_s=float(stage.get("node_wait_s", 5.0))
+    ):
+        ctx.log_line(f"{port} is not present on the DUT host: skipping the touch / reset ladder")
+        if not stage.get("power_cycle", True):
+            raise StageError(
+                f"DUT serial node {port} absent (unpowered or unplugged?); recovery disabled"
+            )
+        await _recover_download_via_hub(stage, ctx, reason=f"serial node {port} absent")
+        return
+
     if await flasher.is_in_download_mode():
         _remember_flash_size(ctx, getattr(flasher, "last_probe_text", ""))
         ctx.log_line("already in ROM download mode — no touch needed")
@@ -787,6 +803,14 @@ async def _stage_enter_bootloader(stage: dict[str, Any], ctx: BenchContext) -> N
         return
     except FlasherError as exc:
         ctx.log_line(f"touch loop did not reach download mode ({exc})")
+
+    if port and not await _serial_node_present(ctx, port):
+        # The board left USB during the touch loop: the reset rungs can't reach it.
+        ctx.log_line(f"{port} vanished during the touch loop: skipping the reset rungs")
+        if not stage.get("power_cycle", True):
+            raise StageError(f"DUT serial node {port} vanished; recovery disabled")
+        await _recover_download_via_hub(stage, ctx, reason=f"serial node {port} vanished")
+        return
 
     # Detect why the touch failed, then rectify the blank/boot-loop state via the
     # USB-Serial/JTAG reset (the touch is useless on a board with no app).
@@ -1367,6 +1391,21 @@ async def _recover_download_via_hub(
         bridge_off_s=bridge_off,
     )
     flasher = ctx.make_flasher("esptool")
+    port = ctx.flash_serial_port or ctx.log_serial_port
+    if (
+        port
+        and ctx.native_usb_family != "esp32s2"  # the S2 path reads sysfs itself
+        and not await _await_serial_node(
+            ctx, port, present=True, timeout_s=float(stage.get("recover_node_wait_s", 10.0))
+        )
+    ):
+        # Still no serial node after a cold boot: no esptool rung can reach the
+        # board, so classify now (DUT lost vs host wedge) instead of running
+        # ~40 reset attempts against a missing tty (#23).
+        await _raise_dut_absent(
+            ctx, reason=reason, port=port,
+            exc=FlasherError(f"{port} absent after the recovery power cycle"),
+        )
     if ctx.native_usb_family == "esp32s2":
         # No default_reset on a USB-OTG ROM: a blank S2 drops off USB on it. Use
         # the touch + sysfs mode entry (it fails clearly when nothing enumerates).
@@ -2713,11 +2752,18 @@ async def _serial_node_present(ctx: BenchContext, path: str) -> bool:
 async def _await_serial_node(
     ctx: BenchContext, path: str, *, present: bool, timeout_s: float
 ) -> bool:
-    """Poll until the by-path serial node reaches the desired presence, or time out."""
+    """Poll until the by-path serial node reaches the desired presence, or time out.
+
+    Bounded by the clock and by the number of 0.5 s polls, whichever ends first
+    (so a slow transport can't stretch it, and tests with a patched sleep don't
+    wait in real time).
+    """
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    for _ in range(max(1, int(timeout_s / 0.5) + 1)):
         if await _serial_node_present(ctx, path) == present:
             return True
+        if time.monotonic() >= deadline:
+            break
         await asyncio.sleep(0.5)
     return False
 
