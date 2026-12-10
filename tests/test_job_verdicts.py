@@ -72,3 +72,37 @@ async def test_job_snapshot_returns_the_summary_as_an_object(app, authed_client)
         await db.commit()
     body = (await authed_client.get("/v1/jobs/job-s")).json()
     assert body["summary"] == {"CHECKIN_VERDICT": {"ok": "true"}}
+
+
+@pytest.mark.asyncio
+async def test_firmware_bench_sink_reaches_the_summary(tmp_path) -> None:
+    """The production path: a stage's ctx.log_line -> FirmwareBenchAdapter._sink ->
+    its log queue -> the worker's _emit bound via bind_runtime."""
+    import asyncio
+
+    from tests.test_firmware_bench import _adapter
+
+    db_file = str(tmp_path / "t.db")
+    await init_db(db_file)
+    async with get_db(db_file) as db:
+        await insert_job(db, job_id="job-fb", request_json={}, secrets_profile="bench-protomq",
+                         exclusive_host=False)
+    adapter = _adapter(tmp_path)
+    worker = JobWorker(
+        job_id="job-fb", adapter=adapter, event_bus=EventBus(), script="firmware-bench",
+        params={}, payload={}, timeouts={}, db_path=db_file,
+    )
+    adapter.bind_runtime(emit=worker._emit, db_path=db_file, job_id="job-fb")
+    drain = asyncio.create_task(adapter._drain_logs())
+    try:
+        adapter._sink("bench", "CHECKIN_VERDICT ok=true uid=cafe01")
+        for _ in range(100):
+            if worker._verdicts:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        drain.cancel()
+    await worker._emit("state", {"state": "finished", "result": "pass"})
+    async with get_db(db_file) as db:
+        row = await (await db.execute("SELECT summary FROM jobs WHERE id='job-fb'")).fetchone()
+    assert json.loads(row["summary"]) == {"CHECKIN_VERDICT": {"ok": "true", "uid": "cafe01"}}
