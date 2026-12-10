@@ -4,9 +4,11 @@
 Endpoints:
     GET  /            -> image/jpeg (latest frame from the warm pipeline)
     GET  /?full=1     -> image/jpeg at sensor-native resolution (slow ~1-2s);
-                         &exposure=<us>&gain=<x> pins manual exposure/gain
-                         (AeEnable=False) for a bright self-lit TFT that
-                         auto-exposure would crush to black on a dark bench
+                         &exposure=<us>&gain=<x> pins manual exposure/gain for
+                         that one still (self-lit panels that auto-exposure
+                         blows out or crushes). The frame is verified against
+                         its metadata (503 if the sensor never applied it);
+                         X-Exposure-Us / X-Analogue-Gain report what was used.
     GET  /stream      -> multipart/x-mixed-replace MJPEG stream
     GET  /health      -> JSON: backend, AF, lens state, illuminator state
     POST /lens        -> JSON body {"mode": "auto"|"manual", "position": float}
@@ -83,28 +85,30 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _serve_snapshot_full(self, query: dict | None = None) -> None:
         backend: Backend = self.server.backend  # type: ignore[attr-defined]
-        co = None
-        if query:
-            exp = query.get("exposure", [None])[0]
-            if exp:
-                gain = query.get("gain", ["1.0"])[0]
-                co = {"AeEnable": False, "ExposureTime": int(exp),
-                      "AnalogueGain": float(gain)}
         try:
-            jpeg = backend.capture_full_jpeg(controls_override=co) if co else backend.capture_full_jpeg()
+            co = manual_controls_from_query(query or {})
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+        try:
+            jpeg, info = backend.capture_full(controls_override=co)
         except NotImplementedError:
             # Backend can't do native-res; fall back to the warm pipeline frame.
-            jpeg = backend.read_jpeg()
+            jpeg, info = backend.read_jpeg(), {}
         except Exception as exc:  # noqa: BLE001
+            # Includes ManualExposureNotApplied: a frame at the wrong exposure
+            # is worse than no frame (a white/black "proof" looks like a DUT bug).
             self.send_error(503, f"full-res capture failed: {exc}")
             return
-        self._send_jpeg(jpeg)
+        self._send_jpeg(jpeg, capture_headers(info))
 
-    def _send_jpeg(self, jpeg: bytes) -> None:
+    def _send_jpeg(self, jpeg: bytes, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(jpeg)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(jpeg)
 
@@ -209,6 +213,39 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return
         print(f"{self.address_string()} - {fmt % args}", flush=True)
+
+
+def manual_controls_from_query(query: dict) -> dict | None:
+    """``?exposure=<us>&gain=<x>`` -> a manual-exposure override, or None for AE.
+
+    ``gain`` defaults to 1.0 when only ``exposure`` is given; ``gain`` alone is
+    ignored (the server has never offered gain-only, keep it that way). Raises
+    ValueError for a non-numeric or non-positive value.
+    """
+    exp = (query.get("exposure") or [None])[0]
+    if not exp:
+        return None
+    gain = (query.get("gain") or ["1.0"])[0] or "1.0"
+    try:
+        exposure_us = int(float(exp))
+        analogue_gain = float(gain)
+    except ValueError:
+        raise ValueError(f"exposure/gain must be numbers, got exposure={exp!r} gain={gain!r}")
+    if exposure_us <= 0 or analogue_gain <= 0:
+        raise ValueError("exposure and gain must be positive")
+    return {"AeEnable": False, "ExposureTime": exposure_us, "AnalogueGain": analogue_gain}
+
+
+def capture_headers(info: dict) -> dict[str, str]:
+    """Response headers reporting what the sensor applied to a full-res still."""
+    headers: dict[str, str] = {}
+    if info.get("exposure_us") is not None:
+        headers["X-Exposure-Us"] = str(int(info["exposure_us"]))
+    if info.get("analogue_gain") is not None:
+        headers["X-Analogue-Gain"] = f"{float(info['analogue_gain']):.3f}"
+    if info.get("verified") is not None:
+        headers["X-Manual-Exposure-Verified"] = "true" if info["verified"] else "false"
+    return headers
 
 
 def build_backend(args) -> Backend:

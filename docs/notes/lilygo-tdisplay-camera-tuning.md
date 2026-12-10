@@ -30,3 +30,16 @@ DISPLAY_CAPTURE_VERDICT saved=... exposure_us=32000 gain=3.0 focus=1.400 wb=yes 
 The panel clearly shows the status bar + `LilyGo T-Display-S3 / WipperSnapper v2 /
 i8080 ST7789 / HIL camera proof OK`. Capture defaults updated in
 `.github/scripts/hil_lilygo_display.py` and the controller `capture_display` stage.
+
+> **Caveat (2026-12-10):** these values were tuned before the camera-server
+> manual-exposure fix (matrix infra #11). Until then the `?full=1&exposure=…`
+> still was grabbed before the manual controls took effect. On the imx519 it
+> was always auto-exposed, and the controls only landed on later frames. The
+> 6000/1.0 vs 32000/3.0 difference above may partly be AE run-to-run variation
+> plus the tighter ROI. Re-verify with one `capture_display` per panel type
+> after deploying the fix. The responses now carry `X-Exposure-Us` /
+> `X-Analogue-Gain`, so the applied values are visible. Expect a bright TFT to
+> need *less* than 32000/3.0 once it is genuinely manual. For the backlit
+> character LCD (Metro S2 16x2 on rpi-hil003), the readable AE warm frame ran
+> at ~33 ms / gain 6. A frame at 1.5 ms / gain 1 is near-black, and the white
+> stills were AE at 250 ms / gain 6.

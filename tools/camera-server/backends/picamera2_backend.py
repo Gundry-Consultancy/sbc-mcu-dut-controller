@@ -6,9 +6,10 @@ without per-request AF cycles.
 from __future__ import annotations
 
 import io
+import threading
 import time
 
-from .base import Backend, BackendUnavailable, FrameConfig
+from .base import Backend, BackendUnavailable, FrameConfig, ManualExposureNotApplied
 
 try:
     from picamera2 import Picamera2  # type: ignore[import-not-found]
@@ -44,6 +45,91 @@ def _smallest_full_fov_mode(cam, sensor_size: tuple[int, int]) -> tuple[int, int
     return min(candidates, key=lambda s: s[0] * s[1])
 
 
+# Manual-exposure verification: the sensor quantises exposure to whole lines
+# (imx519: 1500 us -> 1495 us) and gain to register steps, so accept a match
+# within 10% (or 100 us / 0.1x for tiny values).
+_EXPOSURE_REL_TOL = 0.10
+_EXPOSURE_ABS_TOL_US = 100
+_GAIN_REL_TOL = 0.10
+_GAIN_ABS_TOL = 0.1
+
+
+def _enum_value(enum_name: str, member: str, fallback: int):
+    """``controls.<enum_name>.<member>`` when libcamera has it, else ``fallback``."""
+    enum = getattr(controls, enum_name, None) if controls is not None else None
+    return getattr(enum, member, fallback) if enum is not None else fallback
+
+
+def _exposure_controls(camera_controls, override: dict | None) -> dict:
+    """Translate a ``capture_full`` override into the controls this libcamera takes.
+
+    ``override`` is ``{"AeEnable": False, "ExposureTime": us, "AnalogueGain": x}``
+    (``AeEnable`` optional; ``ExposureTime``/``AnalogueGain`` imply manual), or
+    ``None`` for auto exposure. libcamera >= 0.5 replaced ``AeEnable`` with
+    ``ExposureTimeMode`` / ``AnalogueGainMode``; use those when advertised so the
+    fixed values aren't ignored, and only send ``AeEnable`` where it exists.
+
+    Auto exposure is always spelled out (rather than just omitting the manual
+    keys) because the Pi IPA keeps AGC state across ``configure()``: a manual
+    exposure left behind by the previous still would otherwise stick to the
+    warm pipeline and every later still.
+    """
+    override = dict(override or {})
+    ae_requested = override.pop("AeEnable", None)
+    manual = bool(override.get("ExposureTime") or override.get("AnalogueGain"))
+    if ae_requested is False:
+        manual = True
+    has_modes = "ExposureTimeMode" in camera_controls
+    out: dict = {}
+    if manual:
+        if has_modes:
+            out["ExposureTimeMode"] = _enum_value("ExposureTimeModeEnum", "Manual", 1)
+            if "AnalogueGainMode" in camera_controls:
+                out["AnalogueGainMode"] = _enum_value("AnalogueGainModeEnum", "Manual", 1)
+        if "AeEnable" in camera_controls or not has_modes:
+            out["AeEnable"] = False
+        out.update(override)
+    else:
+        if has_modes:
+            out["ExposureTimeMode"] = _enum_value("ExposureTimeModeEnum", "Auto", 0)
+            if "AnalogueGainMode" in camera_controls:
+                out["AnalogueGainMode"] = _enum_value("AnalogueGainModeEnum", "Auto", 0)
+        if "AeEnable" in camera_controls or not has_modes:
+            out["AeEnable"] = True
+    return out
+
+
+def _clamp_to_range(camera_controls, name: str, value):
+    """Clamp ``value`` to the (min, max, default) range libcamera advertises."""
+    rng = camera_controls.get(name) if hasattr(camera_controls, "get") else None
+    try:
+        lo, hi = rng[0], rng[1]
+        if lo is not None and value < lo:
+            return lo
+        if hi is not None and hi > 0 and value > hi:
+            return hi
+    except (TypeError, IndexError, KeyError):
+        pass
+    return value
+
+
+def _manual_matches(md: dict, want_exp: int | None, want_gain: float | None) -> bool:
+    """True when frame metadata ``md`` was exposed at the requested values."""
+    if want_exp:
+        got = md.get("ExposureTime")
+        if got is None:
+            return False
+        if abs(got - want_exp) > max(_EXPOSURE_REL_TOL * want_exp, _EXPOSURE_ABS_TOL_US):
+            return False
+    if want_gain:
+        got = md.get("AnalogueGain")
+        if got is None:
+            return False
+        if abs(got - want_gain) > max(_GAIN_REL_TOL * want_gain, _GAIN_ABS_TOL):
+            return False
+    return True
+
+
 class Picamera2Backend(Backend):
     name = "picamera2"
 
@@ -57,6 +143,15 @@ class Picamera2Backend(Backend):
         # sensor-pixel rectangle. None when metering full-frame.
         self._af_window_norm: tuple[float, float, float, float] | None = None
         self._af_window: tuple[int, int, int, int] | None = None
+        # Serialises every call into the Picamera2 handle. The grabber thread
+        # runs _grab_jpeg without the base frame lock, so without this it can
+        # call capture_file while capture_full has the pipeline stopped or in
+        # still mode (and steal the still's frames).
+        self._cam_lock = threading.RLock()
+        # Upper bound on how long capture_full waits for a frame that carries
+        # the requested manual exposure before giving up (seconds, on top of a
+        # per-frame allowance for the exposure itself).
+        self.manual_settle_timeout_s = 4.0
 
     def supports_autofocus(self) -> bool:
         return True
@@ -90,7 +185,8 @@ class Picamera2Backend(Backend):
             self._af_window_norm = tuple(float(v) for v in window)
         else:
             raise ValueError(f"unknown lens mode: {mode!r}")
-        self._cam.set_controls(self._lens_control_block())
+        with self._cam_lock:
+            self._cam.set_controls(self._lens_control_block())
 
     def _af_window_rect(
         self, norm: tuple[float, float, float, float]
@@ -159,7 +255,8 @@ class Picamera2Backend(Backend):
         reported: float | None = None
         if self._cam is not None:
             try:
-                md = self._cam.capture_metadata()
+                with self._cam_lock:
+                    md = self._cam.capture_metadata()
                 reported = md.get("LensPosition")
             except Exception:
                 reported = None
@@ -222,63 +319,122 @@ class Picamera2Backend(Backend):
             raise BackendUnavailable(f"picamera2 open failed: {exc}") from exc
 
     def capture_full_jpeg(self, controls_override: dict | None = None) -> bytes:
+        """Sensor-native still; see :meth:`capture_full`."""
+        return self.capture_full(controls_override)[0]
+
+    def capture_full(self, controls_override: dict | None = None) -> tuple[bytes, dict]:
         """Reconfigure to sensor-native still mode, capture, restore video.
 
-        Costs ~1-2s per call (two reconfigures); guarded by ``self._lock``
-        so it won't race the grabber thread. ``controls_override`` (e.g.
-        ``{"AeEnable": False, "ExposureTime": us, "AnalogueGain": x}``) sets
-        manual sensor controls for the still — needed for a bright self-lit
-        TFT on a dark bench, which auto-exposure crushes to near-black.
+        Costs ~1-2s per call (two reconfigures). ``controls_override`` (e.g.
+        ``{"AeEnable": False, "ExposureTime": us, "AnalogueGain": x}``) pins a
+        manual exposure for the still: needed for self-lit panels that
+        auto-exposure blows out (backlit LCD) or crushes (TFT on a dark bench).
+
+        The override goes into the still *configuration*, so libcamera applies
+        it from the first frame at ``start()``. Frames are then checked against
+        their metadata and discarded until one carries the requested exposure;
+        if none does within the timeout, :class:`ManualExposureNotApplied` is
+        raised rather than returning an auto-exposed frame. (The old path called
+        ``set_controls`` after ``start()``, slept 0.6 s and grabbed whatever frame
+        was next: on an imx519 the AE still runs ~250 ms frames, so the grab was
+        always auto-exposed and the manual values only landed afterwards, where
+        they leaked into the warm pipeline.)
+
+        Returns ``(jpeg, info)``; ``info`` has the applied ``exposure_us`` /
+        ``analogue_gain`` from the frame metadata and ``verified`` (``True`` when
+        a manual override was confirmed, ``None`` for an auto-exposed still).
         """
         if self._cam is None:
             raise RuntimeError("camera not open")
-        sensor_size = self._cam.sensor_resolution
-        # Save the current video config so we can return to it.
-        with self._lock:
-            self._cam.stop()
+        cam = self._cam
+        with self._cam_lock:
+            sensor_size = cam.sensor_resolution
+            camera_controls = cam.camera_controls
+            override = dict(controls_override or {})
+            want_exp = override.get("ExposureTime")
+            want_gain = override.get("AnalogueGain")
+            if want_exp is not None:
+                want_exp = int(_clamp_to_range(camera_controls, "ExposureTime", int(want_exp)))
+                override["ExposureTime"] = want_exp
+            if want_gain is not None:
+                want_gain = float(
+                    _clamp_to_range(camera_controls, "AnalogueGain", float(want_gain))
+                )
+                override["AnalogueGain"] = want_gain
+            manual = bool(want_exp or want_gain)
+            still_controls = _exposure_controls(camera_controls, override if manual else None)
+            cam.stop()
             try:
-                still_cfg = self._cam.create_still_configuration(
+                still_cfg = cam.create_still_configuration(
                     main={"size": sensor_size, "format": "RGB888"},
                     raw={"size": sensor_size},
+                    controls=still_controls,
                 )
-                self._cam.configure(still_cfg)
-                self._cam.start()
-                if controls_override:
-                    # Manual exposure/gain (e.g. for bright self-lit TFT panels
-                    # that blow out auto-exposure). Settle a few frames so the
-                    # fixed AE/gain takes effect before the still is grabbed.
-                    self._cam.set_controls(controls_override)
-                    time.sleep(0.6)
-                buf = io.BytesIO()
-                self._cam.options["quality"] = self.cfg.jpeg_quality
-                self._cam.capture_file(buf, format="jpeg")
-                jpeg = buf.getvalue()
+                cam.configure(still_cfg)
+                cam.start()
+                cam.options["quality"] = self.cfg.jpeg_quality
+                jpeg, md = self._grab_verified(cam, manual, want_exp, want_gain)
             finally:
                 # Always restore the video pipeline, even on failure, so
-                # subsequent /  requests don't hang on a stopped camera.
-                self._cam.stop()
-                video_cfg = self._cam.create_video_configuration(
+                # subsequent / requests don't hang on a stopped camera. AE is
+                # switched back on explicitly: the IPA keeps a manual exposure
+                # across configure(), which left the warm frames near-black.
+                cam.stop()
+                video_cfg = cam.create_video_configuration(
                     main={
                         "size": (self.cfg.width, self.cfg.height),
                         "format": "RGB888",
                     },
-                    raw={"size": _smallest_full_fov_mode(self._cam, sensor_size)},
+                    raw={"size": _smallest_full_fov_mode(cam, sensor_size)},
+                    controls=_exposure_controls(camera_controls, None),
                 )
-                self._cam.configure(video_cfg)
+                cam.configure(video_cfg)
                 # Re-apply AF / lens controls (incl. any AF window) before start
                 # so they're live from frame 0.
-                if "AfMode" in self._cam.camera_controls:
-                    self._cam.set_controls(self._lens_control_block())
-                self._cam.start()
-        return jpeg
+                if "AfMode" in camera_controls:
+                    cam.set_controls(self._lens_control_block())
+                cam.start()
+        info = {
+            "exposure_us": md.get("ExposureTime"),
+            "analogue_gain": md.get("AnalogueGain"),
+            "verified": True if manual else None,
+        }
+        return jpeg, info
+
+    def _grab_verified(
+        self, cam, manual: bool, want_exp: int | None, want_gain: float | None
+    ) -> tuple[bytes, dict]:
+        """Grab one still; for a manual override, only one exposed as asked."""
+        exp_s = (want_exp or 0) / 1e6
+        deadline = time.monotonic() + self.manual_settle_timeout_s + 4 * exp_s
+        last_md: dict = {}
+        while True:
+            request = cam.capture_request()
+            try:
+                md = dict(request.get_metadata() or {})
+                if not manual or _manual_matches(md, want_exp, want_gain):
+                    buf = io.BytesIO()
+                    request.save("main", buf, format="jpeg")
+                    return buf.getvalue(), md
+                last_md = md
+            finally:
+                request.release()
+            if time.monotonic() >= deadline:
+                raise ManualExposureNotApplied(
+                    "manual exposure not applied by the sensor: requested "
+                    f"ExposureTime={want_exp} AnalogueGain={want_gain}, last frame had "
+                    f"ExposureTime={last_md.get('ExposureTime')} "
+                    f"AnalogueGain={last_md.get('AnalogueGain')}"
+                )
 
     def _grab_jpeg(self) -> bytes:
         assert self._cam is not None
         buf = io.BytesIO()
         # capture_file with format="jpeg" uses the hardware ISP path when
         # available and respects JPEG quality via the global config.
-        self._cam.options["quality"] = self.cfg.jpeg_quality
-        self._cam.capture_file(buf, format="jpeg")
+        with self._cam_lock:
+            self._cam.options["quality"] = self.cfg.jpeg_quality
+            self._cam.capture_file(buf, format="jpeg")
         return buf.getvalue()
 
     def _close(self) -> None:

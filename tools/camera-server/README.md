@@ -7,7 +7,7 @@ A small HTTP server that keeps a camera pipeline warm and serves fresh JPEG snap
 | Path                | Response                                                                 |
 |---------------------|--------------------------------------------------------------------------|
 | `GET /`             | `image/jpeg` — latest frame from the warm pipeline (sub-100ms when warm) |
-| `GET /?full=1`      | `image/jpeg` at sensor-native resolution (reconfigures pipeline; ~1-2s). Add `&exposure=<us>&gain=<x>` to pin manual exposure/gain (`AeEnable=False`) — a bright self-lit TFT on a dark bench is crushed to black by auto-exposure. |
+| `GET /?full=1`      | `image/jpeg` at sensor-native resolution (reconfigures pipeline; ~1-2s). Add `&exposure=<us>&gain=<x>` to pin manual exposure/gain for that still — self-lit panels fool auto-exposure. The still is verified against its frame metadata (`503` if the sensor never applied it); `X-Exposure-Us` / `X-Analogue-Gain` report what was used. |
 | `GET /stream`       | `multipart/x-mixed-replace` MJPEG stream (record + split frames client-side) |
 | `GET /health`       | JSON: backend, AF, lens state, illuminator state                         |
 | `POST /lens`        | `{"mode": "auto"\|"manual", "position": float}` — override continuous AF |
@@ -105,19 +105,54 @@ The warm-pipeline `/` snapshot serves from the largest full-FoV mode the sensor 
 
 `--width 0 --height 0` (the default) means "use the camera's native resolution". For picamera2 backends the raw stream is always pinned to the sensor's full resolution so FoV stays full even when `--width/--height` are dialled down for lower bandwidth — without this, libcamera silently picks a centre-cropped sensor mode to match smaller main-stream sizes (the IMX519 at 1280×720 reads only the middle ~55%×41% of the active area).
 
-### Manual exposure / gain (bright self-lit panels)
+### Manual exposure / gain (self-lit panels)
 
-A self-lit TFT on an otherwise dark bench fools auto-exposure into crushing the
-panel to near-black. Pass `GET /?full=1&exposure=<microseconds>&gain=<analogue>`
-to pin manual sensor controls (`AeEnable=False`, `ExposureTime`, `AnalogueGain`)
-for that one still; the server settles ~0.6 s after applying them so the fixed
-exposure takes effect. Tuned values for a dim bench (imx708, lights off): a
-170×320 i8080 ST7789 reads well at **`exposure=32000&gain=3.0`** (6000/1.0 came
-out near-black). **White balance is not a query knob** — the server applies no
+Self-lit panels on an otherwise dark bench fool auto-exposure: a TFT is
+crushed to near-black, and a backlit character LCD is blown out to white (AE
+stretches the still to ~250 ms / gain 6 for the dark box). Pass
+`GET /?full=1&exposure=<microseconds>&gain=<analogue>` to pin manual sensor
+controls for that one still (`gain` defaults to 1.0).
+
+How the server applies it (picamera2 backend):
+
+- The controls go into the **still configuration**, so libcamera applies them
+  from the first frame at `start()`. On libcamera >= 0.5 (no `AeEnable`) the
+  backend sends `ExposureTimeMode`/`AnalogueGainMode = Manual` instead.
+  Requested values are clamped to the sensor's advertised range.
+- Frames are checked against their metadata and discarded until one was
+  exposed at the requested values (10% tolerance; the sensor quantises, e.g.
+  1500 -> 1495 us). If none arrives within ~4 s the request fails with **503**
+  rather than returning an auto-exposed frame.
+- The response carries `X-Exposure-Us`, `X-Analogue-Gain` and (for a manual
+  request) `X-Manual-Exposure-Verified: true`, so callers can log what the
+  sensor actually used.
+- On the way back to the warm pipeline, **auto-exposure is switched back on
+  explicitly**. The Pi IPA keeps AGC state across `configure()`, so without
+  this a manual still leaves the warm `/` frames stuck at that exposure.
+
+Before 2026-12-10 the override was set *after* `start()` with a 0.6 s
+"settle", and the grabbed still was whatever frame came next. On the imx519
+(rpi-hil003) that frame was always auto-exposed (EXIF 250 ms / ISO 600 for
+200, 1500 and 100000 us requests alike), and the manual values then leaked
+into the warm frames (1495 us / ISO 100, near-black). If a still's
+`X-Exposure-Us` header is missing, the host runs pre-fix code: redeploy.
+
+Tuned values (picked against the pre-fix server, so re-check them after the
+fix is deployed):
+
+| panel | sensor / bench | exposure / gain |
+|---|---|---|
+| 170x320 i8080 ST7789 TFT (LilyGo T-Display-S3) | imx708, lights off | `32000` / `3.0` (6000/1.0 came out near-black) |
+
+**White balance is not a query knob.** The server applies no
 `AwbEnable`/`ColourGains` override, so neutralise any colour cast in the
-consumer (white-patch off the lit text); see the controller's `capture_display`
-stage. Note `?full=1` returns the **native** frame (4608×2592 on imx708), so a
-ROI calibrated against the warm `/` frame (2304×1296) must be scaled up ×2.
+consumer (white-patch off the lit text); see the controller's
+`capture_display` stage.
+
+`?full=1` returns the **native** frame, which is 2x the warm `/` frame on both
+bench sensors: 4656x3496 vs 2328x1748 on the imx519, 4608x2592 vs 2304x1296 on
+the imx708. A ROI drawn on one must be scaled to the other by
+`actual_dims / roi_frame_dims`.
 
 ## Architecture
 

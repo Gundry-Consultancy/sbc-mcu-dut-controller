@@ -37,7 +37,7 @@ focus (see precedence below).
 | param | default | meaning |
 |---|---|---|
 | `camera_url` | *(required)* | camera-server base URL, e.g. `http://rpi-hil006:8080/` |
-| `exposure_us` | `32000` | manual exposure for the still (`AeEnable=False`) |
+| `exposure_us` | `32000` | manual exposure for the still (verified by the camera-server; see below) |
 | `gain` | `3.0` | analogue gain for the still |
 | `autofocus` | `true` | trigger continuous AF (`POST /lens {"mode":"auto"}`) before the grab |
 | `af_settle_s` | `3.0` | how long to let AF converge |
@@ -63,6 +63,28 @@ Tuned on real hardware against a LilyGo T-Display-S3 i8080 ST7789
   small bright region in a mostly-dark frame). The earlier 6000 µs @ gain 1.0
   proof was unreadable. Sensor-native `?full=1` stills accept
   `&exposure=<us>&gain=<x>` to pin manual controls for that one shot.
+  **Caveat:** these values were tuned before the 2026-12-10 camera-server fix
+  (next bullet), when the manual exposure did not reliably reach the still.
+  Re-check them per panel type once the fix is deployed; a bright TFT may now
+  saturate at 32000/3.0.
+- **Manual exposure is verified, not hoped for** (camera-server fix
+  2026-12-10, matrix infra #11). Before it, the server set the controls after
+  starting the still pipeline and grabbed the next frame, which was always
+  auto-exposed. On the imx519 (rpi-hil003) the Metro S2's backlit 16x2 LCD came
+  out **solid white at every exposure from 1500 to 16000 µs**, WB on or off:
+  the still was AE at 250 ms / ISO 600 every time. The manual values then
+  leaked into the warm `/` frames, leaving them near-black. Now the controls ride in the still
+  configuration, the frame is checked against its metadata, the response
+  carries `X-Exposure-Us` / `X-Analogue-Gain`, a sensor that never applies
+  them gives **503** (no silent AE frame), and AE is switched back on for the
+  warm pipeline. **Triage:** if a crop is identical across exposures, fetch
+  `?full=1&exposure=…` and look for the `X-Exposure-Us` header (or the JPEG
+  EXIF `ExposureTime`). If it's missing, the host runs pre-fix code: redeploy.
+  For the **backlit 16x2 LCD** the white came from AE's 250 ms / gain 6
+  still, not from the manual values. Its readable AE warm frame ran at
+  ~33 ms / gain 6, and the leaked 1.5 ms / gain 1 frame is near-black. So
+  start a manual LCD capture around the `32000`/`3.0` default and adjust from
+  the `X-Exposure-Us` header, not at 1500/1.0.
 - **AF converge, then lock** — continuous AF *drifts during the still grab* and
   blurs the text. The stage triggers auto AF, waits `af_settle_s`, reads the
   converged dioptre back from `/lens`, and re-sets it as manual.
@@ -121,9 +143,19 @@ swallowed. A job never fails because a camera is unreachable.
 ROIs are **frame-relative**: stored as `(x, y, w, h)` **plus** the frame size
 they were drawn on (`roi_frame_width/height`). Every consumer scales by
 `actual_dims / roi_frame_dims`, so one ROI is valid against the fast **warm**
-frame (e.g. 2304×1296 on imx708) *and* the sensor-native **full** still
-(4608×2592 — 2×). A bare warm-frame ROI applied raw to a full still lands on
-empty bench — always carry the frame size.
+frame *and* the sensor-native **full** still, which is 2× on both bench
+sensors: imx519 (rpi-hil003) 2328×1748 warm vs 4656×3496 full, imx708
+(rpi-hil006) 2304×1296 vs 4608×2592. Check `/health` `width`/`height` for the
+warm size. A bare warm-frame ROI applied raw to a full still lands on empty
+bench, so always carry the frame size.
+
+**Known gap (2026-12-10):** `GET /v1/devices/{id}/camera/snapshot?res=warm`
+does *not* scale. It crops the warm frame with the stored coords as-is and
+ignores `roi_frame_*` (`src/hil_controller/api/cameras.py`, the warm branch
+passes `ref_w/ref_h=None`). A ROI saved against the full frame therefore lands
+2× off on a warm crop. Until that's fixed, express `capture_display` /
+warm-crop ROIs in warm-frame units (e.g. `[…, 2328, 1748]` on rpi-hil003),
+or use `res=full`.
 
 Endpoints (full detail: `docs/api.md` "Cameras & ROIs"):
 
@@ -139,6 +171,8 @@ Endpoints (full detail: `docs/api.md` "Cameras & ROIs"):
   fast path; `res=full` reconfigures to still mode (~1–2 s) and is **heavy on
   weak hosts** (a Pi Zero 2 W wedges if you poll it) — capture one-shot. Note
   this path runs auto-exposure; for self-lit panels use `capture_display`.
+  `res=warm` is also AE, so it's a usable fallback proof for a backlit LCD
+  when manual stills misbehave (that's how D4 was read on 2026-12-09).
 
 ## Appendix: deploying the camera server
 
@@ -170,5 +204,7 @@ ssh pi@<host> systemctl cat hil-camera.service   # ExecStart must run /home/pi/h
 Then verify the build via `GET /health` (backend, AF, lens + illuminator
 state): on current code the lens object includes `window` / `af_window_px`
 fields — their **absence means a pre-ROI-autofocus build** is still running.
+A `?full=1&exposure=…` response without an `X-Exposure-Us` header means a
+**pre-verified-exposure build** (before 2026-12-10).
 First-time install (apt deps, IMX519 AF tuning patch) is in
 `tools/camera-server/README.md`.
