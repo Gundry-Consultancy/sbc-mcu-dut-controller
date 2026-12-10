@@ -5809,8 +5809,8 @@ RP2_FLASH_STAGES: list[dict[str, Any]] = [
 _ESPRESSIF_PICO = re.compile(r"tinypico|esp32|esp8266|\bpico-(?:d4|v3)")
 #: Raspberry Pi RP2 hints: the chip names, arduino-pico targets (rpipico,
 #: rpipicow, rpipico2w) and "pico" as a whole word ("Pico W", "Pico 2",
-#: mcu-pico-w-...), never inside another word.
-_RP2_HINT = re.compile(r"rp2040|rp2350|rpipico|(?<![a-z0-9])pico(?![a-z])")
+#: mcu-pico-w-..., and the run-together PicoW / pico2w), never inside another word.
+_RP2_HINT = re.compile(r"rp2040|rp2350|rpipico|(?<![a-z0-9])pico(?:2?w)?(?![a-z])")
 
 
 def _is_rp2(device: dict[str, Any]) -> bool:

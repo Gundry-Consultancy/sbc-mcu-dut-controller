@@ -935,6 +935,11 @@ def test_without_bare_launch_protomq_still_inserted() -> None:
         ({"model": "Picolo board", "id": "mcu-picolo"}, "enter_bootloader", None),
         # arduino-pico targets / whole-word Pico still are
         ({"build_target": "rpipicow"}, "enter_bootsel", None),
+        # run-together spellings main classified as RP2 keep doing so
+        ({"model": "PicoW"}, "enter_bootsel", None),
+        ({"id": "mcu-picow-1"}, "enter_bootsel", None),
+        ({"build_target": "picow"}, "enter_bootsel", None),
+        ({"model": "Pico2W"}, "enter_bootsel", None),
         ({"model": "Raspberry Pi Pico 2"}, "enter_bootsel", None),
         # an explicit non-picotool flasher wins over a "pico" name hint
         ({"flasher": "esptool", "id": "mcu-pico-lookalike"}, "enter_bootloader", None),
