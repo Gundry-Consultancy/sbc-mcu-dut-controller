@@ -217,6 +217,26 @@ class UsbFingerprintAdapter:
             await db.commit()
         return out
 
+    async def _refuse_unsafe_channel(self, device: dict[str, Any], channel: Any) -> None:
+        """Never switch a protected device or a channel that feeds a whole hub."""
+        from hil_controller.adapters.solenoid_hub import host_hub_feed_channels
+        from hil_controller.usb_protection import device_protected_hit, host_protected_usb_paths
+
+        host_id = device.get("hub_host_id") or device.get("host_id")
+        hit = device_protected_hit(device, await host_protected_usb_paths(self.db_path, host_id))
+        if hit:
+            raise FingerprintError(
+                f"{device.get('id')}: on a protected USB path ({hit}); learn-usb never "
+                "switches its power"
+            )
+        if channel is not None and int(channel) in await host_hub_feed_channels(
+            self.db_path, host_id
+        ):
+            raise FingerprintError(
+                f"{device.get('id')}: solenoid channel {channel} on {host_id} feeds a whole "
+                "hub; learn-usb never switches it"
+            )
+
     async def learn(
         self,
         *,
@@ -224,11 +244,18 @@ class UsbFingerprintAdapter:
         job_id: str | None = None,
         include_reset_cycle: bool = False,
     ) -> list[dict[str, Any]]:
-        """Drive the depower/repower sequence and upsert observations."""
+        """Drive the depower/repower sequence and upsert observations.
+
+        Refuses (:class:`FingerprintError`) a device on one of its host's
+        ``protected_usb_paths`` or on a ``hub_feed_channels`` channel before any
+        lease or power action, whatever ``hub`` object the adapter was built
+        with (a provider's ``SolenoidHubAdapter`` may not know the feeds).
+        """
         device = await self._device_row(device_id)
         hub_host_id = device["hub_host_id"]
         port_path = device["hub_port_path"]
         channel = device["solenoid_channel"]
+        await self._refuse_unsafe_channel(device, channel)
         # The device's own require_power_drop (topology), unless the adapter
         # was built with require_power_drop=False.
         required = self.require_power_drop and resolve_require_power_drop(None, device)
