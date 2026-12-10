@@ -11,8 +11,10 @@ How the board is read, by what the host's sysfs shows at ``hub_port_path``:
   firmware, or in its ROM): its USB iSerial *is* the factory MAC, so no esptool
   session and no reset. ``esptool: "always"`` adds an esptool read for the chip.
 * Espressif ROM download over USB-OTG (``303a:0002``, an S2 / S3 already in
-  download mode): ``read_mac`` with ``--no-stub --before no_reset --after
-  no_reset``, so the board stays in the ROM.
+  download mode): refused. The OTG ROM drops off USB when any esptool session
+  ends, ``--no-stub --after no_reset`` included (job 4d1ffabb, 2026-12-09: the
+  read succeeded, then the Metro S2 never re-enumerated). A firmware-bench job
+  checks such a board from its ``wipper_boot_out.txt`` or its write session.
 * UART bridge (CP210x / CH34x / FTDI): esptool ``read_mac`` with its default
   reset. This **resets the running app** (DTR/RTS into the ROM, ``hard_reset``
   back out); nothing is written.
@@ -66,9 +68,11 @@ async def read_identity_text(
     """One esptool ``read_mac`` session; returns its output (chip + MAC lines).
 
     ``--no-stub``: the ROM loader answers ``read_mac`` itself, so no stub is
-    uploaded and none has to exit afterwards (a stub exit re-enumerates a
-    native-USB ESP32-S2's USB-OTG ROM and loses download mode). With ``after``
-    ``no_reset`` the chip stays in the loader for whatever comes next.
+    uploaded and none has to exit afterwards. With ``after`` ``no_reset`` the
+    chip stays in the loader for whatever comes next on USB-Serial/JTAG and
+    UART-bridge boards. NOT on a USB-OTG ROM (``303a:0002``, every native-USB
+    ESP32-S2): it drops off USB when the session ends even so (job 4d1ffabb),
+    so callers must not run this there (``bench_stages._identity_session_unsafe``).
     Always at :data:`IDENTITY_BAUD`, whatever *flasher*'s own baud (which the
     job's later sessions keep using). Raises :class:`FlasherError` when esptool
     fails.
@@ -164,8 +168,14 @@ async def identify_device(
     before: str | None
     after: str | None
     if vid == ESPRESSIF_VID and pid == ROM_OTG_PID:
-        before, after = "no_reset", "no_reset"
-    elif vid == ESPRESSIF_VID and pid == USB_JTAG_PID:
+        raise IdentifyRefused(
+            f"the board at {busid} is in the USB-OTG ROM ({vid}:{pid}): it drops off USB "
+            "when an esptool session ends, even a --no-stub --after no_reset read_mac, "
+            "and then needs BOOT+RESET by hand. Nothing was run. Identify it from a "
+            "firmware-bench job (it checks the MAC from wipper_boot_out.txt or the write "
+            "session's own output)"
+        )
+    if vid == ESPRESSIF_VID and pid == USB_JTAG_PID:
         before, after = None, "hard_reset"
     elif vid in UART_BRIDGE_VIDS:
         before, after = None, "hard_reset"
@@ -180,7 +190,7 @@ async def identify_device(
                 f"the board at {busid} is {vid}:{pid}, a native-USB app (or TinyUF2): esptool "
                 "would need a 1200-baud touch into the ROM, which is not read-only. "
                 "Identify it from a firmware-bench job (its identity check reads the MAC "
-                "once the board is in download mode)"
+                "during the job)"
             )
         flasher = EsptoolFlasher(
             transport=transport, port=port, chip="auto", baud=IDENTITY_BAUD, sudo=sudo,

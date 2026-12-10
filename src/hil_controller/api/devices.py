@@ -72,6 +72,8 @@ class DeviceDetail(DeviceSummary):
     #: Board identity checked by esptool before any write (null = not recorded).
     mac: str | None = None
     chip: str | None = None
+    #: WipperSnapper ``Board ID`` verify_checkin expects ("metroesp32s2").
+    ws_board_id: str | None = None
     build_target: str | None = None
 
 
@@ -262,6 +264,14 @@ class DevicePatch(BaseModel):
     mac: str | None = None
     #: esptool --chip family ("esp32s3"; "ESP32-S3" accepted).
     chip: str | None = None
+    #: WipperSnapper ``Board ID`` from the board's wipper_boot_out.txt
+    #: ("metroesp32s2"); verify_checkin then only accepts that board's check-in.
+    ws_board_id: str | None = None
+
+    @field_validator("ws_board_id")
+    @classmethod
+    def _ws_board_id(cls, v: str | None) -> str | None:
+        return (v or "").strip() or None
 
     @field_validator("mac")
     @classmethod
@@ -464,6 +474,7 @@ async def get_device(request: Request, device_id: str, _auth: Auth) -> DeviceDet
         **_wiring(dict(row)),
         mac=dict(row).get("mac"),
         chip=dict(row).get("chip"),
+        ws_board_id=dict(row).get("ws_board_id"),
         build_target=dict(row).get("build_target"),
     )
 

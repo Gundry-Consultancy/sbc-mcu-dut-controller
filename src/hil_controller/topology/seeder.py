@@ -31,6 +31,8 @@ _RUNTIME_PRESERVED_DEVICE_FIELDS = (
     # or an identify; topology fills blanks, never overwrites a surveyed value.
     "mac",
     "chip",
+    # WipperSnapper board id (verify_checkin); same rule as the identity above.
+    "ws_board_id",
 )
 
 
@@ -217,8 +219,10 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                      pool, status, serial_port, flasher, camera_id, qr_identifier,
                      hub_host_id, hub_port_path, solenoid_channel, usb_serial,
                      bootsel_channel, bootsel_inverted, power_control, build_target,
-                     force_power_probe, power_hub_json, mac, chip, require_power_drop)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     force_power_probe, power_hub_json, mac, chip, require_power_drop,
+                     ws_board_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?)
                 ON CONFLICT(id) DO UPDATE SET
                     host_id=excluded.host_id, kind=excluded.kind,
                     model=excluded.model,
@@ -241,7 +245,8 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     power_hub_json=excluded.power_hub_json,
                     mac=excluded.mac,
                     chip=excluded.chip,
-                    require_power_drop=excluded.require_power_drop
+                    require_power_drop=excluded.require_power_drop,
+                    ws_board_id=excluded.ws_board_id
                 """,
                 (
                     d["id"],
@@ -269,6 +274,7 @@ async def seed_topology(db_path: str, topology_file: str) -> None:
                     runtime_values["mac"],
                     runtime_values["chip"],
                     require_power_drop_value(d),
+                    runtime_values["ws_board_id"],
                 ),
             )
             if existing:
@@ -573,6 +579,7 @@ def _merge_runtime_device_fields(
         "build_target": device.get("build_target"),
         "mac": _seed_mac(device),
         "chip": normalize_chip(device.get("chip")),
+        "ws_board_id": _seed_text(device.get("ws_board_id")),
     }
     if not existing:
         return seeded
@@ -599,6 +606,7 @@ def _runtime_device_field_drift(
         "build_target": device.get("build_target"),
         "mac": _seed_mac(device),
         "chip": normalize_chip(device.get("chip")),
+        "ws_board_id": _seed_text(device.get("ws_board_id")),
     }
     for field in _RUNTIME_PRESERVED_DEVICE_FIELDS:
         db_value = existing.get(field)
@@ -663,6 +671,12 @@ def _restore_raw_macs(devices: Any, text: str) -> None:
                 d.get("id"), written,
             )
             d["mac"] = written
+
+
+def _seed_text(value: Any) -> str | None:
+    """A free-text topology value, stripped; None when empty."""
+    text = str(value).strip() if value is not None else ""
+    return text or None
 
 
 def _seed_mac(device: dict[str, Any]) -> str | None:

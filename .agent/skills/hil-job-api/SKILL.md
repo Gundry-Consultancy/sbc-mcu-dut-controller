@@ -140,7 +140,11 @@ DUT. See hil-i2c-strands for the strand model.
 logs but never fails; `off` skips it. When on, before the first esptool erase /
 write of a job the controller reads the chip's MAC (`--baud 115200 --no-stub
 read_mac`, chip left in download mode) and compares it with the device's `mac`
-/ `chip`. A mismatch stops the job before anything is written: state `error`,
+/ `chip` (a native-USB ESP32-S2 gets no read of its own: its USB-OTG ROM drops
+off USB after any esptool session, so the MAC comes from
+`wipper_boot_out.txt` or the write session's own output). A mismatch stops the
+job before anything is written (or, for an S2 with no boot_out MAC, right after
+its single write session): state `error`,
 `wrong board at <port>: expected <mac>, saw <mac>`, no power cycle. With
 `observe`, a record with no `mac` logs what it saw and the `identity.json`
 asset holds the `PATCH /v1/devices/{id}` body to record it. Log line: `BOARD_IDENTITY verdict=…`. Survey a port without a job:

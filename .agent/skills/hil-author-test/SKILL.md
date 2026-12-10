@@ -80,7 +80,12 @@ Critical gotchas baked into this order:
   the chip's MAC with `--baud 115200 --before <that stage's before> --after
   no_reset --no-stub read_mac` (no stub, so the chip stays in download mode;
   115200 so the ROM is still at the baud the next `no_reset` session opens at)
-  and compares it with the record. Don't add a stage for it. A mismatch is
+  and compares it with the record (a UART-bridge board is read with
+  `--before default_reset`). **Native-USB ESP32-S2 (USB-OTG ROM): no read of
+  its own** (it drops the board off USB, job 4d1ffabb): the MAC comes from
+  `wipper_boot_out.txt` (read from the app's drive before the touch) or, failing that, from the write session's own connect output,
+  checked right after it (a wrong board is then already written; the job
+  stops before secrets / check-in). Don't add a stage for it. A mismatch is
   `wrong board at <port>: expected <mac>, saw <mac>`: state `error`, nothing
   written, power untouched. Treat it as infra (the bench is mis-cabled or the
   record is stale), never as a firmware verdict. To learn an unrecorded MAC

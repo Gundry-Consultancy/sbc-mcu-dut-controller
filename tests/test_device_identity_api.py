@@ -407,3 +407,36 @@ def test_seed_mac_refuses_a_bare_number():
 
     assert _seed_mac({"id": "d", "mac": 1122334455}) is None
     assert _seed_mac({"id": "d", "mac": "CC-DB-A7-0C-73-A0"}) == "cc:db:a7:0c:73:a0"
+
+
+async def test_identify_refuses_usb_otg_rom(app_topo):
+    """A board in the USB-OTG ROM (303a:0002, an S2 in download mode) is never
+    read: the ROM drops off USB when the esptool session ends (job 4d1ffabb)."""
+    app, _, _ = app_topo
+    host = FakeHost("vid=303a pid=0002 serial=0", ESPTOOL_ESP32)
+    _registry(app, host)
+    async with _client(app) as c:
+        r = await c.post("/v1/devices/huzzah/identify")
+    assert r.status_code == 422 and "USB-OTG ROM" in r.json()["detail"]
+    assert not _esptool(host)
+
+
+async def test_ws_board_id_patch_save_reseed_round_trip(app_topo, tmp_path):
+    app, db_file, topo = app_topo
+    async with _client(app) as c:
+        r = await c.patch("/v1/devices/huzzah", json={"ws_board_id": " huzzah32 "})
+        assert r.status_code == 200, r.text
+        assert r.json()["ws_board_id"] == "huzzah32"
+        saved = (await c.post("/v1/topology/save")).json()
+        assert saved["written"] is True
+        drift = (await c.get("/v1/topology/drift")).json()
+    assert drift["summary"]["reverted_on_restart"] == 0
+    data = yaml.safe_load(topo.read_text())
+    assert next(d for d in data["devices"] if d["id"] == "huzzah")["ws_board_id"] == "huzzah32"
+    fresh = str(tmp_path / "fresh-ws.db")
+    await init_db(fresh)
+    await seed_topology(fresh, str(topo))
+    assert (await _row(fresh, "huzzah"))["ws_board_id"] == "huzzah32"
+    async with _client(app) as c:
+        r = await c.patch("/v1/devices/huzzah", json={"ws_board_id": None})
+    assert r.json()["ws_board_id"] is None

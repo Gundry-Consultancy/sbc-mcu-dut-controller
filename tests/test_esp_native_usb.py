@@ -121,7 +121,8 @@ class BenchPi:
         if argv[1:3] == ["-m", "esptool"] and argv[-1] in ("read-mac", "read_mac"):
             return _r(0, METRO_READ_MAC)
         if argv[1:3] == ["-m", "esptool"]:
-            return _r(0, "Chip type: ESP32-S2\nWrote 1000 bytes\nHash of data verified.\n")
+            # esptool prints the chip and its MAC when it connects, in every session
+            return _r(0, METRO_READ_MAC + "Wrote 1000 bytes\nHash of data verified.\n")
         return _r(0)
 
     def sessions(self) -> list[list[str]]:
@@ -332,20 +333,14 @@ async def test_s2_default_pipeline_is_one_session_no_default_reset_v5_spelling()
     assert argv[-4:] == ["write-flash", "--erase-all", "0x0", "/tmp/hil/j/firmware.bin"]
     assert argv[argv.index("--port") + 1] == BY_PATH
     assert not any("default" in a for c in pi.calls for a in c)
-    # The enforced identity read (#52): after the 1200 touch, ROM-only at 115200,
-    # no reset on either side, immediately followed by the single write.
-    sessions = pi.sessions()
-    assert len(sessions) == 2
-    read, write = sessions
-    assert read[-1] == "read-mac" and write == argv
-    assert "--no-stub" in read
-    assert read[read.index("--baud") + 1] == "115200"
-    assert read[read.index("--before") + 1] == "no-reset"
-    assert read[read.index("--after") + 1] == "no-reset"
-    touch = next(i for i, c in enumerate(pi.calls) if c[0] == "stty")
-    assert touch < pi.calls.index(read) < pi.calls.index(write)
-    between = pi.calls[pi.calls.index(read) + 1 : pi.calls.index(write)]
-    assert not any(c[0] == "stty" or "solenoid" in " ".join(c) for c in between)
+    # The enforced identity check (#52) runs NO session of its own on the S2's
+    # USB-OTG ROM (a separate read-mac dropped the Metro off USB, job 4d1ffabb):
+    # the single write session is the only esptool session, and its own connect
+    # output (chip + MAC) is checked against the record after it.
+    assert pi.sessions() == [argv]
+    assert pi.reads() == []
+    assert ctx.identity_checked and ctx.identity_deferred_mode == ""
+    assert ctx.dut_mac == "60:55:f9:da:ba:72"
 
 
 async def test_s2_pipeline_legacy_spelling_on_esptool_v4() -> None:
@@ -474,18 +469,15 @@ async def test_host_local_flash_runs_on_the_pi_with_s2_layout() -> None:
     # never attached over USB/IP, never flashed from the controller
     assert not any("usbip" in " ".join(c.args[0]) for c in controller.exec.call_args_list)
     assert not any("usbip" in " ".join(c) for c in pi.calls)
-    # A ROM-only identity read (the record's MAC matches), then ONE write.
-    reads = pi.reads()
-    assert len(reads) == 1 and "--no-stub" in reads[0]
+    # ONE write and no separate identity read on the USB-OTG ROM: the record's
+    # MAC is checked in the write session's own connect output.
+    assert pi.reads() == []
     writes = pi.esptool()
     assert len(writes) == 1
     argv = writes[0]
-    # The read is at 115200 and resets nothing; the write keeps the flasher's baud.
-    read = reads[0]
-    assert read[read.index("--baud") + 1] == "115200"
-    assert read[read.index("--after") + 1] == "no-reset"
     assert argv[argv.index("--baud") + 1] == "921600"
-    assert pi.sessions() == [read, argv]
+    assert pi.sessions() == [argv]
+    assert "BOARD_IDENTITY verdict=match" in adapter._deploy_stdout
     assert argv[argv.index("--chip") + 1] == "esp32s2"
     assert argv[argv.index("--before") + 1] == "no-reset"
     assert argv[argv.index("--after") + 1] == "watchdog-reset"

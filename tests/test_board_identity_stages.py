@@ -462,9 +462,11 @@ def _no_writes(pi: BenchPi) -> bool:
     return not any(a for a in pi.esptool() if any("write" in t or "erase" in t for t in a))
 
 
-async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeypatch):
-    """S2: touch entry, a --no-stub read-mac that keeps download mode, then ONE
-    write-flash --erase-all of firmware + LittleFS secrets."""
+async def test_s2_identity_comes_from_the_one_merged_session(tmp_path, monkeypatch):
+    """S2: touch entry, then ONE write-flash --erase-all of firmware + LittleFS
+    secrets and no separate identity session: on the USB-OTG ROM a read-mac
+    (even --no-stub, --after no_reset) dropped the Metro off USB (job 4d1ffabb).
+    The MAC esptool prints when the write session connects is checked after it."""
     from hil_controller.adapters import esp_native_usb as enu
 
     async def _instant(_s: float) -> None:
@@ -487,22 +489,27 @@ async def test_s2_identity_is_rom_only_then_one_merged_session(tmp_path, monkeyp
     ]
     await run_stages(stages, ctx)
     esptool = pi.sessions()
-    reads = [a for a in esptool if a[-1] == "read-mac"]
-    writes = [a for a in esptool if "write-flash" in a]
-    assert len(reads) == 1 and len(writes) == 1
-    read = reads[0]
-    assert "--no-stub" in read
-    assert read[read.index("--before") + 1] == "no-reset"
-    assert read[read.index("--after") + 1] == "no-reset"
-    assert esptool.index(read) < esptool.index(writes[0])
-    assert "--erase-all" in writes[0]
-    tail = writes[0][writes[0].index("write-flash") + 2 :]
+    assert pi.reads() == []
+    assert len(esptool) == 1 and "write-flash" in esptool[0]
+    write = esptool[0]
+    assert "--erase-all" in write
+    tail = write[write.index("write-flash") + 2 :]
     assert tail[:3] == ["0x0", "/tmp/hil/j/firmware.bin", "0x3D0000"]
     assert tail[3].endswith("littlefs-secrets.bin")
     assert not any("default-reset" in " ".join(a) for a in esptool)
+    assert ctx.rom_usb_otg
+    doc = json.loads((tmp_path / "identity.json").read_text())
+    assert doc["verdict"] == "match" and doc["stage"] == "flash"
+    assert doc["observed"]["mac"] == "60:55:f9:da:ba:72"
+    assert "connect output" in doc["method"]
 
 
-async def test_s2_wrong_board_stops_before_the_erase_all_session(tmp_path, monkeypatch):
+async def test_s2_wrong_board_without_boot_out_fails_right_after_the_write(
+    tmp_path, monkeypatch
+):
+    """No wipper_boot_out.txt MAC: the wrong board is caught from the write
+    session's connect output, and the job stops there (no secrets, no check-in,
+    no recovery power cycle)."""
     from hil_controller.adapters import esp_native_usb as enu
 
     async def _instant(_s: float) -> None:
@@ -513,9 +520,65 @@ async def test_s2_wrong_board_stops_before_the_erase_all_session(tmp_path, monke
     device = {**METRO, "mac": "84:f7:03:ef:bf:ba"}
     ctx = _s2_ctx(
         pi, device, esptool_cli="v5", identity_path=str(tmp_path / "identity.json"),
-        verify_identity="enforce",
+        verify_identity="enforce", protomq_host="h", protomq_port=1,
     )
-    with pytest.raises(WrongBoardError, match="expected 84:f7:03:ef:bf:ba, saw 60:55:f9:da:ba:72"):
+    with pytest.raises(WrongBoardError, match="expected 84:f7:03:ef:bf:ba, saw 60:55:f9:da:ba:72"
+                       ) as err:
+        await run_stages(
+            [
+                {"type": "enter_bootloader", "entry": "native_usb"},
+                {"type": "flash", "offset": "0x0", "erase_all": True, "before": "no_reset",
+                 "after": "watchdog_reset"},
+                {"type": "write_secrets_littlefs", "allow_separate_session": True},
+            ],
+            ctx,
+        )
+    assert "already wrote it" in str(err.value)
+    assert pi.reads() == []
+    assert len(pi.sessions()) == 1  # the flash; the secrets stage never ran
+    assert not any("solenoid" in " ".join(c) for c in pi.calls)
+    doc = json.loads((tmp_path / "identity.json").read_text())
+    assert doc["verdict"] == "mismatch"
+
+
+def _boot_out_reader(monkeypatch, text: str) -> list[str]:
+    """Serve *text* as the DUT drive's wipper_boot_out.txt; returns the filters read."""
+    import hil_controller.adapters.bench_stages as bs
+
+    seen: list[str] = []
+
+    async def fake_read(_transport: Any, *, msc_filter: str, globs: Any) -> dict[str, str]:
+        seen.append(msc_filter)
+        return {"/mnt/hil/WIPPER/wipper_boot_out.txt": text}
+
+    monkeypatch.setattr(bs, "read_msc_files", fake_read)
+    return seen
+
+
+BOOT_OUT_METRO = (
+    "Adafruit.io WipperSnapper\nFirmware Version: 2.0.0-alpha.1+8dcdba4d.831\n"
+    "Board ID: metroesp32s2\nMAC Address: 60:55:F9:DA:BA:72\n"
+)
+
+
+async def test_s2_wrong_board_from_boot_out_stops_before_any_write(tmp_path, monkeypatch):
+    """With an msc_filter, the running app's wipper_boot_out.txt is read before
+    the touch: a MAC that is not the record's stops the job with nothing written."""
+    from hil_controller.adapters import esp_native_usb as enu
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    filters = _boot_out_reader(monkeypatch, BOOT_OUT_METRO)
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    ctx = _s2_ctx(
+        pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"}, esptool_cli="v5",
+        identity_path=str(tmp_path / "identity.json"), verify_identity="enforce",
+        msc_filter="usb-0:1.1.3:",
+    )
+    with pytest.raises(WrongBoardError, match="expected 84:f7:03:ef:bf:ba, saw 60:55:f9:da:ba:72"
+                       ) as err:
         await run_stages(
             [
                 {"type": "enter_bootloader", "entry": "native_usb"},
@@ -524,44 +587,102 @@ async def test_s2_wrong_board_stops_before_the_erase_all_session(tmp_path, monke
             ],
             ctx,
         )
-    assert _no_writes(pi)
+    assert "Nothing was erased or written" in str(err.value)
+    assert filters == ["usb-0:1.1.3:"]
+    assert pi.sessions() == []
+    doc = json.loads((tmp_path / "identity.json").read_text())
+    assert doc["verdict"] == "mismatch" and doc["method"].startswith("wipper_boot_out.txt")
 
 
-async def test_arduino_host_local_checks_identity_before_writing():
+async def test_s2_matching_boot_out_then_one_session(tmp_path, monkeypatch):
+    from hil_controller.adapters import esp_native_usb as enu
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    _boot_out_reader(monkeypatch, BOOT_OUT_METRO)
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    ctx = _s2_ctx(
+        pi, dict(METRO), esptool_cli="v5", identity_path=str(tmp_path / "identity.json"),
+        msc_filter="usb-0:1.1.3:",
+    )
+    await run_stages(
+        [
+            {"type": "enter_bootloader", "entry": "native_usb"},
+            {"type": "flash", "offset": "0x0", "erase_all": True, "before": "no_reset",
+             "after": "watchdog_reset"},
+        ],
+        ctx,
+    )
+    assert pi.reads() == [] and len(pi.sessions()) == 1
+    assert ctx.dut_board_id == "metroesp32s2"
+    doc = json.loads((tmp_path / "identity.json").read_text())
+    assert doc["verdict"] == "match" and doc["method"].startswith("wipper_boot_out.txt")
+
+
+async def test_s2_explicit_erase_defers_to_its_own_session(tmp_path, monkeypatch):
+    """An explicit erase (or esptool_rescue erase_flash) on an S2 gets no separate
+    identity read either; its own connect output is checked."""
+    from hil_controller.adapters import esp_native_usb as enu
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    pi = S2Pi(ROM_OTG)
+    ctx = _s2_ctx(
+        pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"}, esptool_cli="v5",
+        identity_path=str(tmp_path / "identity.json"),
+    )
+    with pytest.raises(WrongBoardError):
+        await run_stages(
+            [{"type": "esptool_rescue", "action": "erase_flash", "enter_download": False,
+              "before": "no_reset", "after": "no_reset"}],
+            ctx,
+        )
+    assert pi.reads() == [] and len(pi.sessions()) == 1
+
+
+async def test_arduino_host_local_checks_identity_from_the_write_session():
     controller = AsyncMock()
     controller.exec = AsyncMock(return_value=_result(0))
     controller.copy_from = AsyncMock(return_value=None)
     pi = S2Pi(APP, after_touch=ROM_OTG)
-    with pytest.raises(RuntimeError, match="wrong board at .*expected 84:f7:03:ef:bf:ba"):
+    with pytest.raises(RuntimeError, match="wrong board at .*expected 84:f7:03:ef:bf:ba") as err:
         await _arduino(controller, pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"})._flash()
-    assert _no_writes(pi)
-    # Matching record: the read comes first, then the single write.
+    assert "already wrote it" in str(err.value)
+    assert pi.reads() == [] and len(pi.sessions()) == 1
+    # Matching record: the single write, checked from its own output.
     pi = S2Pi(APP, after_touch=ROM_OTG)
-    await _arduino(controller, pi, {**METRO, "mac": "60:55:f9:da:ba:72"})._flash()
-    cmds = [a[-1] if a[-1] == "read-mac" else "write" for a in pi.sessions()]
-    assert cmds == ["read-mac", "write"]
+    adapter = _arduino(controller, pi, {**METRO, "mac": "60:55:f9:da:ba:72"})
+    await adapter._flash()
+    assert pi.reads() == [] and len(pi.sessions()) == 1
+    assert "BOARD_IDENTITY verdict=match" in adapter._deploy_stdout
 
 
 async def test_arduino_host_local_honours_verify_identity_param():
     controller = AsyncMock()
     controller.exec = AsyncMock(return_value=_result(0))
     controller.copy_from = AsyncMock(return_value=None)
-    # off: no read even though the record has a (wrong) MAC
+    # off: no check even though the record has a (wrong) MAC
     pi = S2Pi(APP, after_touch=ROM_OTG)
     adapter = _arduino(controller, pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"})
     adapter.params = {"verify_identity": "off"}
     await adapter._flash()
     assert pi.reads() == [] and len(pi.esptool()) == 1
-    # auto with no MAC on record: no read either
+    assert "BOARD_IDENTITY" not in adapter._deploy_stdout
+    # auto with no MAC on record: no check either
     pi = S2Pi(APP, after_touch=ROM_OTG)
-    await _arduino(controller, pi, {**METRO, "mac": None})._flash()
-    assert pi.reads() == []
-    # observe: a mismatch is noted, the write goes ahead
+    adapter = _arduino(controller, pi, {**METRO, "mac": None})
+    await adapter._flash()
+    assert pi.reads() == [] and "BOARD_IDENTITY" not in adapter._deploy_stdout
+    # observe: a mismatch is noted, the job goes on
     pi = S2Pi(APP, after_touch=ROM_OTG)
     adapter = _arduino(controller, pi, {**METRO, "mac": "84:f7:03:ef:bf:ba"})
     adapter.params = {"verify_identity": "observe"}
     await adapter._flash()
-    assert len(pi.reads()) == 1 and len(pi.esptool()) == 1
+    assert pi.reads() == [] and len(pi.esptool()) == 1
     assert "wrong board" in adapter._deploy_stdout
 
 
@@ -593,3 +714,135 @@ async def test_write_secrets_littlefs_releases_the_serial_capture(tmp_path):
     )
     await run_stages([{"type": "write_secrets_littlefs"}], ctx)
     assert order == ["pause", "read", "write", "resume"]
+
+
+async def test_uart_bridge_identity_read_uses_esptool_reset(tmp_path):
+    """A UART-bridge board's identity read always resets into the ROM: after an
+    earlier probe left the ROM at 921600, a 115200 no_reset read got "No serial
+    data received" (job 62045d4b), which an enforced check would fail closed on."""
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path,
+        device={"id": "v2", "mac": "cc:db:a7:0c:73:a0", "usb": {"vid": "1a86", "pid": "55d4"}},
+    )
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    read = host.esptool()[0]
+    assert "read_mac" in read
+    assert read[read.index("--before") + 1] == "default_reset"
+    assert read[read.index("--after") + 1] == "no_reset"
+    # The destructive stages keep their own before.
+    erase = host.writes()[0]
+    assert erase[erase.index("--before") + 1] == "no_reset"
+
+
+async def test_native_usb_identity_read_keeps_the_stage_before(tmp_path):
+    host = FakeHost(ESP32_READ_MAC)
+    ctx = _ctx(
+        host, AsyncMock(), tmp_path,
+        device={"id": "s3", "mac": "cc:db:a7:0c:73:a0", "usb": {"vid": "303a", "pid": "1001"}},
+    )
+    await run_stages([dict(s) for s in ERASE_FLASH], ctx)
+    read = host.esptool()[0]
+    assert read[read.index("--before") + 1] == "no_reset"
+
+
+#: The head of a real S2 write session (job 896b4733, esptool v5.7.0): esptool
+#: prints the chip and MAC when it connects, before it writes anything.
+REAL_S2_WRITE_SESSION = """esptool v5.7.0
+Serial port /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.3:1.0:
+NOTE: Pre-connection option "no-reset" was selected. Connection may fail if the chip is not in bootloader or flasher stub mode.
+Connecting...
+Detecting chip type... ESP32-S2
+Connected to ESP32-S2 on /dev/serial/by-path/platform-3f980000.usb-usb-0:1.1.3:1.0:
+Chip type:          ESP32-S2 (revision v0.0)
+Features:           Wi-Fi, Single Core, 240MHz, No Embedded Flash, No Embedded PSRAM, ADC and temperature sensor calibration in BLK2 of eFuse V2
+Crystal frequency:  40MHz
+USB mode:           USB-OTG
+MAC:                60:55:f9:da:ba:72
+
+Uploading stub flasher...
+Running stub flasher...
+Stub flasher running.
+Changing baud rate to 921600...
+Wrote 3124288 bytes (1165011 compressed) at 0x00000000 in 35.4 seconds (706.6 kbit/s).
+Hash of data verified.
+"""  # noqa: E501
+
+
+def test_real_s2_write_session_names_the_board():
+    from hil_controller.adapters.board_identity import compare_identity
+
+    check = compare_identity(
+        port="p", text=REAL_S2_WRITE_SESSION, expected_mac="60:55:F9:DA:BA:72",
+        expected_chip="esp32s2",
+    )
+    assert check.verdict == "match"
+    assert (check.observed_mac, check.observed_chip) == ("60:55:f9:da:ba:72", "esp32s2")
+
+
+class FailingS2Pi(S2Pi):
+    """An S2 whose write session fails before esptool sees the chip."""
+
+    async def _exec(self, argv: list[str], **kw: Any) -> MagicMock:
+        if argv[1:3] == ["-m", "esptool"] and "write-flash" in argv:
+            self.calls.append(list(argv))
+            return _result(2, stderr="A fatal error occurred: Could not open port")
+        return await super()._exec(argv, **kw)
+
+
+async def test_s2_unconfirmed_identity_never_power_cycles(tmp_path, monkeypatch):
+    """Deferred + enforced + the write failed before any MAC was printed: the job
+    fails closed (BoardIdentityError) without the hub-power recovery, which could
+    power-cycle a board that is not ours."""
+    from hil_controller.adapters import esp_native_usb as enu
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    pi = FailingS2Pi(APP, after_touch=ROM_OTG)
+    ctx = _s2_ctx(pi, dict(METRO), esptool_cli="v5", identity_path=str(tmp_path / "i.json"))
+    with pytest.raises(BoardIdentityError, match="no hub-power recovery"):
+        await run_stages(
+            [
+                {"type": "enter_bootloader", "entry": "native_usb"},
+                {"type": "flash", "offset": "0x0", "erase_all": True, "before": "no_reset",
+                 "after": "watchdog_reset", "min_retry_s": 0},
+            ],
+            ctx,
+        )
+    assert not any("solenoid" in " ".join(c) for c in pi.calls)
+
+
+async def test_s2_boot_out_match_still_checks_the_session_but_tolerates_no_mac(
+    tmp_path, monkeypatch
+):
+    from hil_controller.adapters import esp_native_usb as enu
+
+    async def _instant(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(enu.asyncio, "sleep", _instant)
+    _boot_out_reader(monkeypatch, BOOT_OUT_METRO)
+    pi = S2Pi(APP, after_touch=ROM_OTG)
+    orig = pi._exec
+
+    async def no_banner(argv: list[str], **kw: Any) -> MagicMock:
+        if argv[1:3] == ["-m", "esptool"] and "write-flash" in argv:
+            pi.calls.append(list(argv))
+            return _result(0, stdout="Wrote 1000 bytes\nHash of data verified.\n")
+        return await orig(argv, **kw)
+
+    pi.exec = AsyncMock(side_effect=no_banner)
+    ctx = _s2_ctx(
+        pi, dict(METRO), esptool_cli="v5", identity_path=str(tmp_path / "i.json"),
+        msc_filter="usb-0:1.1.3:",
+    )
+    await run_stages(
+        [
+            {"type": "enter_bootloader", "entry": "native_usb"},
+            {"type": "flash", "offset": "0x0", "before": "no_reset", "after": "watchdog_reset"},
+        ],
+        ctx,
+    )
+    assert ctx.identity_deferred_mode == ""

@@ -583,7 +583,17 @@ class EsptoolFlasher(CliFlasher):
         download mode if esptool toggles its default reset, so the erase→flash→
         verify chain must all skip the reset.
         """
-        await self._run_esptool(self._base_argv(before=before, after=after) + ["erase_flash"])
+        await self.erase_with_output(before=before, after=after)
+
+    async def erase_with_output(
+        self, *, before: str | None = None, after: str | None = None
+    ) -> str:
+        """:meth:`erase`, returning esptool's output (its connect banner names the
+        chip and MAC, which a deferred board-identity check reads)."""
+        result = await self._run_esptool(
+            self._base_argv(before=before, after=after) + ["erase_flash"]
+        )
+        return (result.stdout or "") + "\n" + (result.stderr or "")
 
     async def flash(
         self,
