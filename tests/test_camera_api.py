@@ -227,6 +227,77 @@ async def test_set_roi_autodetects_frame_dims(client, monkeypatch):
     assert r.json()["roi_frame_width"] == 2328
 
 
+async def _warm_snapshot_crop_size(client, monkeypatch, tag, roi, frame_wh):
+    """Store ``roi`` for a device, serve a ``frame_wh`` warm frame, return the crop size."""
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from hil_controller.api import cameras as cam_api
+
+    fw, fh = frame_wh
+    _, enc = cv2.imencode(".jpg", np.full((fh, fw, 3), 200, dtype=np.uint8))
+
+    async def _fake_fetch(url):  # noqa: ANN001
+        return enc.tobytes()
+
+    monkeypatch.setattr(cam_api, "_fetch_frame", _fake_fetch)
+    await _create_camera(client, f"{tag}-cam", "http://cam/shot.jpg")
+    await _create_host_and_device(client, f"{tag}-host", f"{tag}-dev")
+    await _assign_camera(f"{tag}-dev", f"{tag}-cam")
+    r = await client.put(f"/v1/devices/{tag}-dev/camera/roi", json=roi, headers=AUTH)
+    assert r.status_code == 200, r.text
+    r = await client.get(f"/v1/devices/{tag}-dev/camera/snapshot?res=warm", headers=AUTH)
+    assert r.status_code == 200, r.text
+    out = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    h, w = out.shape[:2]
+    return w, h
+
+
+@pytest.mark.asyncio
+async def test_warm_snapshot_scales_roi_drawn_on_full_res_frame(client, monkeypatch):
+    """res=warm must scale an ROI calibrated on a bigger (full-res) frame."""
+    roi = {"x": 100, "y": 60, "w": 80, "h": 40, "frame_width": 400, "frame_height": 200}
+    assert await _warm_snapshot_crop_size(client, monkeypatch, "ws1", roi, (200, 100)) == (
+        40,
+        20,
+    )
+
+
+@pytest.mark.asyncio
+async def test_warm_snapshot_matching_frame_is_unscaled(client, monkeypatch):
+    roi = {"x": 10, "y": 10, "w": 50, "h": 30, "frame_width": 200, "frame_height": 100}
+    assert await _warm_snapshot_crop_size(client, monkeypatch, "ws2", roi, (200, 100)) == (50, 30)
+
+
+@pytest.mark.asyncio
+async def test_web_ui_warm_crop_scales_roi_like_the_api(client, monkeypatch):
+    """The /ui snapshot proxy (device form "Crop to ROI") must scale warm crops too."""
+    cv2 = pytest.importorskip("cv2")
+    import httpx
+    import numpy as np
+
+    _, enc = cv2.imencode(".jpg", np.full((100, 200, 3), 200, dtype=np.uint8))
+    real_get = httpx.AsyncClient.get
+
+    async def _fake_get(self, url, *args, **kwargs):  # noqa: ANN001
+        if str(url).startswith("http://cam/"):
+            return httpx.Response(200, content=enc.tobytes(), request=httpx.Request("GET", url))
+        return await real_get(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+    await _create_camera(client, "wu1-cam", "http://cam/shot.jpg")
+    await _create_host_and_device(client, "wu1-host", "wu1-dev")
+    await _assign_camera("wu1-dev", "wu1-cam")
+    roi = {"x": 100, "y": 60, "w": 80, "h": 40, "frame_width": 400, "frame_height": 200}
+    r = await client.put("/v1/devices/wu1-dev/camera/roi", json=roi, headers=AUTH)
+    assert r.status_code == 200, r.text
+    r = await client.get("/ui/devices/wu1-dev/snapshot?crop=1", cookies={"hil_token": TOKEN})
+    assert r.status_code == 200, r.text
+    out = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    h, w = out.shape[:2]
+    assert (w, h) == (40, 20)
+
+
 # ---------------------------------------------------------------------------
 # ROI-based focus
 # ---------------------------------------------------------------------------
