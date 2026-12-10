@@ -408,10 +408,10 @@ devices:
     chip: esp32s2
     peripheral_ids: [periph-rgb-lcd-16x2]
 
-  - id: mcu-feather-eink-29-rbw     # ESP32-S3 rev v0.1 with 4MB flash + 2MB PSRAM (an N4R2 part, running the no-PSRAM qtpy_esp32s3 build); mac/chip from esptool read-mac 2026-12-09
+  - id: mcu-feather-eink-29-rbw     # ESP32-S3 rev v0.1 with 4MB flash + 2MB PSRAM (an N4R2 part: qtpy_esp32s3_n4r2 build); mac/chip from esptool read-mac 2026-12-09
     host_id: rpi-hil003
     kind: microcontroller
-    model: "QT Py ESP32-S3 No PSRAM"  # camera-confirmed 2026-11-27: ch4 @ 1-1.2 QT Py (239a:8119) goes dark when ch4 is off; white FPC to the 2.9in RBW eInk
+    model: "QT Py ESP32-S3 (4MB Flash 2MB PSRAM)"  # camera-confirmed 2026-11-27: ch4 @ 1-1.2 QT Py (239a:8119) goes dark when ch4 is off; white FPC to the 2.9in RBW eInk
     pool: public
     capabilities: [arduino, wippersnapper, wifi, spi]
     camera_id: csi-rpi-displays
@@ -419,7 +419,7 @@ devices:
     serial_port: /dev/serial/by-path/platform-3f980000.usb-usb-0:1.2:1.0
     hub_port_path: 1-1.2
     solenoid_channel: 4
-    build_target: qtpy_esp32s3
+    build_target: qtpy_esp32s3_n4r2
     usb:
       vid: 239a
       pid: '8119'
