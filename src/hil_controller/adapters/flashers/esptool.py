@@ -94,6 +94,26 @@ def esptool_cli_style(version_output: str) -> str:
     return "v5" if int(m.group(1)) >= 5 else "legacy"
 
 
+#: The banner (``esptool v5.7.0`` / ``esptool.py v4.8.1``), else a line that is
+#: only a version (``4.8.1``). Anchored so a warning such as ``Python 3.11 ...``
+#: ahead of the banner is never read as esptool 3.11.
+_ESPTOOL_VERSION_MM_RE = re.compile(
+    r"\besptool(?:\.py)?\s+v(\d+)\.(\d+)|^\s*v?(\d+)\.(\d+)(?:\.\d+)*\s*$", re.MULTILINE
+)
+#: ``--after watchdog_reset`` (the native-USB S2/S3 flash cycles end with it)
+#: arrived in esptool 4.8; older versions reject it as an invalid choice.
+WATCHDOG_RESET_MIN_VERSION = (4, 8)
+
+
+def esptool_version(version_output: str) -> tuple[int, int] | None:
+    """``(major, minor)`` from ``esptool version`` output, else None."""
+    m = _ESPTOOL_VERSION_MM_RE.search(version_output or "")
+    if not m:
+        return None
+    major, minor = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    return int(major), int(minor)
+
+
 def spell_esptool_argv(argv: list[str], style: str) -> list[str]:
     """Rewrite reset modes / command names to the ``style`` the host's esptool wants."""
     if style != "v5":
@@ -305,22 +325,56 @@ class EsptoolFlasher(CliFlasher):
             argv.append("--no-stub")
         return argv
 
+    async def _probe_version(self) -> None:
+        """Ask the host's esptool its version once per job (cached)."""
+        if "style" in self._cli_cache:
+            return
+        try:
+            res = await super()._run([self.python, "-m", "esptool", "version"], check=False)
+            text = (res.stdout or "") + (res.stderr or "")
+            self._cli_cache["style"] = esptool_cli_style(text)
+            self._cli_cache["version"] = esptool_version(text)
+        except Exception:  # noqa: BLE001 — unknown version = the spelling both accept
+            self._cli_cache["style"] = "legacy"
+            self._cli_cache["version"] = None
+
     async def _cli_style(self) -> str:
         if self.cli in ("legacy", "v5"):
             return self.cli
-        style = self._cli_cache.get("style")
-        if style is None:
-            try:
-                res = await super()._run([self.python, "-m", "esptool", "version"], check=False)
-                style = esptool_cli_style((res.stdout or "") + (res.stderr or ""))
-            except Exception:  # noqa: BLE001 — unknown version = the spelling both accept
-                style = "legacy"
-            self._cli_cache["style"] = style
-        return style
+        await self._probe_version()
+        return str(self._cli_cache["style"])
+
+    async def _check_watchdog_reset(self, argv: list[str]) -> None:
+        """Refuse ``--after watchdog_reset`` on an esptool older than 4.8 with a
+        clear error (#47 review low 9), instead of argparse's "invalid choice"
+        after the board was already put in download mode. Only checked when the
+        version was probed (``cli: auto``); an unknown version runs as before."""
+        if "watchdog_reset" not in argv and "watchdog-reset" not in argv:
+            return
+        if self.cli != "auto":
+            return
+        await self._probe_version()
+        version = self._cli_cache.get("version")
+        if version is not None and tuple(version) < WATCHDOG_RESET_MIN_VERSION:
+            need = ".".join(map(str, WATCHDOG_RESET_MIN_VERSION))
+            raise FlasherError(
+                f"--after watchdog_reset needs esptool >= {need} on the DUT host "
+                f"(found {version[0]}.{version[1]}); upgrade esptool there "
+                "(pip install -U esptool)"
+            )
+
+    async def require_after_mode(self, after: str | None) -> None:
+        """Preflight for :func:`run_stages`: raise :class:`FlasherError` now if the
+        host's esptool can't do ``--after <after>``, before any stage puts the
+        board in download mode or erases it. Uses the per-job version cache, so
+        it costs no extra ``esptool version`` call."""
+        if after:
+            await self._check_watchdog_reset(["--after", str(after)])
 
     async def _run(self, argv: list[str], **kw: Any) -> Any:
         """``CliFlasher._run`` with esptool argv spelled for the host's esptool."""
         if argv[1:3] == ["-m", "esptool"] and argv[3:4] != ["version"]:
+            await self._check_watchdog_reset(argv)
             argv = spell_esptool_argv(argv, await self._cli_style())
         return await super()._run(argv, **kw)
 
