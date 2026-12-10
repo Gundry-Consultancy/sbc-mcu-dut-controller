@@ -84,9 +84,11 @@ jobs:
         run: pip install -e ".[test]"
 
       - name: Node sender tests
+        shell: bash  # -eo pipefail: a failing pytest fails the step despite the tee
         env:
           HIL_PROTOMQ_DIR: ${{ github.workspace }}/vendor/protomq
         run: |
+          set -o pipefail
           pytest tests/test_proto_send.py tests/test_ws_display_json.py -rs | tee node-tests.log
           if grep -E "HIL_PROTOMQ_DIR|submodule not checked out" node-tests.log; then
             echo "::error::node / vendored-protoMQ tests were skipped"
