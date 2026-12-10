@@ -776,9 +776,16 @@ after the window is missed (`errors=0`). An EPD Write carries no
 `display_class`, so give it `echo: {timeout_s: 20}` yourself. Replies are tied
 to the send: frames that arrive before the publish (other D2B traffic, a late
 `ws.error` from an earlier stage) are dropped and logged as
-`PROTO_ECHO ignored N frame(s) that arrived before the send`. Every frame
-after the publish still counts, so unrelated traffic in the window (telemetry,
-sensor events) can show up as a reply; read `replies` with that in mind. The
+`PROTO_ECHO ignored N frame(s) that arrived before the send`. After the
+publish, only device frames that answer the sent message count as `replies`:
+for v2 a `ws.error` for the sent component (a device error always; a component
+error unless its SPI `pinCs` / I2C `address` differs from every one in the sent
+message) or the same `DeviceToBroker` arm as the sent one (`i2c` scan ->
+`i2c.probed`, `checkin` -> `checkin`), never an `*.event`; for v1 a frame on
+`signals/device/<sub>` for the sent `signals/broker/<sub>`, except
+`respI2cDeviceEvent`. Everything else in the window (telemetry, sensor events,
+another display's error) goes to `broker_other`. A frame that could not be
+decoded still counts as a reply. The
 `proto-echo.jsonl` record is masked like the logs. The stage fails when the broker never delivered the
 sent message, when `expect_reply` is set and the device said nothing, or when
 the device answered with an error (unless `fail_on_error: false`): a v2

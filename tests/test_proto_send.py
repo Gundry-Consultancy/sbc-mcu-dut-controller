@@ -98,8 +98,9 @@ def test_summarize_echo_splits_echo_replies_errors() -> None:
     ]
     s = proto_send.summarize_echo(sent_topic="hil/ws-b2d/u", sent_hex="aabb", decoded=frames)
     assert s["echoed"] and s["echo"]["json"] == {"display": {}}
-    assert len(s["replies"]) == 2 and len(s["errors"]) == 1
-    assert s["broker_other"][0]["json"] == {"checkin": {}}
+    # the i2c frame does not answer a display send (A-29): it is other traffic
+    assert len(s["replies"]) == 1 and len(s["errors"]) == 1
+    assert [f["json"] for f in s["broker_other"]] == [{"checkin": {}}, {"i2c": {}}]
 
 
 # --------------------------------------------------------------------------- #
@@ -829,3 +830,125 @@ def test_node_decoder_takes_frames_beyond_the_argv_limit() -> None:
     run = _node(DECODE_FRAMES_JS, frames)
     assert run.returncode == 0, run.stderr
     assert len(json.loads(run.stdout)) == 64
+
+
+# --------------------------------------------------------------------------- #
+# A-29: only frames that answer the sent message are replies                  #
+# --------------------------------------------------------------------------- #
+B2D, D2B = "hil/ws-b2d/u", "hil/ws-d2b/u"
+DISPLAY_ADD = {"display": {"add": {"name": "tft0", "descriptor": {
+    "spi": {"spi": {"pinSck": "D36", "pinCs": "D42"}, "pinDc": "D40"}}}}}
+
+
+def _frames(sent: dict[str, Any], *d2b: Any, topic: str = B2D) -> list[dict[str, Any]]:
+    frames = [{"topic": topic, "hex": "aa", "decoded": True, "json": sent}]
+    for i, body in enumerate(d2b):
+        reply_topic = D2B if topic == B2D else body[0]
+        json_body = body if topic == B2D else body[1]
+        if json_body is None:
+            frames.append({"topic": reply_topic, "hex": f"{i:02x}", "decoded": False})
+        else:
+            frames.append({"topic": reply_topic, "hex": f"{i:02x}", "decoded": True,
+                           "json": json_body})
+    return frames
+
+
+def _split(frames: list[dict[str, Any]], topic: str = B2D) -> tuple[list[Any], list[Any]]:
+    s = proto_send.summarize_echo(sent_topic=topic, sent_hex="aa", decoded=frames)
+    assert s["echoed"]
+    return [f.get("json") for f in s["replies"]], [f.get("json") for f in s["broker_other"]]
+
+
+def test_v2_display_send_ignores_unrelated_device_traffic() -> None:
+    unrelated = [
+        {"telemetry": {"rssi": -60}},
+        {"i2c": {"event": {"address": 0x44}}},
+        {"digital": {"event": {"pin": "D5", "value": True}}},
+        {"checkin": {"request": {}}},
+        {"error": {"component": {"spi": {"pinCs": "D9"}, "message": "other display"}}},
+    ]
+    replies, other = _split(_frames(DISPLAY_ADD, *unrelated))
+    assert replies == []
+    assert other == unrelated
+
+
+def test_v2_display_send_counts_its_own_and_device_errors() -> None:
+    own = {"error": {"component": {"spi": {"pinCs": "D42"}, "message": "init failed"}}}
+    device = {"error": {"device": {"message": "out of memory"}}}
+    bare = {"error": {"component": {"message": "no descriptor"}}}
+    replies, other = _split(_frames(DISPLAY_ADD, {"telemetry": {}}, own, device, bare))
+    assert replies == [own, device, bare]
+    assert other == [{"telemetry": {}}]
+    s = proto_send.summarize_echo(sent_topic=B2D, sent_hex="aa",
+                                  decoded=_frames(DISPLAY_ADD, own))
+    assert [e["error_reason"] for e in s["errors"]] == ["ws.error"]
+
+
+def test_v2_i2c_error_is_matched_by_address() -> None:
+    sent = {"display": {"add": {"descriptor": {"i2c": {"addressSpace": {}, "address": 0x3C}}}}}
+    own = {"error": {"component": {"i2c": {"address": 0x3C}}}}
+    other_dev = {"error": {"component": {"i2c": {"address": 0x44}}}}
+    replies, other = _split(_frames(sent, own, other_dev))
+    assert replies == [own] and other == [other_dev]
+
+
+def test_v2_component_error_counts_when_the_send_has_no_bus_identity() -> None:
+    sent = {"pixels": {"add": {"pin": "D5"}}}
+    err = {"error": {"component": {"spi": {"pinCs": "D9"}}}}
+    replies, _ = _split(_frames(sent, err))
+    assert replies == [err]
+
+
+def test_v2_same_arm_answers_but_events_do_not() -> None:
+    sent = {"i2c": {"scan": {}}}
+    probed = {"i2c": {"probed": {"addresses": [0x44]}}}
+    event = {"i2c": {"event": {"address": 0x44}}}
+    replies, other = _split(_frames(sent, probed, event))
+    assert replies == [probed] and other == [event]
+
+
+def test_undecoded_device_frame_still_counts() -> None:
+    replies, other = _split(_frames(DISPLAY_ADD, None))
+    assert replies == [None] and other == []
+
+
+def test_v2_unknown_sent_arm_keeps_non_event_frames() -> None:
+    # echo not decoded: the sent arm is unknown, so any non-event D2B counts
+    frames = [{"topic": B2D, "hex": "aa", "decoded": False},
+              {"topic": D2B, "hex": "01", "decoded": True, "json": {"checkin": {}}},
+              {"topic": D2B, "hex": "02", "decoded": True, "json": {"analog": {"event": {}}}}]
+    replies, other = _split(frames)
+    assert replies == [{"checkin": {}}] and other == [{"analog": {"event": {}}}]
+
+
+V1_PREFIX = "hil/wprsnpr/u"
+
+
+def test_v1_display_send_counts_only_display_responses() -> None:
+    sent_topic = f"{V1_PREFIX}/signals/broker/display"
+    frames = _frames(
+        {"displayAdd": {"name": "tft0"}},
+        (f"{V1_PREFIX}/signals/device/display", {"displayAdded": {"name": "tft0", "didAdd": True}}),
+        (f"{V1_PREFIX}/signals/device/i2c",
+         {"respI2cDeviceEvent": {"i2cDeviceAddress": 0x44}}),
+        (f"{V1_PREFIX}/signals/device/pinConfigComplete", {}),
+        (f"{V1_PREFIX}/info/status/device/complete", {}),
+        topic=sent_topic,
+    )
+    replies, other = _split(frames, sent_topic)
+    assert replies == [{"displayAdded": {"name": "tft0", "didAdd": True}}]
+    assert len(other) == 3
+
+
+def test_v1_i2c_send_skips_sensor_events() -> None:
+    sent_topic = f"{V1_PREFIX}/signals/broker/i2c"
+    init = {"respI2cDeviceInit": {"i2cDeviceAddress": 0x3C,
+                                  "busResponse": "BUS_RESPONSE_SUCCESS"}}
+    event = {"respI2cDeviceEvent": {"i2cDeviceAddress": 0x44}}
+    frames = _frames({"reqI2cDeviceInit": {}},
+                     (f"{V1_PREFIX}/signals/device/i2c", init),
+                     (f"{V1_PREFIX}/signals/device/i2c", event),
+                     topic=sent_topic)
+    replies, other = _split(frames, sent_topic)
+    assert replies == [init] and other == [event]
+

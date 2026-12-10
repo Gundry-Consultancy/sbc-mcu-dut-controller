@@ -31,6 +31,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -248,6 +249,107 @@ def reply_error(body: Any) -> str | None:
     return None
 
 
+_V1_BROKER = "/signals/broker"
+_V1_DEVICE = "/signals/device"
+#: v1 reply arms that are unsolicited device traffic, never an answer.
+_V1_UNSOLICITED = ("respI2cDeviceEvent",)
+
+
+@dataclass(frozen=True)
+class SentMessage:
+    """What an echo capture sent, as far as reply matching needs it.
+
+    ``api`` is ``v1`` / ``v2``. ``arm``: the v2 ``BrokerToDevice`` field (from
+    the decoded echo, ``None`` when the echo was not seen or not decoded) or the
+    v1 ``signals/broker/<sub>`` subtopic (``""`` for the bare topic).
+    ``spi_cs`` / ``i2c_addresses``: every SPI chip select and I2C address in the
+    sent message, used to tie a v2 component error to it.
+    """
+
+    api: str
+    arm: str | None
+    spi_cs: frozenset[str] = frozenset()
+    i2c_addresses: frozenset[int] = frozenset()
+
+    @classmethod
+    def of(cls, sent_topic: str, echo: dict[str, Any] | None) -> SentMessage:
+        body = echo.get("json") if echo and echo.get("decoded") else None
+        cs: set[str] = set()
+        addresses: set[int] = set()
+        _collect_ids(body, cs, addresses)
+        if "/wprsnpr/" in sent_topic:
+            head, sep, tail = sent_topic.partition(_V1_BROKER)
+            arm = tail.strip("/") if sep else None
+            return cls("v1", arm, frozenset(cs), frozenset(addresses))
+        arm = next(iter(body), None) if isinstance(body, dict) and len(body) == 1 else None
+        return cls("v2", arm, frozenset(cs), frozenset(addresses))
+
+
+def _collect_ids(obj: Any, cs: set[str], addresses: set[int], parent: str = "") -> None:
+    """SPI ``pinCs`` values and I2C ``address`` values anywhere in *obj*."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "pinCs" and isinstance(value, str):
+                cs.add(value)
+            elif key == "address" and parent == "i2c" and isinstance(value, int):
+                addresses.add(value)
+            else:
+                _collect_ids(value, cs, addresses, key)
+    elif isinstance(obj, list):
+        for value in obj:
+            _collect_ids(value, cs, addresses, parent)
+
+
+def _error_is_for(sent: SentMessage, error: Any) -> bool:
+    """Whether a v2 ``ws.error`` D2B concerns the sent message.
+
+    A device-level error always does. A component error does unless it names
+    an SPI chip select / I2C address and the sent message carries chip selects /
+    addresses, none of them equal (nothing to compare = it counts).
+    """
+    component = error.get("component") if isinstance(error, dict) else None
+    if not isinstance(component, dict):
+        return True
+    spi = component.get("spi")
+    if isinstance(spi, dict) and spi.get("pinCs") and sent.spi_cs:
+        return spi["pinCs"] in sent.spi_cs
+    i2c = component.get("i2c")
+    if isinstance(i2c, dict) and isinstance(i2c.get("address"), int) and sent.i2c_addresses:
+        return i2c["address"] in sent.i2c_addresses
+    return True
+
+
+def answers_sent(sent: SentMessage, frame: dict[str, Any]) -> bool:
+    """Whether a device frame answers the sent message (A-29).
+
+    - v2: a ``ws.error`` for the sent component (:func:`_error_is_for`), or the
+      same ``DeviceToBroker`` arm as the sent ``BrokerToDevice`` one (``i2c`` ->
+      ``i2c.probed``, ``checkin`` -> ``checkin``) except ``*.event`` (sensor /
+      pin events are unsolicited). A v2 display has no D2B arm, so only its
+      errors answer it. With the sent arm unknown, every non-event frame does.
+    - v1: a frame on ``signals/device/<sub>`` for the sent ``<sub>``, except
+      unsolicited arms (``I2CResponse.respI2cDeviceEvent``).
+
+    A frame that could not be decoded still counts (it can't be classified).
+    """
+    topic = frame.get("topic", "")
+    body = frame.get("json") if frame.get("decoded") else None
+    if sent.api == "v1":
+        head, sep, tail = topic.partition(_V1_DEVICE)
+        if not sep or (sent.arm is not None and tail.strip("/") != sent.arm):
+            return False
+        return not (isinstance(body, dict) and any(k in body for k in _V1_UNSOLICITED))
+    if not isinstance(body, dict):
+        return True  # undecoded: can't classify it, so it still counts
+    if "error" in body:
+        return _error_is_for(sent, body["error"])
+    arm = next(iter(body), None)
+    inner = body.get(arm) if arm else None
+    if isinstance(inner, dict) and "event" in inner:
+        return False
+    return sent.arm is None or arm == sent.arm
+
+
 def summarize_echo(
     *,
     sent_topic: str,
@@ -258,23 +360,32 @@ def summarize_echo(
     traffic, device replies and device errors.
 
     ``decoded`` entries are ``{topic, hex?, decoded, name?, json?, t_s?}``
-    (protomq ``decodeByTopic`` output merged with the raw frame). A reply is an
-    error when :func:`reply_error` says so (v2 ``ws.error``, v1 failed
-    ``DisplayResponse`` / ``I2CResponse``); its frame gets ``"error_reason"``.
+    (protomq ``decodeByTopic`` output merged with the raw frame). Only device
+    frames that answer the sent message count as replies (see
+    :func:`answers_sent`); other device traffic in the window (telemetry,
+    sensor events, another component's error) goes to ``broker_other`` with
+    the broker's own frames. A reply is an error when :func:`reply_error` says
+    so (v2 ``ws.error``, v1 failed ``DisplayResponse`` / ``I2CResponse``); its
+    frame gets ``"error_reason"``.
     """
     echo: dict[str, Any] | None = None
+    for frame in decoded:
+        if frame.get("topic") == sent_topic and frame.get("hex") == sent_hex:
+            echo = frame
+            break
+    sent = SentMessage.of(sent_topic, echo)
     broker_other: list[dict[str, Any]] = []
     replies: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for frame in decoded:
+        if frame is echo:
+            continue
         topic = frame.get("topic", "")
-        if is_reply(topic):
+        if is_reply(topic) and answers_sent(sent, frame):
             replies.append(frame)
             why = reply_error(frame.get("json"))
             if why:
                 errors.append({**frame, "error_reason": why})
-        elif echo is None and topic == sent_topic and frame.get("hex") == sent_hex:
-            echo = frame
         else:
             broker_other.append(frame)
     return {
