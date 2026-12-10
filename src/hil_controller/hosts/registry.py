@@ -49,7 +49,17 @@ DEVICE_ROW_NOT_FOR_JOBS = frozenset({
 #: ``PATCH /v1/devices/{id}`` must take effect without a restart. A stale
 #: topology ``mac`` would otherwise keep enforcing the identity check of a
 #: board that was swapped, and ``require_power_drop`` NULL means "default".
-DEVICE_ROW_NULL_WINS = frozenset({"mac", "chip", "ws_board_id", "require_power_drop"})
+#: The learned power-control columns (:mod:`hil_controller.power_learning`) are
+#: DB-only state: NULL there is "unknown", whatever a topology entry says.
+DEVICE_ROW_NULL_WINS = frozenset({
+    "mac",
+    "chip",
+    "ws_board_id",
+    "require_power_drop",
+    "power_control_effective",
+    "power_control_checked_at",
+    "power_control_reason",
+})
 
 #: JSON columns decoded into the topology-shaped key jobs read (``usb`` is what
 #: ``native_usb_family`` checks for a UART-bridge VID).

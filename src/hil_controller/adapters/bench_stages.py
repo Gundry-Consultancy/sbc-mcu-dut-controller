@@ -5829,10 +5829,28 @@ async def run_stages(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
 
     Refuses up front (before any stage touches the bench) when the DUT or any
     stage port parameter addresses one of the host's ``protected_usb_paths``.
+
+    Power-OFF outcomes seen by the stages are learned into the device's
+    ``power_control_effective`` (:mod:`hil_controller.power_learning`): an
+    ineffective OFF always, a verified drop only while this job's broker is up
+    (a drop seen before that may be the board rebooting by itself, not the
+    switch working).
     """
+    from hil_controller.power_learning import learn_power_control
+
     validate_stages(stages)
     _refuse_protected_usb_paths(stages, ctx)
     stages = await _adapt_for_uart_bridge(stages, ctx)
+    async with learn_power_control(
+        ctx.db_path or None,
+        str(ctx.device.get("id") or "") or None,
+        source="job stage",
+        accept_effective=lambda: bool(ctx.protomq_port),
+    ):
+        await _run_stage_list(stages, ctx)
+
+
+async def _run_stage_list(stages: list[dict[str, Any]], ctx: BenchContext) -> None:
     total = len(stages)
     try:
         for i, stage in enumerate(stages, start=1):

@@ -17,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from hil_controller.power_learning import learned_view
+
 TEMPORARY = "temporary"
 PERMANENT = "permanent"
 
@@ -134,5 +136,8 @@ def target_record(row: dict, *, target_key: str = "model", host_hw: dict | None 
         "kind": kind,
         "reason": reason,
         "retry_after": row.get("retry_after") if not available else None,
+        # Learned (hil_controller.power_learning): does this device's power-OFF
+        # really drop it? null = unknown, false = its last checked OFF did not.
+        **learned_view(row),
         "host": host_hw,
     }

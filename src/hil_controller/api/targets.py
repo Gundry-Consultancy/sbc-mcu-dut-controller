@@ -32,7 +32,8 @@ async def list_targets(request: Request, _auth: Auth) -> dict[str, Any]:
     async with get_db(db_path) as db:
         cur = await db.execute(
             "SELECT id, host_id, kind, model, build_target, status, unavailable_kind, "
-            "unavailable_reason, retry_after FROM devices"
+            "unavailable_reason, retry_after, power_control_effective, "
+            "power_control_checked_at, power_control_reason FROM devices"
         )
         rows = [dict(r) for r in await cur.fetchall()]
         host_cur = await db.execute(

@@ -133,6 +133,49 @@ def _is_host_unreachable_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _HOST_UNREACHABLE_MARKERS)
 
 
+
+def soften_power_cycle_after_boot(
+    stages: list[dict[str, Any]], device: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """A device learned power-ineffective: don't fail the reboot the flash already did.
+
+    The default native-USB lists end ``flash``/``verify --after watchdog_reset``
+    then ``power_cycle``. The esptool reset has already booted the app; on a
+    board whose OFF is learned to do nothing
+    (:func:`~hil_controller.power_learning.learned_ineffective`) that trailing
+    ``power_cycle`` can only fail as ``power_control_ineffective``. Each
+    ``power_cycle`` right after an esptool write / verify whose ``--after`` boots
+    the app gets ``require_power_drop: false`` (a missed drop is logged, the
+    cycle goes on), unless the stage sets ``require_power_drop`` itself. The
+    device record is not changed. Returns ``(stages, notes)``.
+    """
+    from hil_controller.adapters.bench_stages import _BOOTING_AFTER
+    from hil_controller.power_learning import learned_ineffective
+
+    if not learned_ineffective(device):
+        return stages, []
+    out = [dict(s) for s in stages]
+    notes: list[str] = []
+    for i in range(1, len(out)):
+        st, prev = out[i], out[i - 1]
+        if st.get("type") != "power_cycle" or st.get("require_power_drop") is not None:
+            continue
+        ptype = prev.get("type")
+        esptool = str(prev.get("flasher") or "esptool") == "esptool"
+        writes = (ptype in ("flash", "verify") and esptool) or (
+            ptype == "esptool_rescue" and prev.get("action") == "write"
+        )
+        after = prev.get("after")
+        after = None if after is None else str(after).strip().lower().replace("-", "_")
+        if writes and after in _BOOTING_AFTER:
+            st["require_power_drop"] = False
+            notes.append(
+                f"stage {i + 1} (power_cycle) after a booting {ptype}: "
+                f"{device.get('id') or 'the DUT'}'s power switch is learned ineffective, so "
+                "a missed drop there is only logged (the esptool reset already booted the app)"
+            )
+    return out, notes
+
 class FirmwareBenchAdapter:
     def __init__(
         self,
@@ -198,6 +241,8 @@ class FirmwareBenchAdapter:
         # runtime context injected by the worker via bind_runtime()
         self._emit: EmitFn | None = None
         self._db_path: str | None = None
+        #: The teardown OFF runs once per job (release() and cleanup() both tear down).
+        self._teardown_power_done = False
 
         # live-log plumbing + owned resources
         self._log_q: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=8192)
@@ -844,10 +889,70 @@ class FirmwareBenchAdapter:
         """On-demand power: de-energise this DUT's channel at teardown so it's idle-off.
 
         A Smart USB Hub port is restored to the state observed at job start
-        (see :meth:`_restore_um_hub`).
+        (see :meth:`_restore_um_hub`). Runs once per job (``release`` and
+        ``cleanup`` both tear down). The OFF's verified / ineffective outcome is
+        learned into the device's ``power_control_effective``
+        (:mod:`hil_controller.power_learning`).
         """
+        if getattr(self, "_teardown_power_done", False):
+            return
+        self._teardown_power_done = True
+        from hil_controller.power_learning import learn_power_control
+
+        job = getattr(self, "job_id", "") or "?"
+        async with learn_power_control(
+            self._db_path, self.device.get("id"), source=f"job {job} teardown"
+        ):
+            await self._power_off_dut_once()
+
+    def _skip_teardown_off(self) -> str | None:
+        """Why the teardown OFF is skipped, else None.
+
+        A device that was already learned ineffective when this job started
+        (its last presence-checked OFF left it enumerated) is left on: pressing
+        a switch known to do nothing proves nothing and would only re-report it.
+        Not skipped when the job sends ``teardown_power_off: force`` or the
+        learned state is older than
+        :data:`~hil_controller.power_learning.RETEST_AFTER_S` (then the OFF
+        re-tests the switch, so a repair is learned back).
+        """
+        from hil_controller.power_learning import (
+            RETEST_AFTER_S,
+            learned_age_s,
+            learned_ineffective,
+        )
+
+        if not learned_ineffective(self.device):
+            return None
+        mode = str(self.params.get("teardown_power_off", "auto")).strip().lower()
+        if mode in ("force", "true", "1", "yes", "on"):
+            return None
+        age = learned_age_s(self.device)
+        if age is None or age >= RETEST_AFTER_S:
+            return None
+        return (
+            f"{self._dut_id()}'s power switch is known ineffective (learned "
+            f"{age / 3600:.1f} h ago: {self.device.get('power_control_reason') or 'no detail'}); "
+            "teardown OFF skipped, DUT left on (send teardown_power_off: force to test it, "
+            "or PATCH power_control_effective: null after fixing the switch)"
+        )
+
+    async def _power_off_dut_once(self) -> None:
         if self._is_um_hub():
             await self._restore_um_hub()
+            return
+        skip = self._skip_teardown_off()
+        if skip is not None:
+            self._sink("bench", f"on-demand power: {skip}")
+            log.info("teardown: %s", skip)
+            if self._emit is not None:
+                try:
+                    await self._emit(
+                        "power_off_skipped",
+                        {"phase": "teardown", "device": self._dut_id(), "message": skip},
+                    )
+                except Exception:  # noqa: BLE001
+                    log.warning("firmware-bench emit failed", exc_info=True)
             return
         try:
             bridge = self._bridge_power()
@@ -932,21 +1037,34 @@ class FirmwareBenchAdapter:
         return present
 
     async def _report_ineffective_off(self, err: PowerOffIneffectiveError) -> None:
-        """Teardown OFF left the DUT enumerated: a job event, a job-log line and a
-        temporary device flag; never "de-energised".
+        """Teardown OFF left the DUT enumerated: a job event, a job-log line and,
+        once, a temporary device flag; never "de-energised".
 
         Not a job failure (the verdict is already in); the port is back ON. The
         flag (``unavailable_reason`` starting ``power_control_ineffective``)
         keeps the next job off the device until the reconciler's presence probe
-        clears it (``retry_after``), so the broken switch is seen. A device with
+        clears it (``retry_after``), so a newly broken switch is seen. A device
+        that was already learned ineffective when this job started
+        (``power_control_effective`` false) is not flagged again: the fault is
+        already on record (``/v1/targets``, the device page), and re-flagging
+        would bench the board for ~15 minutes after every job. A device with
         ``require_power_drop: false`` never gets here.
         """
+        from hil_controller.power_learning import learned_ineffective
+
         msg = str(err)
         self._sink("bench", f"on-demand power: INFRA WARNING at teardown: {msg}")
         log.warning("teardown: %s", msg)
         reason = ""
         dev_id = self.device.get("id")
-        if self._db_path is not None and dev_id:
+        known = learned_ineffective(self.device)
+        if known:
+            self._sink(
+                "bench",
+                f"on-demand power: {dev_id} was already known power-ineffective; "
+                "not flagged unavailable again",
+            )
+        elif self._db_path is not None and dev_id:
             try:
                 from hil_controller.host_recovery import mark_device_power_ineffective
 
@@ -964,6 +1082,7 @@ class FirmwareBenchAdapter:
                         "backend": err.backend,
                         "message": msg,
                         "device_flagged": bool(reason),
+                        "known_ineffective": known,
                     },
                 )
             except Exception:  # noqa: BLE001
@@ -1019,6 +1138,9 @@ class FirmwareBenchAdapter:
             stages, first_notes = s2_secrets_first(stages)
             for note in first_notes:
                 self._sink("bench", note)
+        stages, soft_notes = soften_power_cycle_after_boot(stages, self.device)
+        for note in soft_notes:
+            self._sink("bench", note)
 
         # Auto-mux: the job required an I2C strand and this device is routed to
         # one — connect it up-front so the sensor chain is present before the DUT

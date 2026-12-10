@@ -40,6 +40,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from hil_controller.power_learning import learned_ineffective
+
 #: Espressif's own USB VID: ROM download over USB-OTG (``0002``) and the
 #: built-in USB-Serial/JTAG peripheral (``1001``).
 ESPRESSIF_VID = "303a"
@@ -530,13 +532,17 @@ def check_no_reset_after_erase(stages: list[dict[str, Any]], family: str | None)
 def has_effective_power_control(device: dict[str, Any] | None) -> bool:
     """True when the record names a power switch that really drops the board.
 
-    From record fields only: ``require_power_drop: false`` (the board stays up
-    when its power is cut) means no; otherwise ``power_control`` um-hub /
+    From the record: ``require_power_drop: false`` (the board stays up when its
+    power is cut) means no, and so does a learned ``power_control_effective``
+    of false (its last presence-checked OFF left it enumerated; see
+    :mod:`hil_controller.power_learning`); otherwise ``power_control`` um-hub /
     bridge-port, or a ``solenoid_channel``, means yes.
     """
     device = device or {}
     rpd = device.get("require_power_drop")
     if rpd is not None and not rpd:
+        return False
+    if learned_ineffective(device):
         return False
     pc = str(device.get("power_control") or "").strip().lower()
     if pc in ("um-hub", "bridge-port", "bridge-port:force"):

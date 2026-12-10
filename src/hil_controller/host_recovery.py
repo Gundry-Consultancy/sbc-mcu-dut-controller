@@ -1050,16 +1050,23 @@ def make_presence_probe(
                 feeds, _power_up = await host_power_layout(db_path, str(host_id))
                 feed = int(channel) in feeds
                 timing = await host_solenoid_timing(db_path, str(host_id))
-        return await probe_device_presence(
-            device,
-            transport_for,
-            active_power=active_power,
-            force_power_probe=force_power_probe,
-            shared_channel_with=peers,
-            hub_feed=feed,
-            power_audit=db_audit(db_path),
-            solenoid_timing=timing,
-        )
+        from hil_controller.power_learning import learn_power_control
+
+        # The active probe's OFF is checked against this device's own node:
+        # its outcome is learned into power_control_effective.
+        async with learn_power_control(
+            db_path, str(device.get("id") or "") or None, source="presence probe"
+        ):
+            return await probe_device_presence(
+                device,
+                transport_for,
+                active_power=active_power,
+                force_power_probe=force_power_probe,
+                shared_channel_with=peers,
+                hub_feed=feed,
+                power_audit=db_audit(db_path),
+                solenoid_timing=timing,
+            )
 
     return _probe
 
