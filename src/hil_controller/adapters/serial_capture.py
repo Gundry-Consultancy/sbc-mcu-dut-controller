@@ -127,7 +127,9 @@ def socat_argv(serial_path: str, baud: int) -> list[str]:
 #: the loop ``wait``s on it, so a signal is handled at once instead of after the
 #: sleep. Each poll also checks the wrapper's original parent (``$PPID`` is
 #: fixed at start): when the SSH session or the local controller process is
-#: gone, the loop ends and the port is released within one poll. The script is
+#: gone (``/proc/$parent`` vanished; ``kill -0`` would also fail with EPERM for
+#: a parent owned by another user), the loop ends and the port is released
+#: within one poll. The script is
 #: passed as one single-quoted ``bash -c`` argument, so it must contain no
 #: single quotes; the trap bodies are double-quoted and expand ``$pid`` when set.
 _NODE_WATCH_SCRIPT = "\n".join(
@@ -142,7 +144,7 @@ _NODE_WATCH_SCRIPT = "\n".join(
         'while kill -0 "$pid" 2>/dev/null; do',
         '  sleep "$poll" >/dev/null 2>&1 &',
         "  wait $!",
-        '  kill -0 "$parent" 2>/dev/null || break',
+        '  [ -d "/proc/$parent" ] || break',
         '  cur=$(stat -L -c %i "$node" 2>/dev/null) || break',
         '  [ "$cur" = "$ino" ] || break',
         "done",
